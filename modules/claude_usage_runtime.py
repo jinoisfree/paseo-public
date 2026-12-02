@@ -160,13 +160,13 @@ def route_key(*parts):
     return hashlib.sha256(json.dumps(parts, separators=(',', ':')).encode()).hexdigest()
 
 
-def cli_login(env, home, *, keychain=launcher_runtime.claude_keychain_password):
-    config_dir = env.get('CLAUDE_CONFIG_DIR', str(home/'claude-home'))
+def cli_login(env, *, keychain=launcher_runtime.claude_keychain_password):
+    config_dir = launcher_runtime.claude_config_dir(env)
     secure_dir = env.get('CLAUDE_SECURESTORAGE_CONFIG_DIR', config_dir)
     if not Path(config_dir).is_absolute() or (secure_dir and not Path(secure_dir).is_absolute()):
         return None
     suffix = '-' + hashlib.sha256(unicodedata.normalize('NFC', secure_dir).encode()).hexdigest()[:8] if secure_dir else ''
-    account = env.get('USER') or os.environ.get('USER') or pwd.getpwuid(os.getuid()).pw_name
+    account = env.get('USER') or pwd.getpwuid(os.getuid()).pw_name
     if not re.fullmatch(r'[a-zA-Z0-9._-]+', account):
         account = 'claude-code-user'
     service = 'Claude Code-credentials' + suffix
@@ -193,6 +193,16 @@ def oauth_record(raw, account_key):
 
 
 def lookup(env, run_id, home, *, now=None):
+    # The launcher spelling determines the CLI service only after it is bound to this install.
+    # Vault and receipt access below stays anchored to the helper's canonical installation home.
+    denied = {'status': 'unverified' if run_id is not None else 'denied'}
+    try:
+        launch_home = launcher_runtime.paseo_home(env)
+        if not launch_home.is_absolute() or launch_home.resolve(strict=True) != home.resolve(strict=True):
+            return denied
+    except (OSError, RuntimeError):
+        return denied
+
     def selected():
         selector = launcher_runtime.claude_keychain_selector(env, home=home)
         if selector:
@@ -221,7 +231,7 @@ def lookup(env, run_id, home, *, now=None):
         except (OSError, ValueError):
             return {'status': 'unverified'}
     try:
-        return selected() or cli_login(env, home) or {'status': 'missing'}
+        return selected() or cli_login(env) or {'status': 'missing'}
     except (OSError, ValueError, AttributeError, TypeError):
         return {'status': 'denied'}
 

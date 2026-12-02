@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -52,6 +52,34 @@ test("T1 skips other providers, ordinary Claude, foreign endpoints, and other Pa
     f.session({ ANTHROPIC_BASE_URL: "https://example.invalid" }),
     f.session({ CLAUDE_CODE_USE_BEDROCK: "true" }), f.session({ PASEO_HOME: "/different-home" }),
   ]) assert.deepEqual(await f.source.discover(scope), []);
+});
+
+test("T2 forwards the effective launch's home spelling and distinguishes omission from an empty override", async (t) => {
+  const seen = [];
+  const f = await fixture(t, { read: async (_python, _helper, env, runId) => {
+    seen.push({ env, runId });
+    return { status: "missing" };
+  } });
+  const home = join(f.home, "account");
+  const alias = join(home, ".paseo");
+  await mkdir(home);
+  await symlink(f.home, alias, "dir");
+  await f.source.discover({ ...f.global, launch: { ...f.launch, env: { HOME: home } } });
+  const runId = randomUUID();
+  await f.source.discover(f.session({
+    HOME: home, PASEO_HOME: alias, CLAUDE_CONFIG_DIR: join(alias, "claude-home"),
+    CLAUDE_SECURESTORAGE_CONFIG_DIR: "", [runVariable]: runId,
+  }));
+  assert.equal(seen.length, 2);
+  assert.equal(seen[0].runId, null);
+  assert.equal(seen[0].env.HOME, home);
+  assert.equal(seen[0].env.PASEO_HOME, undefined);
+  assert.equal(seen[0].env.CLAUDE_CONFIG_DIR, undefined);
+  assert.equal(seen[0].env.CLAUDE_SECURESTORAGE_CONFIG_DIR, undefined);
+  assert.equal(seen[1].runId, runId);
+  assert.equal(seen[1].env.PASEO_HOME, alias);
+  assert.equal(seen[1].env.CLAUDE_CONFIG_DIR, join(alias, "claude-home"));
+  assert.equal(seen[1].env.CLAUDE_SECURESTORAGE_CONFIG_DIR, "");
 });
 
 test("T1/T4 changed selection between discovery and fetch and older sessions send zero requests", async (t) => {

@@ -28,7 +28,7 @@ class ClaudeUsageStateTests(unittest.TestCase):
         self.token = 'fixture-oauth-token-A'
 
     def lookup(self, env=None, run_id=None, **kwargs):
-        return usage.lookup(env or {}, run_id, self.home, **kwargs)
+        return usage.lookup({'PASEO_HOME': str(self.home), **(env or {})}, run_id, self.home, **kwargs)
 
     def set_vault(self, **selector):
         self.vault.write_text(json.dumps({'keychain': {'claude': selector}}))
@@ -110,8 +110,70 @@ class ClaudeUsageStateTests(unittest.TestCase):
                     def read(service, account, **_):
                         seen.append((service, account))
                         return json.dumps({'claudeAiOauth': {'accessToken': self.token}})
-                    self.assertEqual(usage.cli_login({**env, 'USER': 'fixture-user'}, self.home, keychain=read)['token'], self.token)
+                    launch_env = {'PASEO_HOME': str(self.home), 'USER': 'fixture-user', **env}
+                    self.assertEqual(usage.cli_login(launch_env, keychain=read)['token'], self.token)
                     self.assertEqual(seen, [(service, 'fixture-user')])
+
+    def test_T2_split_home_keychain_uses_launcher_spelling_for_aliases(self):
+        from hashlib import sha256
+
+        account_home = self.home/'account'
+        account_home.mkdir()
+        default_alias = account_home/'.paseo'
+        default_alias.symlink_to(self.home, target_is_directory=True)
+        alias = self.home/'paseo-alias'
+        alias.symlink_to(self.home, target_is_directory=True)
+        paths = [self.home/'claude-home', alias/'claude-home', default_alias/'claude-home']
+        services = {str(path): 'Claude Code-credentials-' + sha256(str(path).encode()).hexdigest()[:8]
+                    for path in paths}
+        plain = 'Claude Code-credentials'
+        tokens = {service: f'fixture-alias-token-{i}' for i, service in enumerate([*services.values(), plain])}
+        cases = [
+            ({'PASEO_HOME': str(alias)}, services[str(paths[1])]),
+            ({}, services[str(paths[2])]),
+            ({'PASEO_HOME': str(alias), 'CLAUDE_CONFIG_DIR': str(paths[0])}, services[str(paths[0])]),
+            ({'CLAUDE_CONFIG_DIR': str(paths[1])}, services[str(paths[1])]),
+            ({'PASEO_HOME': str(alias), 'CLAUDE_SECURESTORAGE_CONFIG_DIR': str(paths[0])}, services[str(paths[0])]),
+            ({'PASEO_HOME': str(alias), 'CLAUDE_SECURESTORAGE_CONFIG_DIR': ''}, plain),
+        ]
+        for extras, expected in cases:
+            env = {'HOME': str(account_home), 'USER': 'fixture-user', **extras}
+            with self.subTest(extras=list(extras)), patch.dict(os.environ, env, clear=True):
+                with (patch.object(launcher, 'find_cli', return_value='/fixture/claude'),
+                      patch.object(launcher.os, 'execve') as execute,
+                      patch('builtins.print')):
+                    launcher.launch('claude', [])
+                child = execute.call_args.args[2]
+                secure_dir = child.get('CLAUDE_SECURESTORAGE_CONFIG_DIR', child['CLAUDE_CONFIG_DIR'])
+                self.assertEqual(services[secure_dir] if secure_dir else plain, expected)
+
+                def security(command, **_):
+                    service = command[command.index('-s')+1]
+                    if service not in tokens:
+                        return subprocess.CompletedProcess(command, 44, stdout='')
+                    payload = json.dumps({'claudeAiOauth': {'accessToken': tokens[service]}})
+                    return subprocess.CompletedProcess(command, 0, stdout=payload)
+
+                with (patch.object(usage.sys, 'platform', 'darwin'),
+                      patch.object(launcher.subprocess, 'run', side_effect=security) as reads):
+                    result = usage.lookup(env, None, self.home)
+                    self.assertEqual(result.get('token'), tokens[expected])
+                    self.assertEqual([call.args[0][3] for call in reads.call_args_list], [expected])
+                    self.assertEqual(usage.lookup(env, self.run, self.home), {'status': 'unverified'})
+                    self.assertEqual(reads.call_count, 1)
+        self.assertFalse(self.state.exists())
+
+    def test_T2_alias_to_another_install_cannot_select_credentials_or_read_its_proof(self):
+        self.set_vault(service='fixture-service', account='fixture-account')
+        usage.record_launch(self.run, self.token, home=self.home)
+        other = self.home/'other'
+        other.mkdir()
+        alias = self.home/'moved-alias'
+        alias.symlink_to(other, target_is_directory=True)
+        with patch.object(launcher, 'claude_keychain_password') as reads:
+            self.assertEqual(self.lookup({'PASEO_HOME': str(alias)}), {'status': 'denied'})
+            self.assertEqual(self.lookup({'PASEO_HOME': str(alias)}, self.run), {'status': 'unverified'})
+            reads.assert_not_called()
 
     def test_T6_parallel_first_launch_no_overwrite_and_private_modes(self):
         ids = [str(uuid.uuid4()) for _ in range(8)]

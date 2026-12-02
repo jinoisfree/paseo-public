@@ -4,6 +4,7 @@ import datetime
 import fcntl
 import tempfile
 import plistlib
+import pwd
 import re
 import os
 from pathlib import Path
@@ -95,8 +96,22 @@ def paseo_cli(app=None, *, validate_version=True):
     return str(cli)
 
 
+def paseo_home(env):
+    if 'PASEO_HOME' in env:
+        return Path(env['PASEO_HOME'])
+    user_home = env['HOME'] if 'HOME' in env else pwd.getpwuid(os.getuid()).pw_dir
+    return Path(user_home or '/')/'.paseo'
+
+
+def claude_config_dir(env):
+    if 'CLAUDE_CONFIG_DIR' in env:
+        return env['CLAUDE_CONFIG_DIR']
+    # Claude hashes this spelling for its Keychain service. Resolving a symlink changes the login.
+    return str(paseo_home(env)/'claude-home')
+
+
 def owner_vault(home=None):
-    home = Path(os.environ.get('PASEO_HOME', Path.home()/'.paseo') if home is None else home)
+    home = paseo_home(os.environ) if home is None else Path(home)
     file = home/'owner/vault.json'
     return json.loads(file.read_text()) if file.exists() else {}
 
@@ -145,7 +160,7 @@ def launch(product, args):
         env.pop('ANTHROPIC_API_KEY', None)
         env.pop('ANTHROPIC_AUTH_TOKEN', None)
         env.pop('CLAUDE_CODE_OAUTH_TOKEN', None)
-        env.setdefault('CLAUDE_CONFIG_DIR', str(Path(env.get('PASEO_HOME', Path.home()/'.paseo'))/'claude-home'))
+        env['CLAUDE_CONFIG_DIR'] = claude_config_dir(env)
         if token:
             env['CLAUDE_CODE_OAUTH_TOKEN'] = token
         else:

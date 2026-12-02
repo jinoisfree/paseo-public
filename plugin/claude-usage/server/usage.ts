@@ -41,7 +41,7 @@ type Launch = z.infer<typeof launchSchema>;
 type Lookup = (python: string, helper: string, env: Env, runId: string | null) => Promise<Credential>;
 const lookupKeys = [
   "PASEO_CLAUDE_KEYCHAIN_SERVICE", "PASEO_CLAUDE_KEYCHAIN_ACCOUNT",
-  "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "USER",
+  "PASEO_HOME", "HOME", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "USER",
 ] as const;
 const MAX_LOCATORS = 512;
 const FALLBACK_RETRY_MS = 60_000;
@@ -219,7 +219,7 @@ export function createClaudeUsage({
       const launch = launchSchema.safeParse((scope as { launch?: unknown }).launch);
       const config = await configuredLaunch();
       if (!config || !launch.success || !await matches(launch.data, config.command)) return [];
-      const env = scope.kind === "session" ? scope.env : { ...process.env, ...launch.data.env };
+      const env = scope.kind === "session" ? scope.env : launch.data.env;
       if (!directAnthropic(env) || !await sameHome(env)) return [];
       const parsedId = runIdSchema.safeParse(env[runVariable]);
       const runId = scope.kind === "session" && parsedId.success ? parsedId.data : null;
