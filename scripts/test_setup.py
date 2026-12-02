@@ -55,6 +55,8 @@ class SetupTests(unittest.TestCase):
         original = Path(__file__).resolve().parents[1]
         for directory in ('launchd', 'modules', 'plugin/role-workflow/shared/presets'):
             shutil.copytree(original/directory, self.root/directory)
+        (self.root/'plugin/claude-usage').mkdir()
+        shutil.copy(original/'plugin/claude-usage/paseo-plugin.json', self.root/'plugin/claude-usage/paseo-plugin.json')
         (self.root/'plugin/role-workflow/server').mkdir()
         shutil.copy(original/'plugin/role-workflow/server/rules-content.ts', self.root/'plugin/role-workflow/server/rules-content.ts')
         (self.root/'package-lock.json').write_text('{}')

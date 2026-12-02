@@ -383,7 +383,9 @@
     "docs/changes/": "maintenance",
     "$PASEO_HOME/airport/": "installation",
     "$PASEO_HOME/airport/modules/": "equipment",
-    "plugin/codex-usage/": "equipment"
+    "plugin/codex-usage/": "equipment",
+    "plugin/claude-usage/": "equipment",
+    "$PASEO_HOME/airport/runtime/claude-usage/": "equipment"
   },
   "externalDependencies": [
     "다른 macOS 계정의 앱 공유·데몬",

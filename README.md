@@ -81,7 +81,9 @@ server 설비는 daemon-service(기본 B: foreground+KeepAlive, 선택 A: start+
 기본 variant는 module.json에서 읽으며 지시서의 명시된 variant가 우선합니다. update-watch는 B에서 kickstart -k 한 번, A에서는 stop → kickstart로 교체합니다.
 앱 버전 전환 뒤에는 운영 clone의 `check`·`doctor`를 읽기 전용으로 점검하고 실패하면 (버전, 설치 커밋)당 한 번 알립니다(자동 복구 없음).
 archive-rotate는 오래된 제품 세션을 `$PASEO_HOME/archive`에 보관한 뒤 원본을 옮깁니다(권장 30일).
-공통 설비는 Claude 분리 홈·실행기, Codex 실행기·계정 도구·사용량 플러그인입니다. 계정 이름은 금고의 codexAccounts에 직접 적습니다.
+공통 설비는 Claude 분리 홈·실행기·사용량 플러그인, Codex 실행기·계정 도구·사용량 플러그인입니다. Codex 계정 이름은 금고의 codexAccounts에 직접 적습니다.
+
+Claude 사용량은 Paseo 0.18.2 이상에서 공항 Claude 실행기를 사용할 때 표시됩니다. 기존 설치에서 쓰려면 `python3 scripts/setup.py enable claude-usage` 후 install을 실행합니다. 전역 조회는 현재 선택된 인증을 사용합니다. 금고 토큰을 사용한 세션은 실행 당시의 인증과 현재 인증이 일치할 때 사용량을 표시하고, 분리 홈 세션의 인증을 증명할 수 없으면 계정 확인 불가로 표시합니다.
 
 기존 등록·state·옛 공용 설정·공항 LaunchAgent 중 하나라도 있는데 profile 결정이 없으면 인자 없는 install은 **쓰기 전에 종료 2**로 멈춥니다.
 `./install.sh --profile server|desktop`으로 명시하세요. 새 홈에서만 desktop과 프로필 권장 설비를 기본으로 허가합니다.

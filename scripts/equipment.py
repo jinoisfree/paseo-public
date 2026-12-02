@@ -8,7 +8,7 @@ import shlex
 PREFIX = 'io.github.jinoisfree.paseo-public.'
 
 
-def conflicts(manifest, home, account):
+def conflicts(manifest, home, account, root=None):
     found = []
     for file in (home/'Library/LaunchAgents').glob('*.plist'):
         if file.stem.startswith(PREFIX):
@@ -50,13 +50,18 @@ def conflicts(manifest, home, account):
     for rule in manifest.get('conflicts', []):
         if rule['kind'] == 'plugin-source':
             for key, entry in account.get('plugins', {}).items():
-                if key == 'codex-usage':
+                if key == manifest['id']:
+                    if not (root and isinstance(entry, dict) and entry.get('source') == 'directory'
+                            and Path(entry.get('path') or '').resolve() == (root/'plugin'/key).resolve()):
+                        found.append({'kind': 'plugin-source', 'plugin': key})
+                    continue
+                if not isinstance(entry, dict):
                     continue
                 try:
                     body = (Path(entry.get('path', ''))/'index.server.ts').read_text()
                     if all(re.search(pattern, body) for pattern in rule['patterns']):
                         found.append({'kind': 'plugin-source', 'plugin': key})
-                except (OSError, TypeError):
+                except (OSError, TypeError, UnicodeError):
                     pass
         if rule['kind'] == 'provider-command':
             value = account.get('agents', {}).get('providers', {}).get(rule['provider'], {}).get('command')
@@ -67,7 +72,7 @@ def conflicts(manifest, home, account):
     return found
 
 
-def plan(root, home, account, recommended, policy, profile, fresh):
+def plan(root, home, account, recommended, policy, profile, fresh, paseo_version):
     grants = policy['decisions'].get('modules', {})
     wanted = set(recommended['profiles'][profile]['modules']) | set(grants)
     result = []
@@ -76,7 +81,7 @@ def plan(root, home, account, recommended, policy, profile, fresh):
         manifest = json.loads(file.read_text()) if file.exists() else {}
         grant = grants.get(module_id, {})
         allowed = grant.get('enabled', fresh and module_id in recommended['profiles'][profile]['modules'])
-        blocked = conflicts(manifest, home, account)
+        blocked = conflicts(manifest, home, account, root)
         reason = ('허가됨·충돌로 미설치' if allowed else '기존 구현과 충돌하여 설치 안 함') if blocked else '설비 허가 없음' if not allowed else '설치'
         result.append({'id': module_id, 'enabled': bool(allowed), 'variant': grant.get('variant', manifest.get('defaultVariant', 'A')),
                        'install': bool(allowed and not blocked), 'reason': reason, 'conflicts': blocked})
@@ -86,4 +91,16 @@ def plan(root, home, account, recommended, policy, profile, fresh):
             if module['id'] in ('update-watch', 'paseo-watchdog') and module['install']:
                 module['install'] = False
                 module['reason'] = 'daemon-service 설치가 허가되지 않아 설치 안 함'
+    if not any(row['id'] == 'claude-launcher' and row['install'] for row in result):
+        for row in result:
+            if row['id'] == 'claude-usage' and row['install']:
+                row['install'] = False
+                row['reason'] = 'claude-launcher 설치가 허가되지 않아 설치 안 함'
+    for row in result:
+        if row['id'] == 'claude-usage' and row['install']:
+            requirement = json.loads((root/'plugin/claude-usage/paseo-plugin.json').read_text())['requirements']['paseo']
+            stable = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:\+[-\w.]+)?', paseo_version)
+            if not stable or tuple(map(int, stable.groups())) < tuple(map(int, requirement.removeprefix('>=').split('.'))):
+                row['install'] = False
+                row['reason'] = f'Claude 사용량에 Paseo {requirement} 필요'
     return result

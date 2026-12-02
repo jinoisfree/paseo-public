@@ -6,7 +6,8 @@
   "license": "Apache-2.0",
   "workspaces": [
     "plugin/role-workflow",
-    "plugin/codex-usage"
+    "plugin/codex-usage",
+    "plugin/claude-usage"
   ],
   "scripts": {
     "test": "npm test --workspaces --if-present",

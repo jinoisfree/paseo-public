@@ -10,6 +10,7 @@ from pathlib import Path
 import plistlib
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -24,11 +25,45 @@ from equipment import plan as equipment_plan
 from claude_home import desired as claude_desired
 
 sys.path.insert(0, str(ROOT/'modules'))
-from launcher_runtime import tested_version, warn_version
+from launcher_runtime import app_version, tested_version, warn_version
+from claude_usage_runtime import DIRECTORY_FLAGS, STATE_PATH as CLAUDE_USAGE_STATE
 
 PREFIX = 'io.github.jinoisfree.paseo-public.'
 UPDATE_VERIFY_FILE = 'airport/runtime/update-verify.json'  # written by update-watch; removed with its permit
+USAGE_PLUGINS = ('codex-usage', 'claude-usage')
 STABLE_PATHS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']
+
+
+def usage_registration(plugin_id):
+    return {'source': 'directory', 'path': str(ROOT/'plugin'/plugin_id), 'enabled': True}
+
+
+def owns_usage_registration(plugin_id, entry):
+    return (isinstance(entry, dict) and entry.get('source') == 'directory'
+            and Path(entry.get('path') or '').resolve() == (ROOT/'plugin'/plugin_id).resolve())
+
+
+def remove_claude_usage_state(home):
+    descriptors = []
+    try:
+        descriptors.append(os.open(home.resolve(), DIRECTORY_FLAGS))
+        for component in CLAUDE_USAGE_STATE[:-1]:
+            descriptors.append(os.open(component, DIRECTORY_FLAGS, dir_fd=descriptors[-1]))
+            if os.fstat(descriptors[-1]).st_uid != os.getuid():
+                return
+        parent, name = descriptors[-1], CLAUDE_USAGE_STATE[-1]
+        target = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if target.st_uid != os.getuid():
+            return
+        if stat.S_ISLNK(target.st_mode):
+            os.unlink(name, dir_fd=parent)
+        elif stat.S_ISDIR(target.st_mode):
+            shutil.rmtree(name, dir_fd=parent)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    finally:
+        for descriptor in reversed(descriptors):
+            os.close(descriptor)
 
 
 def stable_path(node, python, home=None):
@@ -348,7 +383,8 @@ class Airport:
         return core, {'settings': desktop}, modules
 
     def module_plan(self, option=None):
-        return equipment_plan(ROOT, self.home, read_paseo(self.home), self.recommended, self.policy, self.profile(option), self.fresh)
+        return equipment_plan(ROOT, self.home, read_paseo(self.home), self.recommended, self.policy,
+                              self.profile(option), self.fresh, app_version(app_path(self.config)))
 
     def module_config(self):
         return {**self.config, 'moduleVariants': {m['id']: m['variant'] for m in self.module_plan()}}
@@ -397,6 +433,8 @@ class Airport:
         if 'update-watch' in disabled:
             (self.directory/UPDATE_VERIFY_FILE).unlink(missing_ok=True)
         if files_only:
+            if 'claude-usage' in disabled:
+                remove_claude_usage_state(self.directory)
             keep = {str(row['target']) for row in keep_rows}
             installed = self.record.setdefault('generatedFiles', [])
             files = {str(row['target']): row['target'] for row in module_files(disabled, self.home, self.module_config())
@@ -581,12 +619,13 @@ class Airport:
         plugins = copy.deepcopy(account.get('plugins', {}))
         desired = {'source': 'directory', 'path': str(ROOT/'plugin/role-workflow'), 'enabled': True}
         desired_plugins = {**plugins, 'role-workflow': desired}
-        if 'codex-usage' in ids:
-            desired_plugins['codex-usage'] = {'source': 'directory', 'path': str(ROOT/'plugin/codex-usage'), 'enabled': True}
-        if self.policy['decisions'].get('modules', {}).get('codex-usage', {}).get('enabled') is False:
-            usage = desired_plugins.get('codex-usage', {})
-            if usage.get('source') == 'directory' and Path(usage.get('path', '')).resolve() == (ROOT/'plugin/codex-usage').resolve():
-                desired_plugins.pop('codex-usage')
+        grants = self.policy['decisions'].get('modules', {})
+        for plugin_id in USAGE_PLUGINS:
+            if plugin_id in ids:
+                desired_plugins[plugin_id] = usage_registration(plugin_id)
+            elif (plugin_id == 'claude-usage' or grants.get(plugin_id, {}).get('enabled') is False
+                  ) and owns_usage_registration(plugin_id, plugins.get(plugin_id)):
+                desired_plugins.pop(plugin_id)
         changed_registration = plugins != desired_plugins
         if changed_registration:
             self.ensure_idle()
@@ -596,11 +635,13 @@ class Airport:
         activated = version(['git', 'rev-parse', 'HEAD'], self.home, raw=True)
         if not changed_registration and activated and self.record.get('activatedCommit') != activated:
             self.ensure_idle()
-            for plugin_id in ['role-workflow', *(['codex-usage'] if 'codex-usage' in ids else [])]:
+            for plugin_id in ['role-workflow', *(name for name in USAGE_PLUGINS if name in ids)]:
                 self.command('plugin', 'reload', plugin_id)
                 verify_registration(paseo, self.home, plugin_id=plugin_id)
-        if changed_registration and 'codex-usage' in ids:
-            verify_registration(paseo, self.home, plugin_id='codex-usage')
+        if changed_registration:
+            for plugin_id in USAGE_PLUGINS:
+                if plugin_id in ids:
+                    verify_registration(paseo, self.home, plugin_id=plugin_id)
         if activated: self.record['activatedCommit'] = activated
         self.install_modules([row for row in rows if row['target'].parent == agent_directory])
         # A variant B bootout can stop the daemon: finish every CLI mutation first.
@@ -709,11 +750,11 @@ class Airport:
         account = read_paseo(self.home)
         fully_active = True
         ids = self.expected()[2]
-        for plugin_id in ('role-workflow', 'codex-usage'):
+        for plugin_id in ('role-workflow', *USAGE_PLUGINS):
             plugin = account.get('plugins', {}).get(plugin_id, {})
-            owned = plugin.get('source') == 'directory' and Path(plugin.get('path', '')).resolve() == (ROOT/'plugin'/plugin_id).resolve()
+            owned = same_plugin(plugin) if plugin_id == 'role-workflow' else owns_usage_registration(plugin_id, plugin)
             if not owned: continue
-            if plugin.get('enabled') is False or account.get('pluginsEnabled') is False or (plugin_id == 'codex-usage' and plugin_id not in ids):
+            if plugin.get('enabled') is False or account.get('pluginsEnabled') is False or (plugin_id in USAGE_PLUGINS and plugin_id not in ids):
                 fully_active = False
                 self.refresh_event('skipped', '꺼 두었거나 허가하지 않은 플러그인 reload를 건너뜁니다: '+plugin_id)
                 continue
@@ -783,9 +824,10 @@ class Airport:
             except (OSError, ValueError):
                 actual = None
             rows += differences(expected, actual, 'LaunchAgent 틀', 'launchd.auto-update', strict=True)
-        if 'codex-usage' in ids:
-            usage = account.get('plugins', {}).get('codex-usage', {})
-            rows += differences({'source':'directory','path':str(ROOT/'plugin/codex-usage'),'enabled':True}, usage, '설비', 'plugins.codex-usage')
+        for plugin_id in USAGE_PLUGINS:
+            if plugin_id in ids:
+                usage = account.get('plugins', {}).get(plugin_id, {})
+                rows += differences(usage_registration(plugin_id), usage, '설비', 'plugins.'+plugin_id)
         if 'claude-home' in ids:
             desired_settings, links = claude_desired(ROOT, self.home, self.directory, self.policy)
             rows += differences(desired_settings, read_json(self.directory/'claude-home/settings.json'), '명세서 ⊕ 지시서', 'claudeHome.settings', strict=True)
@@ -928,9 +970,11 @@ class Airport:
         account = read_paseo(self.home)
         plugins = copy.deepcopy(account.get('plugins', {}))
         changed = False
-        usage = plugins.get('codex-usage', {})
-        if isinstance(usage, dict) and usage.get('path') and Path(usage['path']).resolve() == (ROOT/'plugin/codex-usage').resolve():
-            plugins.pop('codex-usage');account['plugins'] = plugins;changed = True
+        for plugin_id in USAGE_PLUGINS:
+            if owns_usage_registration(plugin_id, plugins.get(plugin_id)):
+                plugins.pop(plugin_id)
+                account['plugins'] = plugins
+                changed = True
         if same_plugin(plugins.get('role-workflow')):
             plugins.pop('role-workflow')
             account['plugins'] = plugins
@@ -974,6 +1018,7 @@ class Airport:
             backup(self.home)
             shutil.rmtree(self.directory/'owner')
         (self.directory/UPDATE_VERIFY_FILE).unlink(missing_ok=True)
+        remove_claude_usage_state(self.directory)
         self.record_file.unlink(missing_ok=True)
         return {'uninstalled': True, 'ownerPreserved': not purge}
 

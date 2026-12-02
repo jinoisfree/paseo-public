@@ -1,0 +1,5 @@
+{
+  "id": "claude-usage",
+  "description": "공항 Claude 런처의 계정 사용량",
+  "requirements": { "paseo": ">=0.18.2" }
+}

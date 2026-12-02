@@ -97,6 +97,7 @@
         "update-watch",
         "paseo-watchdog",
         "codex-usage",
+        "claude-usage",
         "codex-accounts",
         "claude-home",
         "claude-launcher",
@@ -112,6 +113,7 @@
       },
       "modules": [
         "codex-usage",
+        "claude-usage",
         "codex-accounts",
         "claude-home",
         "claude-launcher",

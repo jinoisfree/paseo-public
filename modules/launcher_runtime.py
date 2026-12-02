@@ -95,29 +95,53 @@ def paseo_cli(app=None, *, validate_version=True):
     return str(cli)
 
 
-def owner_vault():
-    home = Path(os.environ.get('PASEO_HOME', Path.home()/'.paseo'))
+def owner_vault(home=None):
+    home = Path(os.environ.get('PASEO_HOME', Path.home()/'.paseo') if home is None else home)
     file = home/'owner/vault.json'
     return json.loads(file.read_text()) if file.exists() else {}
+
+
+def claude_keychain_password(service, account, *, timeout=None):
+    try:
+        result = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', service,
+                                 '-a', account, '-w'], capture_output=True, text=True, check=False,
+                                timeout=timeout)
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        raise ValueError('Claude 키체인 조회를 실행할 수 없습니다. 권한을 확인하세요.') from None
+    if result.returncode not in (0, 44):
+        raise ValueError('Claude 키체인 조회가 거부됐습니다. 키체인 권한을 확인하세요.')
+    return (result.stdout.strip() or None) if result.returncode == 0 else None
+
+
+def claude_keychain_selector(env, *, home=None):
+    vault = owner_vault() if home is None else owner_vault(home)
+    credential = vault.get('keychain', {}).get('claude', {})
+    service = credential.get('service') or env.get('PASEO_CLAUDE_KEYCHAIN_SERVICE')
+    account = credential.get('account') or env.get('PASEO_CLAUDE_KEYCHAIN_ACCOUNT')
+    return (service, account) if service and account else None
+
+
+def selected_claude_token(env):
+    selector = claude_keychain_selector(env)
+    return claude_keychain_password(*selector) if selector else None
 
 
 def launch(product, args):
     cli = find_cli(product)
     env = dict(os.environ)
     if product == 'claude':
-        credential = owner_vault().get('keychain', {}).get('claude', {})
-        service = credential.get('service') or env.get('PASEO_CLAUDE_KEYCHAIN_SERVICE')
-        account = credential.get('account') or env.get('PASEO_CLAUDE_KEYCHAIN_ACCOUNT')
-        token = None
-        if service and account:
+        token = selected_claude_token(env)
+        run_id = env.pop('PASEO_AIRPORT_CLAUDE_RUN_ID', None)
+        # Version/catalog calls can inherit the launch env. Only the live SDK stream proves a run.
+        if run_id and any(
+            args[index:index+2] == ['--input-format', 'stream-json'] for index in range(len(args))
+        ):
             try:
-                result = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', service,
-                                         '-a', account, '-w'], capture_output=True, text=True, check=False)
-            except OSError:
-                raise ValueError('Claude 키체인 조회를 실행할 수 없습니다. 권한을 확인하세요.') from None
-            if result.returncode not in (0, 44):
-                raise ValueError('Claude 키체인 조회가 거부됐습니다. 키체인 권한을 확인하세요.')
-            token = result.stdout.strip() if result.returncode == 0 else None
+                from claude_usage_runtime import record_launch
+                record_launch(run_id, token)
+            except (ImportError, OSError, ValueError):
+                # Usage attribution is optional for an otherwise valid Claude launch.
+                pass
         env.pop('ANTHROPIC_API_KEY', None)
         env.pop('ANTHROPIC_AUTH_TOKEN', None)
         env.pop('CLAUDE_CODE_OAUTH_TOKEN', None)

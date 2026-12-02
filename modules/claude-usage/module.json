@@ -1,0 +1,17 @@
+{
+  "id": "claude-usage",
+  "description": "공항 Claude 런처 계정의 사용량 플러그인",
+  "requires": ["Paseo.app", "python3", "macOS-keychain"],
+  "installationImpact": ["claude-usage 등록과 실행별 사용량 확인 상태"],
+  "installs": [
+    {
+      "source": "modules/claude_usage_runtime.py",
+      "target": "$INSTALL_ROOT/modules/claude_usage_runtime.py"
+    }
+  ],
+  "vaultKeys": [],
+  "policyKeys": ["decisions.modules"],
+  "conflicts": [
+    { "kind": "plugin-source", "patterns": ["registerUsageSource", "claude-paseo"] }
+  ]
+}
