@@ -7,7 +7,7 @@
 // A new `scenario` resets role reply counters so independent cases do not consume each other.
 // usage: node fake-models.mjs <port> <controlFile> <logFile>
 import { createServer } from "node:http";
-import { appendFileSync, readFileSync, existsSync } from "node:fs";
+import { appendFileSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 
 const [port, controlFile, logFile] = process.argv.slice(2);
 const turns = { plan: 0, execute: 0, reviewer: 0 };
@@ -125,7 +125,7 @@ createServer((req, res) => {
     if (!req.url.startsWith("/v1/messages")) return json(404, { error: "fixture" });
     if (req.url.includes("count_tokens")) return json(200, { input_tokens: 10 });
     const settings = control();
-    const { mode = "text", command = "" } = settings;
+    let { mode = "text", command = "" } = settings;
     let { text = "Done." } = settings;
     const system = JSON.stringify(parsed.system ?? "");
     const role = system.includes("당신은 계약7 첫 계획의") ? "reviewer" : system.includes("당신은 이 사용자의 구현 역할이다") ? "execute" : "plan";
@@ -143,17 +143,52 @@ createServer((req, res) => {
     const lastUser = (parsed.messages ?? []).filter((m) => m.role === "user").at(-1);
     const last = textOf(lastUser?.content);
     if (settings.parallelGate && (parsed.tools ?? []).length) {
-      if (role === "execute") {
-        const deadline = Date.now()+90000;
-        while (!existsSync(settings.parallelGate) && Date.now()<deadline && !res.destroyed)
-          await new Promise(resolve=>setTimeout(resolve,25));
-        const summary = last.includes("B만 수정") ? "B 보완 완료" : "갈래 결과";
-        text = "<paseo-workflow>"+JSON.stringify({status:"result",summary,next:"",handoff:"갈래 보고"})+"</paseo-workflow>";
-      } else {
-        const branch = /갈래 ([ABC]) 검토\./.exec(last)?.[1];
-        if (branch) {
-          const revise = branch === "B" && !last.includes("결과 보고: B 보완 완료") && !last.includes("B 보완 완료\n갈래 보고");
-          text = "<paseo-workflow>"+JSON.stringify({status:revise?"plan":"complete",branch,summary:"갈래 검토",next:revise?"B만 수정":"",handoff:"갈래 검토 완료"})+"</paseo-workflow>";
+      const request=(parsed.messages ?? []).filter(m=>m.role==="user").map(m=>textOf(m.content)).findLast(t=>t.includes("이번 지시:")) ?? last;
+      const instruction=request.split("이번 지시:").at(-1).trim();
+      const toolResult=Array.isArray(lastUser?.content) && lastUser.content.find(b=>b.type==="tool_result");
+      const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
+      const waitFile=async(file)=>{
+        const deadline=Date.now()+90000;
+        while(!existsSync(file) && Date.now()<deadline && !res.destroyed) await new Promise(resolve=>setTimeout(resolve,25));
+        if(!existsSync(file)) throw Error("fixture gate timeout");
+      };
+      if(role==="execute"){
+        const root=settings.parallelGate.slice(0,settings.parallelGate.lastIndexOf("/"));
+        await waitFile(root+"/parallel.start");
+        const fx=control().fixture;
+        const id=Object.keys(fx.children).find(id=>request.includes(fx.children[id].path));
+        const tree=fx.children[id];
+        const revise=instruction.includes("B만 수정");
+        if (!revise && id!=="B") await waitFile(settings.parallelGate);
+        if(!toolResult){
+          if(revise) command="git -C "+quote(tree.path)+" push origin "+quote(tree.branch);
+          else command="cd "+quote(tree.path)+" && touch "+id+".ts && git add "+id+".ts && git commit -m "+id;
+          mode="tool";
+        } else if(revise){
+          if(/role-workflow-approval-required|role-workflow: 에이전트는 git push/.test(JSON.stringify(toolResult.content)))
+            writeFileSync(root+"/parallel.denied","blocked");
+          await waitFile(settings.parallelGate);
+        }
+        text="<paseo-workflow>"+JSON.stringify({status:"result",summary:revise?"B 보완 완료":"갈래 결과",next:"",handoff:"갈래 보고"})+"</paseo-workflow>";
+      }else if(instruction.startsWith("병렬 통합 worktree:")){
+        const fx=settings.fixture, tree=fx.integrated, log=fx.root+"/integration-check.log", verdict=fx.root+"/parallel-verdict.md";
+        const branches=JSON.parse(instruction.split("\n").find(line=>line.startsWith("갈래 순서: ")).slice("갈래 순서: ".length));
+        if(!toolResult){
+          mode="tool";
+          command=["cd "+quote(tree),...branches.map(b=>"git merge --no-ff --no-edit "+quote(b.acceptedSha)),
+            "git diff --check > "+quote(log),"git rev-parse HEAD > "+quote(fx.root+"/parallel.sha"),"echo 완료 > "+quote(verdict)].join(" && ");
+        } else {
+          const commit=existsSync(fx.root+"/parallel.sha")?readFileSync(fx.root+"/parallel.sha","utf8").trim():"missing";
+          text="<paseo-workflow>"+JSON.stringify({status:"complete",summary:"통합 검증 완료",next:"",handoff:"승인 대기",
+            verdict:{path:verdict,judgement:"완료",condition:"단일 모델"},
+            pushTargets:[{repository:fx.repository,branch:fx.branch,remote:"origin",commit}],
+            verification:[{command:"git diff --check",cwd:tree,logPath:log,exitCode:0,commit}]})+"</paseo-workflow>";
+        }
+      }else{
+        const branch=/^갈래 ([ABC]) 검토\./.exec(instruction)?.[1];
+        if(branch){
+          const revise=branch==="B" && !instruction.includes("B 보완 완료");
+          text="<paseo-workflow>"+JSON.stringify({status:revise?"plan":"complete",branch,summary:"갈래 검토",next:revise?"B만 수정":"",handoff:"갈래 검토 완료"})+"</paseo-workflow>";
         }
       }
     }

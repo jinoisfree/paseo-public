@@ -156,8 +156,8 @@ const agentFile = (id) => {
     });
   return walk(join(home, "agents"))[0];
 };
-const runAgent = async (prompt, provider = "claude") => {
-  const result = await cli("run", "--provider", provider, "--cwd", work, "--wait-timeout", "120s", "--json", prompt);
+const runAgent = async (prompt, provider = "claude", cwd = work) => {
+  const result = await cli("run", "--provider", provider, "--cwd", cwd, "--wait-timeout", "120s", "--json", prompt);
   const id = /"agentId":\s*"([^"]+)"/.exec(result.stdout)?.[1];
   if (!id) throw new Error(`agent did not start: ${result.stdout}${result.stderr}`.slice(0, 600));
   return id;
@@ -1018,13 +1018,20 @@ try {
   });
 
   await step("contract 8 parallel tabs survive restart and only B receives a revision", async () => {
+    const parallelRemote=join(root,"parallel.git"), repository=join(root,"parallel-repo");
+    for (const args of [["clone","--bare",work,parallelRemote],["clone",parallelRemote,repository],
+      ["-C",repository,"config","user.name","Fixture"],["-C",repository,"config","user.email","fixture@example.invalid"]]) {
+      const result=await run("git",args);assert(result.code===0,result.stderr);
+    }
+    const refs=async()=>{const result=await run("git",["ls-remote",parallelRemote]);assert(result.code===0,result.stderr);return result.stdout;};
+    const beforeRefs=await refs();
     const branches = ["A","B","C"].map(id => ({id,title:id,files:[id+".ts"],dependsOn:[],difficulty:"보통"}));
     const decision = {status:"plan",summary:"병렬 계획",next:"갈래별 변경",handoff:"e2e",branches,
-      recommendedBranches:3,requiredChecks:[{id:"unit",command:"npm test"}]};
+      recommendedBranches:3,requiredChecks:[{id:"unit",command:"git diff --check"}]};
     const text = `<paseo-workflow>${JSON.stringify(decision)}</paseo-workflow>`;
     writeFileSync(control, JSON.stringify({mode:"role",scenario:"parallel-setup",parallelGate:join(root,"parallel.release"),plan:[text,text]}));
     try {
-      const planner = await runAgent("병렬개발");
+      const planner = await runAgent("병렬개발","claude",repository);
       const view = async () => (await rpc("workflow.status",{})).workflows.find(w => w.planAgentId === planner);
       const flow = await waitFor("held parallel plan",async () => {
         const w = await view();
@@ -1057,8 +1064,19 @@ try {
         assert(tab.workspaceId===runtime().parent.plan.workspaceId && tab.launchEnv?.GIT_COMMITTER_EMAIL===child.execute.env.GIT_COMMITTER_EMAIL,
           "wrong persisted tab or committer for "+child.branchId);
       }
-      // Hold delivery receipts on disk while each provider finishes. A daemon restart
-      // can then recover the unconsumed responses from the three real agent timelines.
+      const cfg=JSON.parse(readFileSync(control,"utf8"));
+      const runState=runtime().parent.parallel.execution;
+      const prefix=flow.number+"-"+flow.id.slice(0,8);
+      cfg.fixture={repository,root,branch:runState.baseBranch,integrated:join(root,".worktrees","rw-"+prefix+"-int"),
+        children:Object.fromEntries(sent.map(child=>[child.branchId,child.worktree]))};
+      writeFileSync(control,JSON.stringify(cfg));
+      writeFileSync(join(root,"parallel.start"),"ready");
+      const receipts=await waitFor("B revision sent while A and C remain pending",async()=>{
+        const children=runtime().children;
+        return children.some(w=>w.branchId==="B" && w.pending?.stage==="sent" && w.pending.prompt.includes("B만 수정")) && children;
+      },60000);
+      await waitFor("actual branch tab push denial",async()=>existsSync(join(root,"parallel.denied")));
+      assert(await refs()===beforeRefs,"branch tab changed the bare remote");
       const disabled=await cli("plugin","disable","role-workflow");assert(disabled.code===0,disabled.stderr);
       writeFileSync(join(root,"parallel.release"),"ready");
       await waitFor("three replies recorded while plugin is offline",async()=>{
@@ -1068,21 +1086,40 @@ try {
         }));
         return replies.every(Boolean);
       });
-      assert(sent.every(w=>runtime().children.find(child=>child.id===w.id)?.pending?.id===w.pending.id),"offline delivery receipt replaced");
+      assert(receipts.every(w=>runtime().children.find(child=>child.id===w.id)?.pending?.id===w.pending.id),"offline delivery receipt replaced");
       await client.close();client=null;await stop(daemon);await startDaemon();
       const enabled=await cli("plugin","enable","role-workflow");assert(enabled.code===0,enabled.stderr);
       await waitFor("parallel state after restart",async()=> (await view())?.parallel?.execution);
 
       const finished=await waitFor("parallel integration wait",async()=>{
-        const p=runtime().parent;return p.detail.includes("통합 기능 미구현") && p;
+        const p=runtime().parent;return p.status==="completed" && p;
       },120000);
-      assert(finished.status==="needs_input" && Object.values(finished.parallel.execution.branches).every(b=>b.status==="accepted"),"branch acceptance lost");
+      assert(finished.pushTargets.length===1 && Object.values(finished.parallel.execution.branches).every(b=>b.status==="accepted"),"branch acceptance lost");
       const liveApi=createPaseoApi(client);
       for (const child of runtime().children) {
         const items=(await liveApi.agents.ref(child.execute.id).timeline.refetch({direction:"tail",limit:100})).entries;
         const prompts=items.filter(row=>row.item.type==="user_message" && row.item.text.includes("작업 ID:"));
         assert(prompts.length===(child.branchId==="B"?2:1),"unexpected deliveries for "+child.branchId+": "+prompts.length);
       }
+      const candidate=finished.pushTargets[0];
+      const preview=await rpc("workflow.push-prepare",{id:flow.id});
+      assert(preview.targets.length===1 && preview.targets[0].commit===candidate.commit,"wrong approval preview");
+      assert(await refs()===beforeRefs,"remote changed before approval");
+      // Only this scenario's temporary bare repository receives the test approval.
+      const pushed=await rpc("workflow.push-execute",{id:flow.id,requestId:preview.id,approved:true});
+      assert(pushed.state==="pushed",pushed.error);
+      const cleaned=await waitFor("parallel worktree cleanup",async()=>{
+        const run=runtime().parent.parallel.execution;
+        return (run.cleanupWarning || run.cleaned?.length===4) && run;
+      });
+      assert(!cleaned.cleanupWarning,cleaned.cleanupWarning);
+      for (const tree of [...sent.map(child=>child.worktree),finished.worktree]) {
+        assert(!existsSync(tree.path),"retained checkout "+tree.path);
+        const list=await run("git",["-C",repository,"branch","--list",tree.branch]);
+        assert(list.code===0 && !list.stdout.trim(),"retained branch "+tree.branch);
+      }
+      for (const child of sent) assert((await liveApi.agents.ref(child.execute.id).refresh()).agent.archivedAt,"active branch tab");
+      assert(!(await liveApi.agents.ref(planner).refresh()).agent.archivedAt,"planner was archived");
     } finally { writeFileSync(control, JSON.stringify({mode:"text",text:"2"})); }
   });
 
