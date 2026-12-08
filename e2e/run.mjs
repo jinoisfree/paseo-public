@@ -1189,6 +1189,9 @@ try {
       assert(await git("-C",b,"rev-parse","HEAD")===before&&readFileSync(join(b,"existing.txt"),"utf8")==="preserved",
         "original branch or files changed");
       await page.screenshot({path:join(root,"parallel-basis-successor.png"),fullPage:true});
+      writeFileSync(acceptGate,"accept");
+      const all=await waitFor("successor finishes its dependent first delivery",()=>receipts().some(row=>row.branch==="E")&&receipts(),60000);
+      assert(all.map(row=>row.branch).sort().join("")==="ABCDE","successor dependency received twice or not at all");
     } finally {
       writeFileSync(acceptGate,"end");
       await browser.close();

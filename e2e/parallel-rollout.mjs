@@ -165,7 +165,7 @@ export async function parallelRollout({
     writeFileSync(acceptGate,"allow late old hook");
     await runAgent("독립 작업의 저장 확인","claude",work);
     await restart(bin);
-    assert(receipts().length===counts,"previous plugin dispatched a queued branch");
+    assert(receipts().length===counts,"a queued branch was delivered during rollback or on the previous plugin");
     assert(JSON.stringify(runtime().children.map(row=>row.id))===JSON.stringify(oldIds),"old plugin changed child IDs");
     const projected = read(join(stateDir,"state.json"));
     assert(!projected.parallelRuntime?.[flow.id] && !existsSync(join(stateDir,"parallel",flow.id+".json")),

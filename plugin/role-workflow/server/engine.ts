@@ -1501,12 +1501,21 @@ export class WorkflowEngine {
         child.lastInstruction = instruction;
         await this.save();
         await this.advance(child);
+        if (p.updateReceipt && child.status === "error") {
+          w.status = "needs_input";
+          this.touch(w, branch.id + " 갈래의 첫 전달을 확인한 뒤 나머지 갈래를 시작합니다.");
+          await this.save();
+          break;
+        }
       } catch (error) {
         state.status = "failed";
         state.issue = String(error);
         w.status = "needs_input";
         this.touch(w, branch.id + " 갈래 생성 실패: " + state.issue);
         await this.save();
+        // The first updater can roll back while this instance is still handling the call.
+        // Stop opening siblings on a failed update-round transition.
+        if (p.updateReceipt) break;
       }
     }
   }
@@ -1927,6 +1936,8 @@ export class WorkflowEngine {
     }
     if (!p.execution) return null;
     const children = (await this.db()).workflows.filter(row => row.parentId === w.id);
+    if (Object.values(p.execution.branches).some(row => row.childId && !children.some(child => child.id === row.childId)))
+      return "저장된 갈래에 연결된 자식 작업이 누락되었습니다.";
     const origin = await this.probe?.identity?.(w.cwd);
     if (!origin) return "병렬 작업의 원래 저장소를 확인할 수 없습니다.";
     for (const child of children) {
@@ -1953,7 +1964,8 @@ export class WorkflowEngine {
       row.status = "queued";
       row.issue = "";
     }
-    if (interrupted.length && w.status === "needs_input" && !w.asker) w.status = "active";
+    if ((interrupted.length || children.some(child => child.status === "error" && child.pending?.stage === "sending")) &&
+        w.status === "needs_input" && !w.asker) w.status = "active";
     return null;
   }
   private async confirmParallelProgress(parent: Workflow, branchId?: string) {
@@ -4906,7 +4918,9 @@ export class WorkflowEngine {
   }
   private async bindParallelUpdate(w: Workflow) {
     const p = w.parallel;
-    if (p?.runtimeVersion !== 2 || p.updateReceipt) return;
+    if (p?.runtimeVersion !== 2) return;
+    if (p.updateReceipt && await this.parallelUpdate?.updated(p.updateReceipt).catch(() => false)) delete p.updateReceipt;
+    if (p.updateReceipt) return;
     p.updateReceipt = await this.parallelUpdate?.applying();
   }
   /** A send that may or may not have arrived is settled from the conversation, never resent. */

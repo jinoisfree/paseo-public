@@ -362,6 +362,12 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
   </View>;
   if (!plan || !parallel.planVersion) return <Text style={styles.muted}>갈래 계획을 기다립니다.</Text>;
   const issue = parallel.basisIssue ?? (!plan.requiredBaseCommit ? "missing" : undefined);
+  const issueLabel = {
+    missing: "계획에 개발 기준 커밋이 빠져 있습니다.",
+    invalid: "요구 기준 또는 인계서의 개발 기준을 확인할 수 없습니다.",
+    excluded: "현재 폴더의 HEAD에 요구 기준이 포함되지 않습니다.",
+    changed: "승인 또는 선택 뒤 폴더의 기준이 달라졌습니다.",
+  };
   const planVersion = parallel.planVersion;
   const resize = Number(count) !== plan.branches.length;
   const validCount = /^\d+$/.test(count) && Number(count) >= MIN_BRANCHES && Number(count) <= MAX_BRANCHES;
@@ -386,6 +392,7 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
   return <View style={styles.box}>
     <Text selectable style={styles.text}>요구 기준 {plan.requiredBaseCommit ?? "보완 필요"}{"\n"}배정 후보 {parallel.baseCommit ?? "확인 불가"}</Text>
     {(issue || parallel.successor) && <View style={styles.box}>
+      {issue && <Text style={styles.muted}>{issueLabel[issue]}</Text>}
       {option("배정 후보 다시 확인",false,()=>void requestRecovery("basis"))}
       {!parallel.successor && option("기준 보완 요청",false,()=>void requestRecovery("replan"))}
       {!parallel.successor && (issue === "excluded" || issue === "changed") &&

@@ -185,7 +185,8 @@ createServer((req, res) => {
         const root=settings.parallelGate.slice(0,settings.parallelGate.lastIndexOf("/"));
         await waitFile(root+"/parallel.start");
         const fx=control().fixture;
-        const id=Object.keys(fx.children).find(id=>request.includes(fx.children[id].path));
+        const id=Object.keys(fx?.children ?? {}).find(id=>request.includes(fx.children[id].path));
+        if (!id) return json(409,{error:"request did not belong to the isolated parallel integration fixture"});
         const tree=fx.children[id];
         const revise=instruction.includes("B만 수정");
         if (!revise && id!=="B") await waitFile(settings.parallelGate);

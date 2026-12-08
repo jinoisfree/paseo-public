@@ -58,7 +58,7 @@ async function running(t, dependent = false, beforeStart) {
     );
   let seq = 0;
   async function finish(agent, status, extra = {}) {
-    const w = (await f.engine.db()).workflows.find((w) => w.plan?.id === agent || w.execute?.id === agent);
+    const w = (await f.engine.db()).workflows.find((w) => w.plan?.id === agent || w.execute?.id === agent || w.reviewer?.id === agent);
     const key = "response-" + ++seq,
       text = block(status, extra),
       receipt = w.pending?.id;
@@ -151,6 +151,99 @@ test("AT4 a lost first-send response is recovered from the same child history wi
   assert.equal(A.pending.stage,"sent");
   assert.equal(f.sent.filter(row=>row.id===A.execute.id).length,1);
 });
+
+test("AT4 an already registered worktree reconnects to its reserved child and first delivery", async t => {
+  const {f,parent,children,git} = await running(t,false,async ({f})=>{
+    const verify = f.engine.checkParallelCheckout.bind(f.engine);
+    let interrupted = false;
+    f.engine.checkParallelCheckout = async (...args) => {
+      if (!interrupted && args[1].branch.endsWith("-b-A")) {
+        interrupted = true;
+        throw new Error("interrupted after worktree registration");
+      }
+      await verify(...args);
+    };
+  });
+  const state = parent.parallel.execution.branches.A;
+  const expected = state.launch;
+  assert.equal(state.childId,null);
+  assert.equal(git(expected.path,["rev-parse","HEAD"]),state.base);
+  await f.restart();
+  const response = await f.engine.recoverParallel({id:parent.id,holdId:parent.heldApproval.id,action:"confirm",branchId:"A"});
+  assert.equal(response.ok,true,response.detail);
+  const {A} = await children();
+  assert.equal(A.id,expected.childId);
+  assert.equal(A.execute.id,expected.agentId);
+  assert.deepEqual(f.sent.filter(row=>row.id===A.execute.id).map(row=>row.messageId),[expected.deliveryId]);
+});
+
+test("AT3 a branch that changes HEAD after its agent connects receives no first instruction", async t => {
+  const {f,children} = await running(t,false,async ({f,git})=>{
+    const create = f.port.create;
+    f.port.create = async (w,role,member) => {
+      const space = await create(w,role,member);
+      if (w.branchId==="A") git(w.worktree.path,["commit","--allow-empty","-m","wrong head"]);
+      return space;
+    };
+  });
+  const {A,B} = await children();
+  assert.equal(A.status,"error");
+  assert.match(A.detail,/HEAD/);
+  assert.equal(f.sent.filter(row=>row.id===A.execute.id).length,0);
+  assert.equal(f.sent.filter(row=>row.id===B.execute.id).length,1);
+});
+
+for (const cut of ["queued review", "review received", "recording received", "passed saved"]) {
+  test("AT2-R review reservation recovers at " + cut, async t => {
+    let diskCut;
+    const {f,parent,children,finish} = await running(t,false,async ({f,start})=>{
+      f.port.reviewerModes = async () => ({enabled:true,modes:["auto"]});
+      start.review = {enabled:true,...choice};
+      if (cut === "queued review") {
+        const advance = f.engine.advance.bind(f.engine);
+        f.engine.advance = async w => {
+          if (w.pending?.role === "reviewer" && w.pending.stage === "queued") return;
+          await advance(w);
+        };
+      }
+      if (cut === "review received" || cut === "recording received") {
+        const send = f.port.send;
+        f.port.send = async (...args) => {
+          const target = cut === "review received" ? "첫 계획을 읽기 전용으로 검증하세요" : "계획 검증 결과를";
+          if (!diskCut && args[1].includes(target))
+            diskCut = await readFile(path.join(f.dir,"parallel-v2",f.id+".json"));
+          await send(...args);
+        };
+      }
+    });
+    const reopen = async () => {
+      if (diskCut) await writeFile(path.join(f.dir,"parallel-v2",f.id+".json"),diskCut);
+      await f.restart();
+      await f.engine.tick();
+    };
+    if (cut === "queued review" || cut === "review received") await reopen();
+    const current = await f.live();
+    const reviewer = current.reviewer.id;
+    assert.equal(f.sent.filter(row=>row.id===reviewer).length,1);
+    await finish(reviewer,"result",{planReview:{verdict:"APPROVED",planHash:parent.parallel.planVersion,findings:[]}});
+    if (cut === "recording received") await reopen();
+    assert.equal(Object.keys(await children()).length,0);
+    if (cut === "passed saved") {
+      f.engine.startParallel = async () => {
+        diskCut = await readFile(path.join(f.dir,"parallel-v2",f.id+".json"));
+        return {ok:false,detail:"실행 생성 전 중단"};
+      };
+    }
+    await finish("A","note");
+    if (cut === "passed saved") {
+      assert.equal(Object.keys(await children()).length,0);
+      await reopen();
+    }
+    assert.equal(Object.keys(await children()).length,3);
+    assert.equal(f.sent.filter(row=>row.id===reviewer).length,1);
+    assert.equal(f.sent.filter(row=>row.id==="A"&&row.prompt.includes("계획 검증 결과를")).length,1);
+  });
+}
 
 test("AT-06/07/09/10/19b parallel delivery, restart, ordered review and revision", async (t) => {
   const { f, version, start, children, finish } = await running(t);
