@@ -45,3 +45,13 @@ for (const after of ["일반개발","연합개발","병렬개발","개발 안 �
     assert.equal(!!w.parallel, after === "병렬개발");
   });
 }
+
+test("unanswered review survives single planning and federation", async t => {
+  const f = await fixture(t, {contract:8, mode:"undecided"});
+  await f.say("브레인스토밍");
+  await f.say("단일개발");
+  assert.equal((await f.live()).singlePlan.review, null);
+  await f.restart();
+  await f.say("연합개발");
+  assert.equal((await f.live()).reviewSelection.enabled, null);
+});

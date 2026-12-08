@@ -23,11 +23,20 @@ export const parallelPlanSchema = z.object({
 }).superRefine(({ branches }, ctx) => {
   const parents = new Map(branches.map(branch => [branch.id, branch.dependsOn[0]]));
   const files = new Set<string>();
+  const directories = new Set<string>();
   if (parents.size !== branches.length)
     ctx.addIssue({ code: "custom", message: "갈래 ID가 중복됩니다" });
   for (const branch of branches) {
     for (const file of branch.files) {
-      if (files.has(file)) ctx.addIssue({ code: "custom", message: "담당 파일 중복: " + file });
+      const parts = file.split("/");
+      let prefix = "";
+      let overlap = files.has(file) || directories.has(file);
+      for (const part of parts.slice(0, -1)) {
+        prefix = prefix ? prefix + "/" + part : part;
+        if (files.has(prefix)) overlap = true;
+        directories.add(prefix);
+      }
+      if (overlap) ctx.addIssue({ code: "custom", message: "담당 파일 중복: " + file });
       files.add(file);
     }
     const visited = new Set([branch.id]);

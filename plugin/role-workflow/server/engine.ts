@@ -152,7 +152,7 @@ const workflowSchema = z.object({
   parallel: parallelStateSchema.nullable().optional(),
   parentId: z.string().nullable().optional(),
   branchId: branchIdSchema.nullable().optional(),
-  singlePlan: z.object({ stage: z.literal("planning"), review: z.boolean() }).nullable().optional(),
+  singlePlan: z.object({ stage: z.literal("planning"), review: z.boolean().nullable() }).nullable().optional(),
   contract: z.number().int().positive().default(1),
   completeRepairs: z.number().int().nonnegative().default(0),
   verdict: verdictRecordSchema.nullable().default(null),
@@ -3123,14 +3123,14 @@ export class WorkflowEngine {
     if (w.contract < 8 || w.mode !== "undecided" || !w.plan || !modeLabels(w).includes(label)) return false;
     if (label === "브레인스토밍") await this.startBrainstorm(w);
     else if (label === "단일개발") {
-      w.singlePlan = {stage: "planning", review: review ?? false};
+      w.singlePlan = {stage: "planning", review: review ?? null};
       w.brainstorm = false;
       this.touch(w, "단일 계획을 작성한 뒤 일반개발 또는 연합개발을 선택하세요.");
     } else if (label !== "개발 안 함") {
       const mode = label === "일반개발" ? "general" : "federated";
       if (mode === "federated" && !await this.allowMode(w, mode)) { await this.save(); return false; }
       if (label === "병렬개발") w.parallel = {enabled:true, planVersion:null, plan:null};
-      const selectedReview = w.singlePlan?.review ?? review;
+      const selectedReview = w.singlePlan ? w.singlePlan.review : review;
       if (mode === "federated" && selectedReview !== undefined) w.reviewSelection.enabled = selectedReview;
       w.singlePlan = null;
       w.brainstorm = false;

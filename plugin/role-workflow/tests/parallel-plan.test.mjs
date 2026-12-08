@@ -69,3 +69,16 @@ test("AT-03 valid plan stores its canonical version without starting an executor
   assert.equal((await f.live()).parallel.planVersion, decisionHash(parseDecision(block("plan", plan()), true)));
   assert.equal(f.created.length, 0);
 });
+
+test("branch file ownership respects directory boundaries in both orders", () => {
+  for (const [first, second, valid] of [
+    ["server", "server/engine.ts", false],
+    ["server/engine.ts", "server", false],
+    ["server/a.ts", "server/ab.ts", true],
+  ]) {
+    const input = plan();
+    input.branches[0].files = [first];
+    input.branches[1].files = [second];
+    assert.equal(parallelPlanSchema.safeParse(input).success, valid);
+  }
+});
