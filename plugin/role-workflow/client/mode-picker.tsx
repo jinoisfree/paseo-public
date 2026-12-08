@@ -30,7 +30,7 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
     [c],
   );
   const pick = useCallback(
-    async (mode: "brainstorm" | "general" | "federated") => {
+    async (mode: "parallel" | "brainstorm" | "general" | "federated") => {
       setBusy(true);
       try {
         const result = await choose({ id: item.data.workflowId, mode });
@@ -54,6 +54,7 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
               ...(contract >= 6 ? [["brainstorm", "브레인스토밍"] as const] : []),
               ["federated", "연합개발"],
               ["general", "일반개발"],
+              ...(contract >= 8 ? [["parallel", "병렬개발"] as const] : []),
             ] as const
           ).map(([mode, label]) => (
             <Pressable key={mode} accessibilityRole="button" disabled={busy} onPress={() => void pick(mode)} style={styles.choice}>

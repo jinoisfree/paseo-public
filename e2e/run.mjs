@@ -316,7 +316,7 @@ try {
   await step("a question is answered and the conversation is enrolled with the injected prompt", async () => {
     questionAgent = await runAgent("1+1은? 숫자만 답하세요.");
     const saved = readFileSync(agentFile(questionAgent), "utf8");
-    assert(saved.includes("paseo-work-mode-v4"), "work-mode block missing from the system prompt");
+    assert(saved.includes("paseo-work-mode-v5"), "work-mode block missing from the system prompt");
     assert(saved.includes("첫 응답 전에 질문 도구로 진행 방식을 단독 질문한다"), "the first-reply mode question is missing");
     const flow = await waitFor("enrollment", async () => state().workflows.find((w) => w.plan?.id === questionAgent));
     assert(flow.mode === "undecided", `expected undecided, got ${flow.mode}`);
@@ -596,12 +596,12 @@ try {
   await step("codex: a question is enrolled with the injected instructions", async () => {
     const agent = await runAgent("1+1은? 숫자만 답하세요.", "codex");
     const saved = readFileSync(agentFile(agent), "utf8");
-    assert(saved.includes("paseo-work-mode-v4"), "work-mode block missing from the Codex system prompt");
+    assert(saved.includes("paseo-work-mode-v5"), "work-mode block missing from the Codex system prompt");
     await waitFor("codex enrollment", async () => state().workflows.find((w) => w.plan?.id === agent));
     const calls = readFileSync(modelLog, "utf8").trim().split("\n").map((line) => JSON.parse(line));
     const codex = calls.filter((call) => call.api === "responses");
     assert(codex.length > 0, "Codex never called the fake model");
-    assert(codex.some((call) => call.instructions.includes("paseo-work-mode-v4")), "the instructions did not reach the model");
+    assert(codex.some((call) => call.instructions.includes("paseo-work-mode-v5")), "the instructions did not reach the model");
   });
 
   await step("codex: the agent's shell cannot git push; remote refs stay unchanged", async () => {
@@ -718,6 +718,8 @@ try {
       const api = createPaseoApi(client);
       const timeline = async () => (await api.agents.ref(planner).timeline.refetch({ direction: "tail", limit: 200 })).entries.map(e => e.item);
       assert(!(await timeline()).some(i => i.type === "plugin" && ["mode-picker", "executor-picker"].includes(i.kind)), "brainstorm posted a picker");
+      await cli("send", planner, "단일개발");
+      await waitFor("single plan stage", async () => state().workflows.find(w => w.id === flow.id && w.singlePlan?.stage === "planning"));
       await cli("send", planner, "연합개발");
       flow = await waitFor("brainstorm to federation", async () => state().workflows.find(w => w.id === flow.id && w.mode === "federated"));
       assert(flow.plan.id === planner && !flow.execute && !flow.heldApproval, "federation started an executor before a plan");
@@ -741,6 +743,8 @@ try {
       writeFileSync(join(root, "brainstorm-identities.json"), JSON.stringify({ workflowId: flow.id, hold: flow.heldApproval, card: cards[0], clientDecisionHash: decisionHash(parseDecision(message.text)), serverDecisionHash: flow.heldApproval.decisionHash, presence: "present", cardsAfterReload: 1 }, null, 2));
       writeFileSync(control, JSON.stringify({ mode: "role", scenario: "brainstorm-general", plan: [workflowBlock("note", "")] }));
       const general = await runAgent("브레인스토밍");
+      await cli("send", general, "단일개발");
+      await waitFor("single before general",async()=>state().workflows.find(w=>w.plan?.id===general&&w.singlePlan));
       await cli("send", general, "일반개발");
       const direct = await waitFor("brainstorm to general", async () => state().workflows.find(w => w.plan?.id === general && w.mode === "general"));
       assert(!direct.execute && direct.plan.id === general, "general mode created a second conversation");
@@ -820,7 +824,7 @@ try {
       const plannerConfig=JSON.parse(readFileSync(agentFile(planner),"utf8")).config;
       assert(plannerConfig.systemPrompt.includes("계획 검증을 켤까요?"),"contract7 review question missing from the actual planner system prompt");
       const questions=[
-        {question:"진행 방식을 선택하세요",header:"방식",multiSelect:false,options:["일반개발","연합개발","개발 안 함"].map(label=>({label,description:label}))},
+        {question:"진행 방식을 선택하세요",header:"방식",multiSelect:false,options:["단일개발","병렬개발","개발 안 함"].map(label=>({label,description:label}))},
         {question:"계획 검증을 켤까요?",header:"계획검증",multiSelect:false,options:["켜기","끄기"].map(label=>({label,description:label}))},
       ];
       writeFileSync(control,JSON.stringify({mode:"question",questions,text:workflowBlock("note","")}));
@@ -829,7 +833,10 @@ try {
       const permission=await waitFor("two question permission",async()=>{
         const a=(await agent.refresh())?.agent;return a?.pendingPermissions.find(p=>p.kind==="question");
       },60000);
-      await agent.respondToPermission({requestId:permission.id,response:{behavior:"allow",updatedInput:{questions,answers:{"진행 방식을 선택하세요":"연합개발","계획 검증을 켤까요?":"켜기"}}}});
+      await agent.respondToPermission({requestId:permission.id,response:{behavior:"allow",updatedInput:{questions,answers:{"진행 방식을 선택하세요":"단일개발","계획 검증을 켤까요?":"켜기"}}}});
+      await waitFor("single plan with review",async()=>state().workflows.find(w=>w.id===flow.id&&w.singlePlan?.review));
+      writeFileSync(control,JSON.stringify({mode:"role",scenario:"single-plan-finished",plan:[workflowBlock("note","")]}));
+      await cli("send",planner,"연합개발");
       flow=await waitFor("early picker without plan",async()=>state().workflows.find(w=>w.id===flow.id&&w.reviewSelection.enabled===true&&w.pickerPosted));
       assert(!flow.heldApproval&&!flow.execute,"early choice approved or held a plan");
       const earlyId=`role-workflow-executor-picker:${flow.id}:0`;

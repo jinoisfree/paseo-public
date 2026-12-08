@@ -186,7 +186,7 @@ export const setRepositories = defineRpc({
 });
 export const selectMode = defineRpc({
   name: "workflow.select-mode",
-  input: z.object({ id: z.string(), mode: z.enum(["brainstorm", "general", "federated"]) }),
+  input: z.object({ id: z.string(), mode: z.enum(["brainstorm", "general", "federated", "parallel"]) }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 export const selectPlacement = defineRpc({

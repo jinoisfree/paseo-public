@@ -179,7 +179,7 @@ test("both initial providers plan, managed executors keep their role, and model 
       };
       const initial = await hooks.get("agent.create.before")({ request }, context);
       assert.match(initial.config.systemPrompt, /기획설계·검증 역할/);
-      assert.match(initial.config.systemPrompt, /<paseo-work-mode-v4>/);
+      assert.match(initial.config.systemPrompt, /<paseo-work-mode-v5>/);
       if (provider === "codex")
         assert.match(initial.config.systemPrompt, /비동기 도구/);
       assert.match(initial.config.systemPrompt,/플러그인 화면에서 고른다/);
@@ -298,7 +298,7 @@ test("the start setting decides the question, the enrolled mode and which blocks
     assert.match(asked.prompt,/진행 방식을 단독 질문/);
     assert.match(asked.prompt,/<paseo-executor-selection-v5>/);
     assert.equal(conditional(asked.prompt),2);
-    assert.ok(asked.prompt.indexOf("<paseo-work-mode-v4>")<asked.prompt.indexOf("<paseo-role-workflow-v1>"));
+    assert.ok(asked.prompt.indexOf("<paseo-work-mode-v5>")<asked.prompt.indexOf("<paseo-role-workflow-v1>"));
     assert.equal(asked.label, undefined);
 
     const general = await start("general", { askMode: false, defaultMode: "general" });

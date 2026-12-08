@@ -58,8 +58,16 @@ export function normalizeModeLabel(label: string): string {
 export function requestsBrainstorm(text: string): boolean {
   return text.trim().split(/\n|[.!。]/, 1)[0].trim() === "브레인스토밍";
 }
-export function workflowRequestedMode(w: {contract?: number; brainstorm?: boolean}, text: string): "general" | "federated" | null {
+export function workflowRequestedMode(w: {contract?: number; brainstorm?: boolean; singlePlan?: unknown}, text: string): "general" | "federated" | null {
+  if ((w.contract ?? 1) >= 8 && w.brainstorm && !w.singlePlan) return null;
   if ((w.contract ?? 1) < 6 || !w.brainstorm) return requestedMode(text);
   const match = /^(일반개발|연합개발)(?:로\s*(?:진행해줘|해줘))?$/.exec(text.trim());
   return match ? (match[1] === "일반개발" ? "general" : "federated") : null;
+}
+
+
+export function modeLabels(w: {singlePlan?: unknown; brainstorm?: boolean}) {
+  if (w.singlePlan) return ["일반개발", "연합개발"];
+  if (w.brainstorm) return ["단일개발", "병렬개발", "개발 안 함"];
+  return ["브레인스토밍", "일반개발", "연합개발", "병렬개발"];
 }

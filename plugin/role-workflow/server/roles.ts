@@ -134,12 +134,20 @@ export function composeCurrentPrompt(
     .replace("선택지는 정확히 일반개발, 연합개발이다.", "선택지는 정확히 브레인스토밍, 일반개발, 연합개발이다. 브레인스토밍은 파일을 바꾸지 않고 논의·조사하며 규칙 15-design-guide 5절을 따르고, 끝나면 같은 제목으로 일반개발, 연합개발, 개발 안 함을 묻는다.")
     .replace("첫 문장이 '연합개발'", "첫 문장이 '브레인스토밍', '연합개발'") : choice;
   if (contract >= 7) currentChoice += " 계약7 브레인스토밍 끝내기에는 같은 질문 도구 호출에 두 번째 질문을 함께 낸다. 질문: 계획 검증을 켤까요?; header: 계획검증; 선택지 라벨: 켜기, 끄기. 첫 질문 답이 연합개발일 때만 이 답을 적용하고 일반개발·개발 안 함이면 무시한다. 위험도에 따라 자동으로 켜거나 추천하지 않는다.";
-  const modeBlock = `<paseo-work-mode-v4>
+  if (contract >= 8) {
+    currentChoice = mode === "undecided"
+      ? choice.replace("선택지는 정확히 일반개발, 연합개발이다.", "선택지는 정확히 브레인스토밍, 일반개발, 연합개발, 병렬개발이다.")
+        .replace("첫 문장이 '연합개발'", "첫 문장이 '브레인스토밍', '병렬개발', '연합개발'")
+      : choice;
+    currentChoice += " 브레인스토밍은 규칙 15-design-guide 5절을 따른다. 끝낼 때 진행 방식을 선택하세요/방식 질문의 선택지는 정확히 단일개발, 병렬개발, 개발 안 함이다. 같은 호출에서 계획 검증을 켤까요? (header: 계획검증) 질문에 켜기, 끄기를 제시한다. 단일개발을 고르면 같은 대화에서 단일 계획을 쓰고 진행 방식을 선택하세요/방식 질문에 일반개발, 연합개발만 제시한다. 병렬개발은 연합개발로 진행한다.";
+  }
+  const version = contract >= 8 ? 5 : 4;
+  const modeBlock = `<paseo-work-mode-v${version}>
 ${currentChoice}
 일반개발: 최초 대화와 처음 설정한 모델·추론으로 직접 조사·구현·자체 검증한다. 아래 연합개발 전용 블록, 구현 담당 선택, 상태 블록·인계 문서는 적용하지 않는다. 검증은 자체 점검으로 표시한다.
 연합개발: 최초 대화는 기획·설계·검증 담당이고 구현은 사용자가 화면에서 고른 별도 대화가 맡는다. 최초 담당의 모델·추론을 바꾸지 않는다. 질문·설명 요청에는 note로 답하며 설명 요청만으로 구현 승인으로 보지 않는다.
 정한 진행 방식은 이 작업 도중 바꾸지 않고(다른 방식은 새 작업) 압축 뒤에도 유지한다.
-</paseo-work-mode-v4>`;
+</paseo-work-mode-v${version}>`;
   if (mode === "general")
     return [original, agentRulesBlock(rulesReadme), modeBlock, trailing].filter(Boolean).join("\n\n");
   return composePrompt(provider, original, {

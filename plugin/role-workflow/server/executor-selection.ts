@@ -70,6 +70,20 @@ export function timelineMode(items: readonly AgentTimelineItem[], normalize = tr
   }
   return null;
 }
+/** A completed question must have a matching user answer in the same timeline. */
+export function timelinePlanningChoice(items: readonly AgentTimelineItem[]) {
+  for (const [index, item] of items.entries()) {
+    if (item.type !== "tool_call" || !["request_user_input_async", "request_user_input"].includes(item.name) ||
+        item.status !== "completed" || item.error !== null || item.detail.type !== "plain_text") continue;
+    const detail = item.detail.text ?? "";
+    const match = /^진행 방식을 선택하세요\n([^\n]+)(?:\n+계획 검증을 켤까요\?\n(켜기|끄기))?$/.exec(detail);
+    if (!match) continue;
+    const next = items.slice(index + 1).find(row => row.type === "user_message");
+    if (next?.type === "user_message" && next.text === "Answers to your questions:\n\n" + detail)
+      return { label: normalizeModeLabel(match[1]), review: match[2] ? match[2] === "켜기" : undefined };
+  }
+  return null;
+}
 export function timelineBrainstorm(items: readonly AgentTimelineItem[]): boolean {
   for (const [index, item] of items.entries()) {
     if (item.type !== "tool_call" || !["request_user_input_async", "request_user_input"].includes(item.name) ||

@@ -135,7 +135,7 @@ async function freshUser(
                   {
                     question: "진행 방식을 선택하세요",
                     header: "방식",
-                    options: [{ label: "일반개발" }, { label: "연합개발" }],
+                    options: ["브레인스토밍","일반개발","연합개발","병렬개발"].map(label => ({label})),
                   },
                 ],
               },
@@ -213,7 +213,7 @@ async function assertRules(prompt, home) {
 for (const provider of ["claude", "codex"]) for (const catalog of [false,true])
 test(`fresh ${provider} contract6 gates roles to federation with catalog=${catalog}`,async t=>{
  const f=await freshUser(t,{catalog});const prompt=await f.prompt(provider);await assertRules(prompt,f.home);
- assert.match(prompt,/<paseo-work-mode-v4>/);assert.match(prompt,/실제 답변 전/);
+ assert.match(prompt,/<paseo-work-mode-v5>/);assert.match(prompt,/실제 답변 전/);
  assert.match(block(prompt,"role-workflow"),/연합개발 전용/);assert.match(block(prompt,"automation"),/연합개발 전용/);
  assert.match(prompt,/<paseo-executor-selection-v5>/);assert.doesNotMatch(prompt,/<paseo-general-agent-v1>|<paseo-executor-model-v1>|<paseo-executor-selection-v4>/);
  // The executor is picked on the plugin screen, so starting never reads or lists the catalog.

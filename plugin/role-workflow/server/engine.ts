@@ -40,7 +40,7 @@ import {
   type TitleRole,
 } from "./protocol";
 import { executorDefaults, oppositeProvider } from "../shared/assignment";
-import { requestsFederation, requestsBrainstorm, normalizeModeLabel, workflowRequestedMode } from "../shared/mode-request";
+import { requestsFederation, requestsBrainstorm, normalizeModeLabel, modeLabels, workflowRequestedMode } from "../shared/mode-request";
 import { JsonStore } from "./store";
 import { ManagedPushRunner } from "./managed-push";
 import { managedPushSchema, type ManagedPush } from "../shared/managed-push";
@@ -706,6 +706,7 @@ export class WorkflowEngine {
     captureArtifacts: (w, text, evidence, agentId, turnKey) => this.captureArtifacts(w, text, evidence, agentId, turnKey),
     busyWriter: (w) => this.busyWriter(w),
     allowMode: (w, mode) => this.allowMode(w, mode),
+    choosePlanningMode: (w, label, review) => this.choosePlanningMode(w, label, review),
     startBrainstorm: (w) => this.startBrainstorm(w),
   });
   private readonly worktreeCleanup = new WorktreeCleanup({
@@ -1847,6 +1848,16 @@ export class WorkflowEngine {
         resumed: false,
         answers: true,
       };
+      if (w.contract >= 8 && w.mode === "undecided" && w.plan?.id === agentId) {
+        const label = userText(request || goal).trim();
+        await this.choosePlanningMode(w, label);
+        if (w.singlePlan && w.mode === "undecided") {
+          this.seen(w, key);
+          this.touch(w, "먼저 일반개발/연합개발을 고르세요.");
+          await this.save();
+          return;
+        }
+      }
       // The prompt asks for the mode before the first reply. When a turn ends with the mode still
       // undecided (the model skipped the question), the conversation gets a one-click card instead.
       if (
@@ -2955,8 +2966,11 @@ export class WorkflowEngine {
           .safeParse(request.input);
         const question = parsed.success
           ? parsed.data.questions.find(
-              (item) =>
-                (w.contract < 6 || item.question === "진행 방식을 선택하세요") &&
+              (item) => w.contract >= 8
+                ? item.question === "진행 방식을 선택하세요" && item.header === "방식" &&
+                  item.options.length === modeLabels(w).length &&
+                  modeLabels(w).every(label => item.options.some(option => normalizeModeLabel(option.label) === label))
+                : (w.contract < 6 || item.question === "진행 방식을 선택하세요") &&
                 item.options.some((option) => (w.contract >= 6 ? normalizeModeLabel(option.label) : option.label) === "일반개발") &&
                 item.options.some((option) => (w.contract >= 6 ? normalizeModeLabel(option.label) : option.label) === "연합개발"),
             )
@@ -3013,6 +3027,11 @@ export class WorkflowEngine {
       const answer =
         answers[question.question] ?? (question.header ? answers[question.header] : undefined);
       const label = typeof answer === "string" ? ((workflow?.contract ?? 1) >= 6 ? normalizeModeLabel(answer) : answer) : "";
+      if (workflow && workflow.contract >= 8) {
+        const reviewAnswer = question.review && (answers[question.review.question] ?? answers[question.review.header]);
+        await this.choosePlanningMode(workflow, label, reviewAnswer === "켜기" ? true : reviewAnswer === "끄기" ? false : undefined);
+        return;
+      }
       if (label !== "브레인스토밍" && label !== "일반개발" && label !== "연합개발") return;
       const w = (await this.db()).workflows.find(
         (candidate) => memberRole(candidate, agentId) !== null,
@@ -3046,14 +3065,35 @@ export class WorkflowEngine {
     this.touch(w, availability.reason ?? "실행 가능한 제품이 없어 연합개발을 선택할 수 없습니다.");
     return false;
   }
+  private async choosePlanningMode(w: Workflow, label: string, review?: boolean) {
+    if (w.contract < 8 || w.mode !== "undecided" || !w.plan || !modeLabels(w).includes(label)) return false;
+    if (label === "브레인스토밍") await this.startBrainstorm(w);
+    else if (label === "단일개발") {
+      w.singlePlan = {stage: "planning", review: review ?? false};
+      w.brainstorm = false;
+      this.touch(w, "단일 계획을 작성한 뒤 일반개발 또는 연합개발을 선택하세요.");
+    } else if (label !== "개발 안 함") {
+      const mode = label === "일반개발" ? "general" : "federated";
+      if (mode === "federated" && !await this.allowMode(w, mode)) { await this.save(); return false; }
+      if (label === "병렬개발") w.parallel = {enabled:true, planVersion:null, plan:null};
+      const selectedReview = w.singlePlan?.review ?? review;
+      if (mode === "federated" && selectedReview !== undefined) w.reviewSelection.enabled = selectedReview;
+      w.singlePlan = null;
+      w.brainstorm = false;
+      await this.applyModeChoice(w, w.plan.id, mode, true);
+    }
+    await this.save();
+    return true;
+  }
+
   /** Records a work-mode choice from the question tool or the in-chat card. */
-  private async applyModeChoice(w: Workflow, agentId: string, mode: "general" | "federated") {
+  private async applyModeChoice(w: Workflow, agentId: string, mode: "general" | "federated", allowed = false) {
     if (capabilities(w).current && w.mode !== "undecided") {
       this.touch(w, "진행 중인 작업의 방식은 바꿀 수 없습니다. 다른 방식은 새 작업으로 시작하세요.");
       await this.save();
       return;
     }
-    if (!await this.allowMode(w, mode)) { await this.save(); return; }
+    if (!allowed && !await this.allowMode(w, mode)) { await this.save(); return; }
     // Clear stale questions before queuing a transition as well as before an immediate choice.
     for (const pending of this.modeQuestions.keys())
       if (pending.startsWith(`${agentId}:`)) this.modeQuestions.delete(pending);
@@ -3071,12 +3111,24 @@ export class WorkflowEngine {
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
   }
   /** The mode card: chooses the mode, then tells the planner so the request continues. */
-  selectMode(id: string, mode: "brainstorm" | "general" | "federated") {
+  selectMode(id: string, mode: "parallel" | "brainstorm" | "general" | "federated") {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find((candidate) => candidate.id === id);
       if (!w?.plan) return { ok: false, detail: "작업을 찾을 수 없습니다." };
       if (w.mode !== "undecided")
         return { ok: w.mode === mode, detail: `진행 방식은 이미 ${w.mode === "general" ? "일반개발" : "연합개발"}입니다.` };
+      const labels = {parallel:"병렬개발", brainstorm:"브레인스토밍", general:"일반개발", federated:"연합개발"};
+      if (w.contract >= 8 && !modeLabels(w).includes(labels[mode]))
+        return {ok:false, detail:"현재 계획 단계에 맞는 방식을 선택하세요."};
+      if (mode === "parallel") {
+        const ok = await this.choosePlanningMode(w, "병렬개발");
+        if (ok) {
+          const snapshot = await this.port.inspect(w.plan.id);
+          if (snapshot && this.quiet(snapshot))
+            await this.port.send(w.plan.id, "병렬개발을 선택했습니다. 직전 요청의 갈래별 계획을 작성하세요.", `role-workflow-mode:${w.id}:parallel`);
+        }
+        return { ok, detail: ok ? "병렬개발 계획을 작성합니다." : w.detail };
+      }
       if (mode === "brainstorm") {
         if (!capabilities(w).brainstorm) return { ok: false, detail: "이 작업은 브레인스토밍을 지원하지 않습니다." };
         await this.startBrainstorm(w);
@@ -3085,7 +3137,8 @@ export class WorkflowEngine {
           `작업 ID: ${w.id}\n진행 방식: 브레인스토밍 (사용자가 화면에서 선택). 진행 방식을 다시 묻지 않고 규칙 15-design-guide 5절에 따라 파일을 바꾸지 않고 논의·조사한다.`, `role-workflow-mode:${w.id}:brainstorm`).catch(() => {});
         return { ok: true, detail: "브레인스토밍으로 논의·조사합니다." };
       }
-      await this.applyModeChoice(w, w.plan.id, mode);
+      if (w.contract >= 8) await this.choosePlanningMode(w, labels[mode]);
+      else await this.applyModeChoice(w, w.plan.id, mode);
       // applyModeChoice may refuse; read the mode again after it.
       if ((w.mode as Workflow["mode"]) !== mode) return { ok: false, detail: w.detail };
       const label = mode === "general" ? "일반개발" : "연합개발";

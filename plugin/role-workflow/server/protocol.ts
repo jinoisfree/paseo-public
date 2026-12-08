@@ -37,7 +37,7 @@ status 규칙:
 /** Removes every block this plugin owns except the role block, which roles.ts replaces. */
 export function stripManagedBlocks(existing: string): string {
   return existing
-    .replace(/\n?<paseo-work-mode-v4>[^]*?<\/paseo-work-mode-v4>/g, "")
+    .replace(/\n?<paseo-work-mode-v[45]>[^]*?<\/paseo-work-mode-v[45]>/g, "")
     .replace(/\n?<paseo-executor-selection-v[45]>[^]*?<\/paseo-executor-selection-v[45]>/g, "")
     .replace(/\n?<paseo-general-agent-v1>[^]*?<\/paseo-general-agent-v1>/g, "")
     .replace(/\n?<paseo-agent-rules-v1>[^]*?<\/paseo-agent-rules-v1>/g, "")
@@ -51,9 +51,11 @@ export function stripManagedBlocks(existing: string): string {
     .trim();
 }
 export function automationBlock(gated = false, contract = 0): string {
-  const instructions = contract >= 7
+  let instructions = contract >= 7
     ? AUTOMATION_INSTRUCTIONS.replace(LEGACY_FIRST_PLAN_GUIDE, "첫 plan은 호스트가 보관했다가 사용자의 화면 승인이나 미리 한 예약에 따라 전달한다.")
     : AUTOMATION_INSTRUCTIONS;
+  if (contract >= 8) instructions = instructions.replace("</paseo-automation-v1>",
+    "병렬개발을 고른 경우 첫 plan 블록에 branches([{id,title,files,dependsOn,difficulty}]), recommendedBranches, requiredChecks([{id,command}])를 적는다. 갈래는 2~6개, ID는 대문자로 시작하는 대문자·숫자 1~8자이며 파일은 겹치지 않는다. 갈래마다 선행은 최대 하나다. handoff.md 9번은 이 계획을 설명한다.\n</paseo-automation-v1>");
   return gated
     ? instructions.replace(AUTOMATION_OPEN, `${AUTOMATION_OPEN}\n${FEDERATED_ONLY}`)
     : instructions;

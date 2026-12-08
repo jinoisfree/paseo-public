@@ -1,3 +1,4 @@
+import { timelinePlanningChoice } from "./executor-selection";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { AgentPermissionResponse, AgentTimelineItem } from "@getpaseo/protocol/agent-types";
@@ -45,6 +46,7 @@ export interface GeneralModeHost {
   renameWorkspaces(w: Workflow, marker: boolean, keep?: boolean): Promise<unknown>;
   handoffPath(w: Workflow): string;
   captureArtifacts(w: Workflow, text: string, evidence: TurnEvidence | undefined, agentId: string, turnKey: string): Promise<unknown>;
+  choosePlanningMode(w: Workflow, label: string, review?: boolean): Promise<boolean>;
   startBrainstorm(w: Workflow): Promise<void>;
   allowMode(w: Workflow, mode: "general" | "federated"): Promise<boolean>;
   busyWriter(w: Workflow): Promise<Workflow | null>;
@@ -170,6 +172,12 @@ export class GeneralMode {
         (row) => row.plan?.id === agentId && (row.mode === "general" || capabilities(row).current),
       );
       if (w && capabilities(w).current) {
+        if (w.contract >= 8 && w.mode === "undecided") {
+          const selected = timelinePlanningChoice(items);
+          const label = selected?.label ?? initialRequest.trim();
+          await this.host.choosePlanningMode(w, label, selected?.review);
+          if (w.mode === "undecided" && (w.singlePlan || w.brainstorm)) return;
+        }
         if (capabilities(w).brainstorm && (brainstormAnswer || timelineBrainstorm(items))) await this.host.startBrainstorm(w);
         const answer = w.contract >= 6 ? (normalizedModeAnswer ?? modeAnswer ?? timelineMode(items)) : (modeAnswer ?? timelineMode(items, false));
         const mode = w.mode === "undecided" ? (answer ?? workflowRequestedMode(w, initialRequest)) : null;
