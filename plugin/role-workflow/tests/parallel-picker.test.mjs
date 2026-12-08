@@ -1,17 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { fixture, choice } from "./brainstorm-fixture.mjs";
+import { realpath } from "node:fs/promises";
 
+const requiredBaseCommit = "a".repeat(40);
 const plan = ids => ({
+  requiredBaseCommit,
   branches: ids.map(id => ({id, title:id, files:[id + ".ts"], dependsOn:[], difficulty:"보통"})),
   requiredChecks:[{id:"unit",command:"npm test"}],
   recommendedBranches:ids.length,
 });
 async function held(t) {
-  const f = await fixture(t,{contract:8,mode:"undecided"});
+  const probe = {
+    identity: async cwd => ({root:await realpath(cwd), head:requiredBaseCommit, common:cwd + "/.git", branch:"main"}),
+    hasCommit: async () => true,
+    isAncestor: async () => true,
+  };
+  const f = await fixture(t,{contract:8,mode:"undecided",probe});
   await f.say("병렬개발","plan",plan(["A","B","C"]));
   const w = await f.live();
-  const input = {id:f.id,planVersion:w.parallel.planVersion,count:3,common:false,
+  const input = {id:f.id,holdId:w.heldApproval.id,requiredBaseCommit,planVersion:w.parallel.planVersion,count:3,common:false,
     selections:Object.fromEntries(["A","B","C"].map(id=>[id,choice]))};
   return {f,w,input};
 }
@@ -54,7 +62,9 @@ test("AT-19a resizing invalidates assignments and binds the card and reviewer to
   assert.equal((await f.engine.selectParallel(input)).ok,false);
   const view = (await f.engine.list()).workflows.find(row=>row.id===f.id);
   f.port.reviewerModes = async () => ({enabled:true,modes:["auto"]});
-  await f.engine.selectPlanReview(f.id,{...choice,enabled:true,holdId:w.heldApproval.id});
+  assert.equal((await f.engine.selectPlanReview(f.id,{...choice,enabled:true,holdId:w.heldApproval.id})).ok,false);
+  assert.equal((await f.engine.selectParallel({...input,holdId:w.heldApproval.id,planVersion:view.parallel.planVersion,
+    count:2,selections:{A:choice,B:choice},start:true,review:{...choice,enabled:true}})).ok,true);
   assert.match(f.sent.at(-1).prompt,new RegExp("planVersion: "+view.parallel.planVersion));
   assert.deepEqual(f.created.map(c=>c.role),["reviewer"]);
 });

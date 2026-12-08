@@ -142,6 +142,33 @@ createServer((req, res) => {
     }
     const lastUser = (parsed.messages ?? []).filter((m) => m.role === "user").at(-1);
     const last = textOf(lastUser?.content);
+    if (settings.parallelClicks && (parsed.tools ?? []).length) {
+      const block = payload => "<paseo-workflow>" + JSON.stringify({summary:payload.status,next:"",handoff:"격리 시험",...payload}) + "</paseo-workflow>";
+      const waitClick = async gate => {
+        const deadline = Date.now() + 90000;
+        while (gate && !existsSync(gate) && !res.destroyed && Date.now() < deadline)
+          await new Promise(resolve => setTimeout(resolve,25));
+      };
+      if (role === "reviewer" && /planHash: [a-f0-9]{64}/.test(last)) {
+        text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}});
+      } else if (role === "plan") {
+        if (last.includes("직전 요청의 갈래별 계획을 작성하세요")) text = block(settings.parallelClicks);
+        else if (last.includes("계획 검증 결과를")) {
+          appendFileSync(logFile, JSON.stringify({kind:"parallel-recording",last}) + "\n");
+          await waitClick(settings.recordingGate);
+          text = block({status:"note"});
+        } else if (last.includes("갈래 A 검토.")) text = block({status:"complete",branch:"A"});
+        else text = block({status:"note"});
+      } else {
+        const branch = /갈래: \{"id":"([A-E])"/.exec(last)?.[1];
+        const deliveryId = /전달 ID: ([^\n]+)/.exec(last)?.[1];
+        if (branch && deliveryId) appendFileSync(logFile, JSON.stringify({
+          kind:"parallel-first",branch,deliveryId,model:parsed.model,version:/planVersion: ([a-f0-9]{64})/.exec(last)?.[1],
+        }) + "\n");
+        if (branch === "A") await waitClick(settings.acceptGate);
+        text = branch === "A" ? block({status:"result"}) : block({status:"input",next:"격리 시험 대기"});
+      }
+    }
     if (settings.parallelGate && (parsed.tools ?? []).length) {
       const request=(parsed.messages ?? []).filter(m=>m.role==="user").map(m=>textOf(m.content)).findLast(t=>t.includes("이번 지시:")) ?? last;
       const instruction=request.split("이번 지시:").at(-1).trim();

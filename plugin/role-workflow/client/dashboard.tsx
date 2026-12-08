@@ -7,7 +7,7 @@ import { capabilities } from "../shared/capabilities";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
-import { useRpc, type PluginSurfaceProps } from "@getpaseo/plugin/client";
+import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
 import type { RpcOutput } from "@getpaseo/plugin";
 import {
   status,
@@ -47,7 +47,14 @@ function runtimeCopyReason(copy: RuntimeCopyStatus, reason: RuntimeCopyStatus["r
   }
 }
 
-export function Dashboard({ theme, navigation }: PluginSurfaceProps) {
+export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
+  const openedAgent = useRef("");
+  useEffect(() => {
+    const agentId = params?.agentId;
+    if (!agentId || !navigation || openedAgent.current === agentId) return;
+    openedAgent.current = agentId;
+    navigation.openAgent({agentId});
+  }, [navigation, params?.agentId]);
   const read = useRpc(status),
     write = useRpc(configure),
     forget = useRpc(forgetProject),
@@ -59,6 +66,8 @@ export function Dashboard({ theme, navigation }: PluginSurfaceProps) {
   const [archiveDays, setArchiveDays] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [filter, setFilter] = useState<WorkflowFilter>("all");
+  const [focusedWorkflow, setFocusedWorkflow] = useState(params?.workflowId);
+  useEffect(() => setFocusedWorkflow(params?.workflowId), [params?.workflowId]);
   const [executorProvider, setExecutorProvider] = useState<WorkflowProvider>("codex");
   const [catalogs, setCatalogs] = useState<Record<WorkflowProvider, RpcOutput<typeof models>>>({
     codex: { models: [], error: null },
@@ -83,7 +92,7 @@ export function Dashboard({ theme, navigation }: PluginSurfaceProps) {
   const [repositoryOpen, setRepositoryOpen] = useState<Record<string, boolean>>({});
   const workflows = data?.workflows ?? [];
   const pushFocus = useManagedPushFocus();
-  const visibleWorkflows = selectWorkflows(workflows, filter).sort(
+  const visibleWorkflows = selectWorkflows(workflows, filter).filter(w => !focusedWorkflow || w.id === focusedWorkflow).sort(
     (left, right) => Number(right.id === pushFocus.id) - Number(left.id === pushFocus.id),
   );
   const c = theme.colors;
@@ -719,11 +728,11 @@ export function Dashboard({ theme, navigation }: PluginSurfaceProps) {
         </Text>
       )}
       {!draft && !error && !loadError && <Text style={s.text}>상태를 불러오는 중…</Text>}
-      <View style={s.row}>
+      {focusedWorkflow ? button("전체 작업 보기", () => setFocusedWorkflow(undefined)) : <View style={s.row}>
         {modelChoice("전체", "all", filter === "all", () => setFilter("all"))}
         {modelChoice("일반개발", "general", filter === "general", () => setFilter("general"))}
         {modelChoice("연합개발", "federated", filter === "federated", () => setFilter("federated"))}
-      </View>
+      </View>}
       {data && visibleWorkflows.length === 0 && (
         <Text style={s.text}>이 필터에 해당하는 작업이 없습니다.</Text>
       )}
@@ -735,13 +744,15 @@ export function Dashboard({ theme, navigation }: PluginSurfaceProps) {
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>
           <Text style={s.text}>{w.detail}</Text>
-          {!!w.branches?.length && <BranchRows rows={w.branches} color={theme.colors.foregroundMuted}/>}
+          {!!w.branches?.length && <BranchRows workflow={w} theme={theme} onChanged={() => void load()}
+            openAgent={navigation && (agentId => navigation.openAgent({agentId}))} />}
           {!!w.parallel?.execution?.cleanupWarning && w.detail !== w.parallel.execution.cleanupWarning && <Text style={s.text}>{w.parallel.execution.cleanupWarning}</Text>}
           {capabilities(w).standalone && <Text style={s.muted}>최초 대화에서 직접 구현 · 자체 점검</Text>}
           {w.selection && capabilities(w).executorSelection && (
             <Text style={s.muted}>구현 선택: {selectionStageLabel[w.selection.stage ?? "provider"]} {w.selection.error}</Text>
           )}
-          {picksExecutor(w) && <ExecutorPicker key={`${w.id}:${w.heldApproval?.id ?? 0}`} workflow={w} theme={theme} onChanged={() => void load()} />}
+          {!w.branches?.length && picksExecutor(w) && <ExecutorPicker key={`${w.id}:${w.heldApproval?.id ?? 0}`} workflow={w} theme={theme} onChanged={() => void load()}
+            openAgent={navigation && (agentId => navigation.openAgent({agentId}))} />}
           {w.planConflict && w.planConflict.stage !== "resolved" && (
             <Text style={s.text}>적용 보류 계획: {w.planConflict.next}{"\n"}{w.planConflict.reason}{w.planConflict.rejected ? `\n${w.planConflict.rejected.reason}` : ""}</Text>
           )}

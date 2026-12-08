@@ -188,6 +188,8 @@
         "push-guard.global.gitconfig": "facility-generated",
         "run-guard": "facility-generated",
         "handoffs": "lockers",
+        "parallel": "lockers",
+        "parallel-v2": "lockers",
         "pushes": "lockers",
         "evidence": "lockers",
         "artifacts": "lockers",

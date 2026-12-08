@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react
 import { AccessibilityInfo, Pressable, Text, TextInput, View } from "react-native";
 import { useRpc, type PluginHostProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
-import { models, selectExecutor, selectParallel, cancelImplementationReservation, status, reviewOptions, selectPlanReview, type ExecutorModel } from "../shared/contracts";
+import { models, selectExecutor, selectParallel, recoverParallel, cancelImplementationReservation, status, reviewOptions, selectPlanReview, type ExecutorModel } from "../shared/contracts";
 import { DEFAULT_REVIEW_ROUNDS, reviewProgress, type PlanReview, type ReviewSelection } from "../shared/plan-review";
 import { type executorPickerCardSchema, picksExecutor, pickerBlockers, pickerFocus, BLINK_MS, type FocusTarget, pickerDefaultThinking, pickerThinking } from "../shared/executor-picker";
 import { MIN_BRANCHES, MAX_BRANCHES, type BranchView, type parallelStateSchema, type branchChoiceSchema } from "../shared/parallel-plan";
@@ -27,6 +27,8 @@ type Workflow = Parameters<typeof picksExecutor>[0] & {
   reviewSelection?: Pick<Partial<ReviewSelection>, "enabled" | "provider" | "model" | "thinking" | "stage">;
   planReview?: Partial<PlanReview>;
   reviewerAgentId?: string | null;
+  deliveryUnconfirmed?: boolean;
+  detail?: string;
 };
 const PROVIDERS: [WorkflowProvider, string][] = [["codex", "Codex"], ["claude", "Claude Code"]];
 
@@ -114,7 +116,7 @@ function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus:
 }
 
 /** Picks the federated executor from the live catalog, with every thinking option shown. */
-type PickerProps = {workflow: Workflow; theme: PluginHostProps["theme"]; onChanged?: () => void; placementDefault?: "ask" | "worktree" | "wait"};
+type PickerProps = {workflow: Workflow; theme: PluginHostProps["theme"]; onChanged?: () => void; placementDefault?: "ask" | "worktree" | "wait"; openAgent?: (id: string) => void};
 export function ExecutorPicker(props: PickerProps) {
   if (props.workflow.parallel?.enabled)
     return <ParallelPicker key={props.workflow.parallel.planVersion} {...props} />;
@@ -248,9 +250,10 @@ function SinglePicker({
   );
 }
 
-function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, onButtons }: {
+function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, onButtons, combined = false }: {
   workflow: Workflow; approval: Workflow["heldApproval"]; theme: PluginHostProps["theme"]; onChanged?: () => void;
   choice: ReviewChoice; onChoice: (choice: ReviewChoice) => void; onComplete: (complete: boolean) => void; title: string; emphasize: Emphasis; onButtons: (state: { busy: boolean; confirm: boolean }) => void;
+  combined?: boolean;
 }) {
   const read = useRpc(reviewOptions), choose = useRpc(selectPlanReview);
   const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof read>> | null>(null);
@@ -298,11 +301,12 @@ function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoi
       {line("모델", models.map(m => option(`${m.label}${m.reason ? ` · ${m.reason}` : ""}`, model === m.id, () => {update({model:m.id,thinking:pickerDefaultThinking(m)});}, m.id, !!m.reason || pending, "review-model")))}
       {line("추론", selected && pickerThinking(selected).map(o => option(o.label, thinking === o.id, () => update({thinking:o.id}), o.id || "none", pending, "review-thinking")))}
     </>}
-    {complete && !stored && <Text style={styles.muted}>{earlyDraft
+    {!combined && complete && !stored && <Text style={styles.muted}>{earlyDraft
       ? "선택한 설정은 아직 저장되지 않았습니다. 아래 ‘이 설정으로 자동 진행’을 누르세요."
       : "선택한 설정은 아직 저장되지 않았습니다. 아래 검증 진행 버튼으로 적용하세요."}</Text>}
-    {!earlyDraft && option(enabled === true ? "이 AI로 검증 시작" : "검증 없이 진행", false, () => void submit(), "confirm", confirmDisabled, "review-confirm")}
-    {review?.stage === "limit" && option("검증 1회 더", false, () => void submit(true), "extra", !approval, "review-limit")}
+    {!combined && !earlyDraft && option(enabled === true ? "이 AI로 검증 시작" : "검증 없이 진행", false, () => void submit(), "confirm", confirmDisabled, "review-confirm")}
+    {review?.stage === "limit" && (!combined || workflow.parallel?.approval) &&
+      option("검증 1회 더", false, () => void submit(true), "extra", !approval, "review-limit")}
     {review && <Text selectable style={styles.muted}>{reviewProgress(review, { selection: workflow.reviewSelection, hasPlan: !!workflow.heldApproval })}</Text>}
     {!!review?.error && <Text style={styles.muted}>{review.error}</Text>}
     {!!error && <Text style={styles.muted}>{error}</Text>}
@@ -311,18 +315,21 @@ function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoi
 
 type BranchChoice = z.infer<typeof branchChoiceSchema>;
 const noChange = () => {};
-function ParallelPicker({workflow, theme, onChanged}: PickerProps) {
+function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
   const parallel = workflow.parallel!;
   const plan = parallel.plan;
   const choose = useRpc(selectParallel);
+  const recover = useRpc(recoverParallel);
   const readModels = useRpc(models);
-  const [count, setCount] = useState(String(plan?.recommendedBranches ?? MIN_BRANCHES));
+  const [count, setCount] = useState(String(plan?.branches.length ?? MIN_BRANCHES));
   const [choices, setChoices] = useState<Record<string, BranchChoice>>(() =>
     Object.fromEntries((plan?.branches ?? []).flatMap(b => {
       const value = parallel.selections?.[b.id] ?? parallel.commonChoice;
       return value ? [[b.id, value]] : [];
     })));
-  const [common, setCommon] = useState(false);
+  const [common, setCommon] = useState(!!parallel.commonChoice);
+  const [reviewComplete, setReviewComplete] = useState(false);
+  const [candidates, setCandidates] = useState<Awaited<ReturnType<typeof recover>>["candidates"]>();
   const [catalog, setCatalog] = useState<Partial<Record<WorkflowProvider, ExecutorModel[]>>>({});
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
@@ -336,7 +343,25 @@ function ParallelPicker({workflow, theme, onChanged}: PickerProps) {
     }).catch(error => { if (live) setMessage(String(error)); });
     return () => { live = false; };
   }, [readModels]);
+  const requestRecovery = async (action: "basis" | "replan" | "candidates" | "follow" | "confirm",
+    folder?: string, head?: string) => {
+    setBusy(true);
+    try {
+      const result = await recover({ id: workflow.id, holdId: workflow.heldApproval?.id, action, folder, head });
+      setMessage(result.detail);
+      if (result.candidates) setCandidates(result.candidates);
+      if (result.ok && result.agentId) openAgent?.(result.agentId);
+      onChanged?.();
+    } catch (error) { setMessage(String(error)); }
+    finally { setBusy(false); }
+  };
+  if (parallel.rollbackRecovery) return <View style={styles.box}>
+    <Text style={styles.text}>{workflow.detail}</Text>
+    {option("복구 확인",false,()=>void requestRecovery("confirm"))}
+    {!!message && <Text style={styles.muted}>{message}</Text>}
+  </View>;
   if (!plan || !parallel.planVersion) return <Text style={styles.muted}>갈래 계획을 기다립니다.</Text>;
+  const issue = parallel.basisIssue ?? (!plan.requiredBaseCommit ? "missing" : undefined);
   const planVersion = parallel.planVersion;
   const resize = Number(count) !== plan.branches.length;
   const validCount = /^\d+$/.test(count) && Number(count) >= MIN_BRANCHES && Number(count) <= MAX_BRANCHES;
@@ -347,23 +372,41 @@ function ParallelPicker({workflow, theme, onChanged}: PickerProps) {
   const submit = async (start = false) => {
     setBusy(true);
     try {
-      const result = await choose({id:workflow.id,start,planVersion,count:Number(count),selections:resize ? {} : choices,common});
+      const reviewChoice = review.enabled && review.provider ?
+        {enabled:true as const,provider:review.provider,model:review.model,thinking:review.thinking ?? ""} :
+        {enabled:false as const};
+      const result = await choose({id:workflow.id,start,planVersion,holdId:workflow.heldApproval?.id,
+        requiredBaseCommit:plan.requiredBaseCommit,count:Number(count),selections:resize ? {} : choices,common,
+        ...(start ? {review:reviewChoice} : {})});
       setMessage(result.detail);
-      if (result.ok) onChanged?.();
+      onChanged?.();
     } catch(error) { setMessage(String(error)); }
     finally { setBusy(false); }
   };
   return <View style={styles.box}>
-    <Text selectable style={styles.text}>계획 버전 {planVersion}</Text>
+    <Text selectable style={styles.text}>요구 기준 {plan.requiredBaseCommit ?? "보완 필요"}{"\n"}배정 후보 {parallel.baseCommit ?? "확인 불가"}</Text>
+    {(issue || parallel.successor) && <View style={styles.box}>
+      {option("배정 후보 다시 확인",false,()=>void requestRecovery("basis"))}
+      {!parallel.successor && option("기준 보완 요청",false,()=>void requestRecovery("replan"))}
+      {!parallel.successor && (issue === "excluded" || issue === "changed") &&
+        option(candidates ? "목록 다시 확인" : "기준에 맞는 폴더에서 이어가기",false,()=>void requestRecovery("candidates"))}
+      {!parallel.successor && candidates?.length === 0 && <Text style={styles.muted}>같은 저장소에 선택할 수 있는 worktree가 없습니다.</Text>}
+      {!parallel.successor && candidates?.map(row => option(
+        `${row.root}\n${row.branch} ${row.head}\n${row.reason || (row.includes ? "요구 기준 포함" : "요구 기준 미포함")}`,
+        false, () => void requestRecovery("follow",row.root,row.head), row.root,!row.includes || !!row.reason))}
+      {parallel.successor && option("후속 작업 열기",false,()=>void requestRecovery("follow"))}
+    </View>}
+    {workflow.deliveryUnconfirmed && option("전달 내역 다시 확인",false,()=>void requestRecovery("confirm"))}
+    {!parallel.successor && !parallel.execution && <>
     <Text style={styles.text}>갈래 수 (추천 {plan.recommendedBranches}개)</Text>
     <TextInput accessibilityLabel="갈래 수" keyboardType="number-pad" value={count} onChangeText={setCount} style={styles.text} />
-    <PlanReviewPicker workflow={workflow} approval={workflow.heldApproval} theme={theme} onChanged={onChanged}
-      choice={review} onChoice={setReview} onComplete={noChange} title="계획 검증" emphasize={() => ({})} onButtons={noChange}/>
+    <PlanReviewPicker workflow={workflow} approval={workflow.heldApproval} theme={theme} onChanged={onChanged} combined
+      choice={review} onChoice={setReview} onComplete={setReviewComplete} title="계획 검증" emphasize={() => ({})} onButtons={noChange}/>
     {plan.branches.map(branch => {
       const selected = choices[branch.id];
       const available = selected ? catalog[selected.provider] ?? [] : [];
       const model = available.find(item => item.id === selected?.model);
-      return <View key={branch.id} style={styles.box}>
+      return <View key={branch.id} testID={`parallel-branch-${branch.id}`} style={styles.box}>
         <Text style={styles.text}>{branch.id} · {branch.title}</Text>
         <Text style={styles.muted}>{branch.files.join(", ")}</Text>
         {line("제품",PROVIDERS.map(([provider,label])=>option(label,selected?.provider===provider,
@@ -379,26 +422,47 @@ function ParallelPicker({workflow, theme, onChanged}: PickerProps) {
       setChoices(Object.fromEntries(plan.branches.map(b=>[b.id,first])));
       setCommon(true);
     },"fill",!choices[plan.branches[0].id]?.model)}
-    {option(resize ? "계획 다시 나누기" : "갈래 담당 저장",false,()=>void submit(),"save",
-      !validCount || (!resize && plan.branches.some(b=>!choices[b.id]?.model)))}
-    {option("병렬 구현 시작",false,()=>void submit(true),"start",resize || !validCount || !!parallel.execution ||
-      plan.branches.some(b=>!choices[b.id]?.model) || !(workflow.reviewSelection?.enabled === false ||
-        (workflow.planReview?.stage === "passed" && workflow.planReview.hash === planVersion)))}
-    <Text style={styles.muted}>{parallel.execution ? "병렬 실행을 시작했습니다." : "갈래별 담당과 계획 검증 여부를 확정하면 시작할 수 있습니다."}</Text>
+    {!parallel.approval && (resize
+      ? option("계획 다시 나누기",false,()=>void submit(),"resize",!validCount)
+      : option(review.enabled ? "검증 후 자동 시작" : "병렬 구현 시작",false,()=>void submit(true),"start",
+        !workflow.heldApproval || !!issue || !reviewComplete || plan.branches.some(b=>!choices[b.id]?.model)))}
+    {!!parallel.approval && <Text style={styles.muted}>{workflow.detail}</Text>}
+    </>}
     {!!message && <Text style={styles.text}>{message}</Text>}
   </View>;
 }
 
 /** Loads the live workflow that `find` names and offers the picker while it is open. */
-export function BranchRows({rows,color}:{rows:BranchView[];color:string}) {
+export function BranchRows({workflow, theme, openAgent, onChanged}: PickerProps) {
+  const recover = useRpc(recoverParallel);
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const { styles, option } = usePickerOptions(theme, busy);
+  const confirm = async (branchId: string) => {
+    setBusy(true);
+    try {
+      const result = await recover({id:workflow.id,holdId:workflow.heldApproval?.id,action:"confirm",branchId});
+      setMessage(result.detail);
+      onChanged?.();
+    } catch (error) { setMessage(String(error)); }
+    finally { setBusy(false); }
+  };
   const labels:Record<string,string>={queued:"선행 수락 대기",running:"구현 중",review:"검토 대기",accepted:"수락",failed:"실패",paused:"일시 정지",needs_input:"응답 대기",error:"오류"};
-  return <View>{rows.map(b=><Text key={b.id} selectable style={{color}}>
+  if (workflow.parallel?.rollbackRecovery) return <ParallelPicker {...{workflow, theme, openAgent, onChanged}} />;
+  return <View style={styles.box}>{workflow.branches?.map(b=><View key={b.id} style={styles.box}>
+    <Text selectable style={styles.muted}>
     {b.id} · {b.executor} · {b.reviewPosition===0?"검토 중":labels[b.status] ?? b.status}
     {b.reviewPosition ? " "+b.reviewPosition+"순위" : ""}{b.worktree ? "\n"+b.worktree : ""}{b.issue ? "\n"+b.issue : ""}
-  </Text>)}</View>;
+    </Text>
+    {b.recovery && option(b.recovery === "lookup" ? "전달 내역 다시 확인" : "배정 다시 확인", false, () => void confirm(b.id))}
+    {b.agentId && openAgent && (b.recovery || b.status === "needs_input") &&
+      option("갈래 대화 열기", false, () => openAgent(b.agentId!))}
+  </View>)}
+    {!!message && <Text style={styles.text}>{message}</Text>}
+  </View>;
 }
 
-function LivePicker({ find, theme, decision }: { find: (rows: Workflow[]) => Workflow | undefined; theme: PluginHostProps["theme"]; decision?: Decision }) {
+function LivePicker({ find, theme, decision, openAgent }: { find: (rows: Workflow[]) => Workflow | undefined; theme: PluginHostProps["theme"]; decision?: Decision; openAgent?: (id: string) => void }) {
   const read = useRpc(status);
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [placementDefault, setPlacementDefault] = useState<"ask" | "worktree" | "wait">("ask");
@@ -409,21 +473,21 @@ function LivePicker({ find, theme, decision }: { find: (rows: Workflow[]) => Wor
   }, [find, read]);
   useEffect(() => { load(); const timer = setInterval(load, 3000); return () => clearInterval(timer); }, [load]);
   if (!workflow) return null;
-  if (workflow.branches?.length) return <BranchRows rows={workflow.branches} color={theme.colors.foregroundMuted}/>;
+  if (workflow.branches?.length) return <BranchRows {...{workflow, theme, openAgent}} onChanged={load}/>;
   if (decision && (workflow.firstPlan ?? (workflow.contract ?? 1) >= 6) && (!workflow.heldApproval || decisionHash(decision) !== workflow.heldApproval.decisionHash))
     return <Text style={{color: theme.colors.foregroundMuted}}>이전 계획입니다. 현재 계획을 확인하세요.</Text>;
-  return <ExecutorPicker key={`${workflow.id}:${workflow.heldApproval?.id ?? 0}`} workflow={workflow} theme={theme} onChanged={load} placementDefault={placementDefault} />;
+  return <ExecutorPicker key={`${workflow.id}:${workflow.heldApproval?.id ?? 0}`} {...{workflow, theme, openAgent}} onChanged={load} placementDefault={placementDefault} />;
 }
 
 /** Shown under a plan card: finds the planner's open workflow and offers the picker. */
-export function PlanExecutorPicker({ agentId, theme, decision }: { agentId: string; theme: PluginHostProps["theme"]; decision?: Decision }) {
+export function PlanExecutorPicker({ agentId, theme, decision, openAgent }: { agentId: string; theme: PluginHostProps["theme"]; decision?: Decision; openAgent?: (id: string) => void }) {
   const find = useCallback((rows: Workflow[]) => rows.find((row) => row.planAgentId === agentId), [agentId]);
-  return <LivePicker find={find} theme={theme} decision={decision} />;
+  return <LivePicker {...{find, theme, decision, openAgent}} />;
 }
 
 /** Contract 5 posts at federation; contract 6 posts after the first plan is held. */
-export function ExecutorPickerCard({ item, theme }: PluginTimelineItemProps<z.infer<typeof executorPickerCardSchema>>) {
+export function ExecutorPickerCard({ item, theme, openAgent }: PluginTimelineItemProps<z.infer<typeof executorPickerCardSchema>> & {openAgent?: (id: string) => void}) {
   const id = item.data.workflowId;
   const find = useCallback((rows: Workflow[]) => rows.find((row) => row.id === id), [id]);
-  return <LivePicker find={find} theme={theme} />;
+  return <LivePicker {...{find, theme, openAgent}} />;
 }

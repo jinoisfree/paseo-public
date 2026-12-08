@@ -95,7 +95,8 @@ export class PlanReviewGate {
       return;
     }
     if (["reviewing", "revising"].includes(review.stage)) throw new Error("검증 응답 중에는 담당을 변경할 수 없습니다.");
-    if (review.round >= review.maxRounds) throw new Error("검증 횟수를 다 썼습니다. 더 받으려면 '검증 1회 더'를 누르세요.");
+    if (review.round >= review.maxRounds && !w.parallel?.approval)
+      throw new Error("검증 횟수를 다 썼습니다. 더 받으려면 '검증 1회 더'를 누르세요.");
     const draft = structuredClone(w.reviewSelection);
     draft.enabled = true;
     if (!choice.provider || !choice.model || choice.thinking === undefined) throw new Error("검증 제품·모델·추론을 선택하세요.");
@@ -103,6 +104,13 @@ export class PlanReviewGate {
       provider => this.host.port().models!(provider, w.cwd));
     await this.validate(w, draft);
     w.reviewSelection = draft;
+    if (w.parallel?.approval && review.round >= review.maxRounds) {
+      review.stage = "limit";
+      review.hash = w.parallel.approval.planVersion;
+      this.restore(w);
+      this.host.touch(w, "검증 한도에 도달했습니다. 이 계획을 다시 검증하려면 ‘검증 1회 더’를 누르세요.");
+      return;
+    }
     if (w.heldApproval && w.reviewPlan) await this.start(w);
   }
   restore(w: Workflow) {
@@ -179,7 +187,9 @@ export class PlanReviewGate {
       if (review.stage === "off") { this.restore(w); return true; }
       if (review.verdict?.verdict === "APPROVED") {
         review.stage = "passed"; review.hash = w.heldApproval!.decisionHash;
-        this.restore(w); this.host.touch(w, `계획 검증 통과 (${review.round}회). 현재 계획을 승인하면 구현합니다.`);
+        this.restore(w);
+        this.host.touch(w, w.parallel?.approval ? `계획 검증 통과 (${review.round}회). 예약한 배정으로 시작합니다.`
+          : `계획 검증 통과 (${review.round}회). 현재 계획을 승인하면 구현합니다.`);
         await this.host.startReserved(w);
       } else { w.status = "needs_input"; w.asker = "plan"; }
       return true;

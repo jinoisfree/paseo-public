@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { createRepoProbe } from "../server/git.ts";
 import { fixture, choice, block } from "./brainstorm-fixture.mjs";
 
-async function running(t, dependent = false) {
+async function running(t, dependent = false, beforeStart) {
   const f = await fixture(t, { contract: 8, mode: "undecided", probe: createRepoProbe() });
   const repository = path.join(f.dir, "repository");
   await mkdir(repository);
@@ -31,22 +31,27 @@ async function running(t, dependent = false) {
     difficulty: "보통",
   }));
   await f.say("병렬개발", "plan", {
+    requiredBaseCommit: git(repository, ["rev-parse", "HEAD"]),
     branches,
     recommendedBranches: 3,
     requiredChecks: [{ id: "unit", command: "npm test" }],
   });
   const parent = await f.live(),
     version = parent.parallel.planVersion;
-  await f.engine.selectPlanReview(f.id, { enabled: false, holdId: parent.heldApproval.id });
   const start = {
     id: f.id,
+    holdId: parent.heldApproval.id,
+    requiredBaseCommit: parent.parallel.plan.requiredBaseCommit,
     planVersion: version,
     count: 3,
     selections: Object.fromEntries(branches.map((b) => [b.id, choice])),
     common: true,
     start: true,
+    review: { enabled: false },
   };
-  assert.equal((await f.engine.selectParallel(start)).ok, true);
+  await beforeStart?.({f,parent,git,start});
+  const started = await f.engine.selectParallel(start);
+  assert.equal(started.ok, true, started.detail);
   const children = async () =>
     Object.fromEntries(
       (await f.engine.db()).workflows.filter((w) => w.parentId === parent.id).map((w) => [w.branchId, w]),
@@ -64,6 +69,88 @@ async function running(t, dependent = false) {
   }
   return { f, parent, version, start, children, finish, git };
 }
+
+test("AT3 legacy and mismatched bases cannot start, a follow-up preserves B and starts once in C", async t => {
+  const f = await fixture(t,{contract:8,mode:"undecided",probe:createRepoProbe()});
+  const b = path.join(f.dir,"B"), c = path.join(f.dir,"C");
+  const git = (cwd,...args) => execFileSync("git",args,{cwd,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();
+  await mkdir(b);
+  git(b,"init","-b","main");
+  git(b,"config","user.name","Fixture");
+  git(b,"config","user.email","fixture@example.invalid");
+  git(b,"commit","--allow-empty","-m","base B");
+  const initial = git(b,"rev-parse","HEAD");
+  git(b,"worktree","add","-b","next",c);
+  git(c,"commit","--allow-empty","-m","required C");
+  const required = git(c,"rev-parse","HEAD");
+  (await f.live()).cwd=b;
+  f.agents.get("A").cwd=b;
+  const create = f.port.create;
+  f.port.create = async (w,role,member) => {
+    const workspace = await create(w,role,member);
+    f.agents.get(member.id).cwd=w.cwd;
+    return workspace;
+  };
+  await mkdir(path.join(b,"docs"),{recursive:true});
+  await writeFile(path.join(b,"docs","handoff.md"),"base_commit "+required);
+  await writeFile(path.join(b,"owner.txt"),"preserve");
+  const plan = {handoff:"docs/handoff.md",
+    branches:["A","B"].map(id=>({id,title:id,files:[id+".ts"],dependsOn:[],difficulty:"보통"})),
+    recommendedBranches:2,requiredChecks:[{id:"diff",command:"git diff --check"}]};
+  await f.say("병렬개발","plan",plan);
+  const parent = await f.live();
+  const request = (action,extra={}) => f.engine.recoverParallel({id:parent.id,holdId:parent.heldApproval.id,action,...extra});
+  assert.equal((await request("basis")).ok,false);
+  assert.equal(parent.parallel.basisIssue,"missing");
+  assert.equal(parent.parallel.approval,undefined);
+  assert.equal(f.sent.length,0);
+  await f.say("","plan",{...plan,requiredBaseCommit:required});
+  const start = w => f.engine.selectParallel({id:w.id,holdId:w.heldApproval.id,planVersion:w.parallel.planVersion,
+    requiredBaseCommit:required,count:2,selections:{A:choice,B:choice},common:true,start:true,review:{enabled:false}});
+  assert.equal((await start(parent)).ok,false);
+  const candidates = await request("candidates");
+  const suitable = candidates.candidates.find(row=>row.includes);
+  assert.equal(suitable.head,required);
+  assert.equal((await request("follow",{folder:suitable.root,head:initial})).ok,false);
+  const follow = {folder:suitable.root,head:suitable.head};
+  const [left,right] = await Promise.all([request("follow",follow),request("follow",follow)]);
+  assert.equal(left.ok,true,left.detail);
+  assert.equal(left.agentId,right.agentId);
+  assert.equal(f.sent.filter(row=>row.id==="A").length,0);
+  assert.equal(f.sent.filter(row=>row.id===left.agentId).length,1);
+  const next = (await f.engine.db()).workflows.find(row=>row.plan?.id===left.agentId);
+  f.agents.get(left.agentId).status="idle";
+  await f.engine.ended(left.agentId,"new-hold",block("plan",{...plan,requiredBaseCommit:required}),null);
+  const started = await start(next);
+  assert.equal(started.ok,true,started.detail);
+  for (const child of (await f.engine.db()).workflows.filter(row=>row.parentId===next.id)) {
+    assert.equal(git(child.worktree.path,"rev-parse","HEAD"),required);
+    git(child.worktree.path,"merge-base","--is-ancestor",required,"HEAD");
+  }
+  assert.equal(git(b,"rev-parse","HEAD"),initial);
+  assert.equal(await readFile(path.join(b,"owner.txt"),"utf8"),"preserve");
+  assert.equal(parent.parallel.execution,undefined);
+});
+
+test("AT4 a lost first-send response is recovered from the same child history without resending", async t => {
+  const {f,parent,children} = await running(t,false,async ({f})=>{
+    const send = f.port.send;
+    f.port.send = async (...args) => {
+      await send(...args);
+      if (args[1].includes('갈래: {"id":"A"')) throw new Error("connection lost after receipt");
+    };
+  });
+  const {A} = await children();
+  assert.equal(A.pending.stage,"sending");
+  const received = f.histories.get(A.execute.id);
+  f.histories.delete(A.execute.id);
+  const lookup = () => f.engine.recoverParallel({id:parent.id,holdId:parent.heldApproval.id,action:"confirm",branchId:"A"});
+  assert.equal((await lookup()).ok,false);
+  f.histories.set(A.execute.id,received);
+  assert.equal((await lookup()).ok,true);
+  assert.equal(A.pending.stage,"sent");
+  assert.equal(f.sent.filter(row=>row.id===A.execute.id).length,1);
+});
 
 test("AT-06/07/09/10/19b parallel delivery, restart, ordered review and revision", async (t) => {
   const { f, version, start, children, finish } = await running(t);

@@ -7,6 +7,15 @@ import { git } from "./git";
 
 export const MAX_PARALLEL_PATHS = 5000;
 
+export async function registeredWorktrees(repository: string): Promise<string[]> {
+  const entries = await git(repository, ["worktree", "list", "--porcelain", "-z"]);
+  return entries.split("\0\0").flatMap(entry => {
+    const fields = entry.split("\0");
+    const worktree = fields.find(field => field.startsWith("worktree "));
+    return !worktree || fields.some(field => field.startsWith("prunable")) ? [] : [worktree.slice(9)];
+  });
+}
+
 export function branchLocation(repository: string, number: number, parentId: string, id: string) {
   branchIdSchema.parse(id);
   const short = parentId.slice(0, 8);

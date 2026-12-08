@@ -189,7 +189,10 @@ export const setRepositories = defineRpc({
 });
 export const selectMode = defineRpc({
   name: "workflow.select-mode",
-  input: z.object({ id: z.string(), mode: z.enum(["brainstorm", "general", "federated", "parallel"]) }),
+  input: z.object({
+    id: z.string(), mode: z.enum(["brainstorm", "general", "federated", "parallel"]),
+    recovery: z.enum(["retry", "check"]).optional(),
+  }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 export const selectPlacement = defineRpc({
@@ -205,6 +208,19 @@ export const selectParallel = defineRpc({
   name: "workflow.select-parallel",
   input: parallelChoiceSchema,
   output: z.object({ok:z.boolean(), detail:z.string()}),
+});
+export const recoverParallel = defineRpc({
+  name: "workflow.recover-parallel",
+  input: z.object({
+    id: z.string(), holdId: z.number().int().positive().optional(),
+    action: z.enum(["basis", "replan", "candidates", "follow", "confirm"]),
+    folder: z.string().optional(), head: z.string().optional(), branchId: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(), detail: z.string(),
+    candidates: z.array(z.object({ root: z.string(), head: z.string(), branch: z.string(), includes: z.boolean(), reason: z.string() })).optional(),
+    agentId: z.string().optional(),
+  }),
 });
 export const selectExecutor = defineRpc({
   name: "workflow.select-executor",

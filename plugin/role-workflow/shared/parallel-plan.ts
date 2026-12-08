@@ -2,6 +2,11 @@ import { z } from "zod";
 
 export const MIN_BRANCHES = 2;
 export const MAX_BRANCHES = 6;
+export const requiredBaseCommitSchema = z.string().regex(/^[a-f0-9]{40}$/);
+export const parallelUpdateReceiptSchema = z.object({
+  previousCommit: requiredBaseCommitSchema, targetCommit: requiredBaseCommitSchema,
+  logDirectory: z.string(), stateFile: z.string(),
+});
 export const branchIdSchema = z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/);
 const fileSchema = z.string().min(1).refine(path =>
   !path.includes("\\") && path.split("/").every(part => part && part !== "." && part !== ".."),
@@ -14,6 +19,7 @@ const branchSchema = z.object({
   difficulty: z.string().trim().min(1),
 }).strict();
 export const parallelPlanSchema = z.object({
+  requiredBaseCommit: requiredBaseCommitSchema.optional(),
   branches: z.array(branchSchema).min(MIN_BRANCHES).max(MAX_BRANCHES),
   recommendedBranches: z.number().int().min(MIN_BRANCHES).max(MAX_BRANCHES),
   requiredChecks: z.array(z.object({
@@ -57,8 +63,42 @@ export const branchChoiceSchema = z.object({
   model: z.string().trim().min(1).max(120),
   thinking: z.string().trim().max(40),
 });
+export const parallelReviewChoiceSchema = z.discriminatedUnion("enabled", [
+  z.object({ enabled: z.literal(false) }),
+  branchChoiceSchema.extend({ enabled: z.literal(true) }),
+]);
+const parallelCandidateSchema = z.object({ root: z.string(), common: z.string(), head: z.string(), branch: z.string() });
+const parallelApprovalSchema = z.object({
+  holdId: z.number().int().positive(),
+  inboxKey: z.string(),
+  planVersion: z.string(),
+  requiredBaseCommit: requiredBaseCommitSchema,
+  candidate: parallelCandidateSchema,
+  selections: z.record(branchIdSchema, branchChoiceSchema),
+  common: z.boolean(),
+  review: parallelReviewChoiceSchema,
+});
 export const parallelStateSchema = z.object({
   enabled: z.literal(true),
+  runtimeVersion: z.literal(2).optional(),
+  updateReceipt: parallelUpdateReceiptSchema.optional(),
+  rollbackRecovery: z.boolean().optional(),
+  acknowledgedOfflineBackup: z.string().optional(),
+  approval: parallelApprovalSchema.optional(),
+  basisIssue: z.enum(["missing", "invalid", "excluded", "changed"]).optional(),
+  firstPlanRequest: z.object({
+    id: z.string(),
+    stage: z.enum(["waiting", "sending", "sent", "retry", "check"]),
+    prompt: z.string().optional(),
+  }).optional(),
+  successor: z.object({
+    id: z.string(), agentId: z.string(), holdId: z.number(),
+    candidate: parallelCandidateSchema, required: requiredBaseCommitSchema,
+    prompt: z.string(),
+  }).optional(),
+  continuation: z.object({
+    sourceId: z.string(), candidate: parallelCandidateSchema, required: requiredBaseCommitSchema,
+  }).optional(),
   baseCommit: z.string().optional(),
   execution: z.object({
     approvedTarget: z.string().optional(), cleaned: z.array(z.string()).optional(), cleanupWarning: z.string().optional(),
@@ -66,6 +106,7 @@ export const parallelStateSchema = z.object({
     snapshot: z.object({head:z.string(),branch:z.string(),index:z.string(),files:z.array(z.tuple([z.string(),z.string()]))}),
     branches: z.record(branchIdSchema, z.object({
       status:z.enum(["queued","running","review","accepted","failed"]), childId:z.string().nullable(),
+      launch: z.object({ childId: z.string(), agentId: z.string(), deliveryId: z.string(), path: z.string(), branch: z.string() }).optional(),
       base:z.string(), initialRefs:z.record(z.string(),z.string()), allowedInherit:z.array(z.string()),
       acceptedSha:z.string().nullable(), acceptedHistory:z.array(z.string()), tip:z.string(), issue:z.string(),
     })),
@@ -84,10 +125,15 @@ export const parallelChoiceSchema = z.object({
   selections: z.record(branchIdSchema, branchChoiceSchema),
   common: z.boolean().default(false),
   start: z.boolean().optional(),
+  holdId: z.number().int().positive().optional(),
+  requiredBaseCommit: requiredBaseCommitSchema.optional(),
+  review: parallelReviewChoiceSchema.optional(),
 });
 
 export const branchViewSchema = z.object({
   id:branchIdSchema, executor:z.string(), status:z.string(), worktree:z.string(),
   reviewPosition:z.number().int().nullable(), issue:z.string(),
+  agentId: z.string().optional(),
+  recovery: z.enum(["lookup", "placement"]).optional(),
 });
 export type BranchView = z.infer<typeof branchViewSchema>;

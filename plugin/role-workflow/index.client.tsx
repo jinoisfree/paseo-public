@@ -30,6 +30,7 @@ function WorkflowSidebarItem({ currentScreen, openScreen }: PluginSidebarItemPro
 }
 
 export default function contribute(client: PluginClientContext) {
+  const openAgent = (agentId: string) => client.openScreen({screenId:"workflow",params:{agentId}});
   const cleanups = [
     client.addTimelineRenderer({
       kind: "general-agent",
@@ -47,7 +48,7 @@ export default function contribute(client: PluginClientContext) {
       kind: "workflow-report",
       version: 1,
       schema: workflowCardSchema,
-      Component: WorkflowCard,
+      Component: props => <WorkflowCard {...props} openAgent={openAgent} />,
     }),
     client.addTimelineRenderer({
       kind: "placement-picker", version: 1, schema: placementPickerCardSchema, Component: PlacementPickerCard,
@@ -56,13 +57,14 @@ export default function contribute(client: PluginClientContext) {
       kind: "mode-picker",
       version: 1,
       schema: modePickerCardSchema,
-      Component: ModePickerCard,
+      Component: props => <ModePickerCard {...props} openAgent={openAgent}
+        openWorkflow={workflowId => client.openScreen({screenId:"workflow",params:{workflowId}})} />,
     }),
     client.addTimelineRenderer({
       kind: "executor-picker",
       version: 1,
       schema: executorPickerCardSchema,
-      Component: ExecutorPickerCard,
+      Component: props => <ExecutorPickerCard {...props} openAgent={openAgent} />,
     }),
     registerResumeButtons(client),
     client.addSlashCommand({

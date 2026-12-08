@@ -16,6 +16,8 @@ import { build } from "esbuild";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { createPaseoApi } from "@getpaseo/client";
+import { parallelBrowser } from "./parallel-browser.mjs";
+import { parallelRollout } from "./parallel-rollout.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, "../plugin/role-workflow");
@@ -23,6 +25,7 @@ const argv = process.argv.slice(2);
 const option = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined);
 const paseo = option("--paseo") ?? "/Applications/Paseo.app/Contents/Resources/bin/paseo";
 const keep = argv.includes("--keep");
+const rolloutCut = option("--parallel-rollout");
 
 const root = await mkdtemp(join(tmpdir(), "rw-e2e-"));
 const home = join(root, "home");
@@ -133,10 +136,11 @@ const stop = async (child) => {
   } catch {}
 };
 let daemon;
-const startDaemon = async () => {
+const startDaemon = async (extraPath) => {
   daemon = detached(paseo, ["daemon", "run", "--home", home], {
     log: daemonLog,
-    env: { ...env, PASEO_LISTEN: target, PASEO_RELAY_ENABLED: "false", PASEO_WEB_UI_ENABLED: "false" },
+    env: { ...env, ...(extraPath ? {PATH:extraPath+":"+env.PATH} : {}),
+      PASEO_LISTEN: target, PASEO_RELAY_ENABLED: "false", PASEO_WEB_UI_ENABLED: "false" },
   });
   await waitFor("daemon", async () => (await cli("ls", "--json")).code === 0);
 };
@@ -186,6 +190,8 @@ const assert = (ok, message) => {
 
 const results = [];
 async function step(name, fn) {
+  if (rolloutCut && !/plugin installs|official old updater rollback/.test(name)) return;
+  if (!rolloutCut && /official old updater rollback/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|airport C26|contract 8 parallel|the plugin logged/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
   const started = Date.now();
@@ -228,6 +234,20 @@ try {
     assert(runtimeCopy?.root === checkout, "runtime status did not resolve the installed Git checkout");
     defaultSettings = structuredClone(settings);
     assert(settings.autoPinStarted && settings.autoPinPushed && settings.autoArchivePushed, "automatic pin and archive defaults must remain enabled");
+  });
+  await step("official old updater rollback preserves the authorized parallel family", async () => {
+    const git = await run("/usr/bin/which",["git"]);
+    assert(git.code===0,git.stderr);
+    await parallelRollout({
+      cut:rolloutCut,root,home,work,control,modelLog,pluginDir,paseo,publicConfig,
+      run,env,cli,rpc,detached,waitFor,runAgent,assert,gitPath:git.stdout.trim(),
+      restart:async extraPath=>{
+        await client?.close();
+        client=null;
+        await stop(daemon);
+        await startDaemon(extraPath);
+      },
+    });
   });
 
   await step("airport C26: codex-usage compiles and registers as a second plugin", async()=>{
@@ -1017,6 +1037,93 @@ try {
     }
   });
 
+  await step("contract 8 parallel clicks reach five assigned branches with a dependency", async () => {
+    const browser = await parallelBrowser(pluginDir,rpc);
+    const modelRows = () => readFileSync(modelLog,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
+    try {
+      for (const width of [390,1280]) {
+        const repository = join(root,"click-repo-"+width);
+        const clone = await run("git",["clone",work,repository]);
+        assert(clone.code===0,clone.stderr);
+        const base = await run("git",["-C",repository,"rev-parse","HEAD"]);
+        assert(base.code===0,base.stderr);
+        const recordingGate = join(root,"review-recorded-"+width);
+        const acceptGate = join(root,"branch-a-accepted-"+width);
+        const ids = ["A","B","C","D","E"];
+        writeFileSync(control,JSON.stringify({mode:"role",scenario:"parallel-click-"+width,recordingGate,acceptGate,
+          parallelClicks:{status:"plan",summary:"다섯 갈래",next:"갈래별 실행",requiredBaseCommit:base.stdout.trim(),
+            branches:ids.map(id=>({id,title:id,files:[id+".ts"],dependsOn:id==="E"?["A"]:[],difficulty:"보통"})),
+            recommendedBranches:5,requiredChecks:[{id:"unit",command:"git diff --check"}]},
+        }));
+        const planner = await runAgent("격리 저장소의 기능 개선 계획","claude",repository);
+        const view = async () => (await rpc("workflow.status",{})).workflows.find(w=>w.planAgentId===planner);
+        const page = await browser.page(planner,width);
+        try {
+          await page.getByRole("button",{name:"병렬개발",exact:true}).click();
+          const flow = await waitFor("plan from mode click",async()=>{const w=await view();return w?.heldApproval&&w;});
+          const runtime = () => JSON.parse(readFileSync(join(home,"role-workflow","parallel-v2",flow.id+".json"),"utf8"));
+          const options = (await rpc("workflow.models",{provider:"claude"})).models.filter(m=>m.isSelectable!==false);
+          const x = options.find(m=>m.isDefault) ?? options[0], y = options.find(m=>m.id!==x.id);
+          assert(y,"two selectable fixture model settings required");
+          const choose = async (id, row) => {
+            const area = page.getByTestId("parallel-branch-"+id);
+            await area.getByRole("button",{name:/^(?:✓ )?Claude Code$/}).click();
+            await area.getByRole("button",{name:row.label,exact:true}).click();
+          };
+          await choose("A",x);
+          await page.getByRole("button",{name:"첫 갈래 담당으로 모두 채우기"}).click();
+          await choose("C",y);
+          const start = width===390 ? "병렬 구현 시작" : "검증 후 자동 시작";
+          const review = page.getByTestId("plan-review-picker");
+          if (width===390) {
+            await review.getByRole("button",{name:"검증 안 함",exact:true}).click();
+          } else {
+            const {providers} = await rpc("workflow.review-options",{id:flow.id});
+            const reviewer = providers.find(p=>p.provider==="claude"&&!p.reason)?.models.find(m=>!m.reason);
+            assert(reviewer,"eligible Claude reviewer required");
+            await review.getByRole("button",{name:"검증 받기",exact:true}).click();
+            await review.getByRole("button",{name:"Claude Code",exact:true}).click();
+            await review.getByRole("button",{name:reviewer.label,exact:true}).click();
+          }
+          assert(await page.getByRole("button",{name:start,exact:true}).count()===1,"expected one start button");
+          assert(await page.getByRole("button",{name:"갈래 담당 저장",exact:true}).count()===0,"extra save button");
+          await page.screenshot({path:join(root,`parallel-${width}-approval.png`),fullPage:true});
+          const logStart = modelRows().length;
+          await page.getByRole("button",{name:start,exact:true}).click();
+          if (width!==390) {
+            await waitFor("planner records independent review",()=>modelRows().slice(logStart).some(row=>row.kind==="parallel-recording"),60000);
+            assert(runtime().children.length===0,"executor created before recorded review");
+            writeFileSync(recordingGate,"approved");
+          }
+          const receipts = () => modelRows().slice(logStart).filter(row=>row.kind==="parallel-first");
+          const first = await waitFor("four first deliveries",()=>receipts().length>=4&&receipts(),60000);
+          assert(first.map(row=>row.branch).sort().join("")==="ABCD","unexpected first receipts: "+JSON.stringify(first));
+          assert(first.every(row=>row.version===flow.parallel.planVersion),"wrong plan version at the receiver");
+          const children = runtime().children;
+          for (const receipt of first) {
+            const child = children.find(row=>row.branchId===receipt.branch);
+            const launch = runtime().parent.parallel.execution.branches[receipt.branch].launch;
+            const choice = runtime().parent.parallel.approval.selections[receipt.branch];
+            assert(receipt.deliveryId===launch.deliveryId && child.execute.config.provider===`claude/${choice.model}` &&
+              (child.execute.config.thinkingOptionId??"")===choice.thinking && choice.model===(receipt.branch==="C"?y.id:x.id),
+              "wrong authorized delivery or agent selection");
+          }
+          writeFileSync(acceptGate,"accept");
+          const all = await waitFor("dependent E first receipt",()=>receipts().some(row=>row.branch==="E")&&receipts(),60000);
+          assert(all.map(row=>row.branch).sort().join("")==="ABCDE","dependent sent twice or a first delivery is missing");
+          assert(runtime().parent.parallel.execution.branches.A.status==="accepted","E started before A was accepted");
+        } finally {
+          writeFileSync(recordingGate,"end");
+          writeFileSync(acceptGate,"end");
+          await page.close();
+        }
+      }
+    } finally {
+      writeFileSync(control, JSON.stringify({mode:"text",text:"2"}));
+      await browser.close();
+    }
+  });
+
   await step("contract 8 parallel tabs survive restart and only B receives a revision", async () => {
     const parallelRemote=join(root,"parallel.git"), repository=join(root,"parallel-repo");
     for (const args of [["clone","--bare",work,parallelRemote],["clone",parallelRemote,repository],
@@ -1026,7 +1133,10 @@ try {
     const refs=async()=>{const result=await run("git",["ls-remote",parallelRemote]);assert(result.code===0,result.stderr);return result.stdout;};
     const beforeRefs=await refs();
     const branches = ["A","B","C"].map(id => ({id,title:id,files:[id+".ts"],dependsOn:[],difficulty:"보통"}));
+    const base = await run("git",["-C",repository,"rev-parse","HEAD"]);
+    assert(base.code===0,base.stderr);
     const decision = {status:"plan",summary:"병렬 계획",next:"갈래별 변경",handoff:"e2e",branches,
+      requiredBaseCommit:base.stdout.trim(),
       recommendedBranches:3,requiredChecks:[{id:"unit",command:"git diff --check"}]};
     const text = `<paseo-workflow>${JSON.stringify(decision)}</paseo-workflow>`;
     writeFileSync(control, JSON.stringify({mode:"role",scenario:"parallel-setup",parallelGate:join(root,"parallel.release"),plan:[text,text]}));
@@ -1043,11 +1153,11 @@ try {
       const api = createPaseoApi(client);
       const spaces = async () => (await api.workspaces.list({page:{limit:200}})).entries.map(row=>row.id).sort().join(",");
       const before = await spaces();
-      await rpc("workflow.select-plan-review",{id:flow.id,holdId:flow.heldApproval.id,enabled:false});
       const started = await rpc("workflow.select-parallel",{id:flow.id,planVersion:flow.parallel.planVersion,
+        holdId:flow.heldApproval.id,requiredBaseCommit:decision.requiredBaseCommit,review:{enabled:false},
         count:3,selections:{A:selected,B:selected,C:selected},common:true,start:true});
       assert(started.ok,started.detail);
-      const runtime=()=>state().parallelRuntime[flow.id];
+      const runtime=()=>JSON.parse(readFileSync(join(home,"role-workflow","parallel-v2",flow.id+".json"),"utf8"));
       const sent=await waitFor("three sent branches",async()=>{
         const children=runtime().children;
         return children.length===3 && children.every(w=>w.pending?.stage==="sent") && children;
