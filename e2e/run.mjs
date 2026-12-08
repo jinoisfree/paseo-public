@@ -299,7 +299,7 @@ try {
       const thinking = model.thinkingOptions.find(o => o.isDefault)?.id ?? model.thinkingOptions[0]?.id ?? "";
       await rpc("workflow.select-plan-review", {id:flow.id,holdId:flow.heldApproval.id,enabled:false});
       const selected = await rpc("workflow.select-executor", { id: flow.id, provider: "claude", model: model.id, thinking, holdId: flow.heldApproval?.id });
-      assert(flow.contract === 7 && flow.heldApproval?.id > 0, "fresh flow did not hold a contract7 plan");
+      assert(flow.contract === 8 && flow.heldApproval?.id > 0, "fresh flow did not hold a contract8 plan");
       assert(selected.ok, selected.detail);
       flow = await waitFor("shared executor tab", async () => state().workflows.find(w => w.id === flow.id && w.execute?.workspaceId), 60_000);
       assert(flow.isolation === "shared", `isolation ${flow.isolation}`);
@@ -713,7 +713,7 @@ try {
     try {
       const planner = await runAgent("브레인스토밍");
       let flow = await waitFor("brainstorm flag", async () => state().workflows.find(w => w.plan?.id === planner && w.brainstorm));
-      assert(flow.contract === 7 && flow.mode === "undecided", "brainstorm changed the persisted mode");
+      assert(flow.contract === 8 && flow.mode === "undecided", "brainstorm changed the persisted mode");
       await rpc("workflow.status", {});
       const api = createPaseoApi(client);
       const timeline = async () => (await api.agents.ref(planner).timeline.refetch({ direction: "tail", limit: 200 })).entries.map(e => e.item);

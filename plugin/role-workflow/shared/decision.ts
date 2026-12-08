@@ -1,4 +1,5 @@
 import { planReviewVerdictSchema } from "./plan-review";
+import { branchIdSchema, parallelPlanSchema } from "./parallel-plan";
 import { z } from "zod";
 import {
   repositoryPathsSchema,
@@ -35,7 +36,14 @@ export const decisionSchema = z
       .optional(),
   })
   .strict();
-export type Decision = z.infer<typeof decisionSchema>;
+const parallelDecisionSchema = decisionSchema.extend({
+  branches: parallelPlanSchema.shape.branches.optional(),
+  recommendedBranches: parallelPlanSchema.shape.recommendedBranches.optional(),
+  requiredChecks: parallelPlanSchema.shape.requiredChecks.optional(),
+  branch: branchIdSchema.optional(),
+  mergeFrom: z.array(z.union([z.literal("int"), branchIdSchema])).optional(),
+});
+export type Decision = z.infer<typeof parallelDecisionSchema>;
 
 /** Carries what was wrong with the block so the agent can be asked to fix exactly that. */
 export class DecisionError extends Error {
@@ -52,7 +60,7 @@ function describe(error: unknown): string {
   return `JSON 형식 오류: ${error instanceof Error ? error.message : String(error)}`;
 }
 
-export function parseDecision(text: string): Decision {
+export function parseDecision(text: string, parallel = false): Decision {
   const opening = "<paseo-workflow>";
   const closing = /<\/paseo-workflow>\s*$/.exec(text);
   let reason = text.includes(opening)
@@ -64,7 +72,7 @@ export function parseDecision(text: string): Decision {
     while (candidate !== -1) {
       let parsed: Decision | null = null;
       try {
-        parsed = decisionSchema.parse(
+        parsed = (parallel ? parallelDecisionSchema : decisionSchema).parse(
           JSON.parse(text.slice(candidate + opening.length, closing.index)),
         );
       } catch (error) {

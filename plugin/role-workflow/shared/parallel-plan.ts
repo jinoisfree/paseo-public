@@ -1,0 +1,44 @@
+import { z } from "zod";
+
+export const MIN_BRANCHES = 2;
+export const MAX_BRANCHES = 6;
+export const branchIdSchema = z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/);
+const fileSchema = z.string().min(1).refine(path =>
+  !path.includes("\\") && path.split("/").every(part => part && part !== "." && part !== ".."),
+  "저장소 기준 파일 경로가 필요합니다");
+const branchSchema = z.object({
+  id: branchIdSchema,
+  title: z.string().trim().min(1),
+  files: z.array(fileSchema).min(1),
+  dependsOn: z.array(branchIdSchema).max(1),
+  difficulty: z.string().trim().min(1),
+}).strict();
+export const parallelPlanSchema = z.object({
+  branches: z.array(branchSchema).min(MIN_BRANCHES).max(MAX_BRANCHES),
+  recommendedBranches: z.number().int().min(MIN_BRANCHES).max(MAX_BRANCHES),
+  requiredChecks: z.array(z.object({
+    id: z.string().trim().min(1),
+    command: z.string().trim().min(1),
+  }).strict()).min(1),
+}).superRefine(({ branches }, ctx) => {
+  const parents = new Map(branches.map(branch => [branch.id, branch.dependsOn[0]]));
+  const files = new Set<string>();
+  if (parents.size !== branches.length)
+    ctx.addIssue({ code: "custom", message: "갈래 ID가 중복됩니다" });
+  for (const branch of branches) {
+    for (const file of branch.files) {
+      if (files.has(file)) ctx.addIssue({ code: "custom", message: "담당 파일 중복: " + file });
+      files.add(file);
+    }
+    const visited = new Set([branch.id]);
+    let parent = parents.get(branch.id);
+    while (parent) {
+      if (!parents.has(parent) || visited.has(parent)) {
+        ctx.addIssue({ code: "custom", message: "선행 갈래 오류: " + parent });
+        break;
+      }
+      visited.add(parent);
+      parent = parents.get(parent);
+    }
+  }
+});

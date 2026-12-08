@@ -1,5 +1,6 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
+import { branchIdSchema, parallelPlanSchema } from "../shared/parallel-plan";
 import { decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
 import { recommendedSettings } from "../shared/recommended";
@@ -15,6 +16,7 @@ import { verdictProblem, verdictView, VERDICT_REPAIR } from "./verdict";
 import { generalAnswers, configChoice, type GeneralQuestion } from "./general-agent";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
+import { rm } from "node:fs/promises";
 import { WorkspaceLifecycle, bindWorkspaceLifecycle } from "./workspace-lifecycle";
 import { z } from "zod";
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
@@ -147,6 +149,14 @@ const workflowSchema = z.object({
   selection: executorSelectionSchema.nullable().default(null),
   planIssue: z.object({ response: inboxSchema, pendingId: z.string(), reason: z.string() }).nullable().default(null),
   planConflict: planConflictSchema.nullable().default(null),
+  parallel: z.object({
+    enabled: z.literal(true),
+    planVersion: z.string().nullable().default(null),
+    plan: parallelPlanSchema.nullable().default(null),
+  }).nullable().optional(),
+  parentId: z.string().nullable().optional(),
+  branchId: branchIdSchema.nullable().optional(),
+  singlePlan: z.object({ stage: z.literal("planning"), review: z.boolean() }).nullable().optional(),
   contract: z.number().int().positive().default(1),
   completeRepairs: z.number().int().nonnegative().default(0),
   verdict: verdictRecordSchema.nullable().default(null),
@@ -381,7 +391,11 @@ function preservesReviewedPush(w: Workflow, roots: string[], targets: PushTarget
 }
 
 type Pending = NonNullable<Workflow["pending"]>;
+const runtimeSchema = z.object({ parent: workflowSchema, children: z.array(workflowSchema) });
+type ParallelRuntime = z.infer<typeof runtimeSchema>;
+const guardId = (id: string, role: Role) => `rollback-guard:${id}:${role}`;
 const databaseSchema = z.object({
+  parallelRuntime: z.record(z.string(), runtimeSchema).optional(),
   version: z.literal(1),
   // Counts one-time conversions of stored flows; see migrate().
   revision: z.number().int().nonnegative().default(0),
@@ -760,7 +774,7 @@ export class WorkflowEngine {
     bindWorkspaceLifecycle(this.lifecycle, { db: () => this.db(), cleanupReadiness: w => this.worktreeCleanup.verifyForArchive(w) });
     this.managedRunner =
       managedRunner ?? new ManagedPushRunner(path.join(path.dirname(file), "pushes"));
-    this.store = new JsonStore(
+    this.store = new JsonStore<Database>(
       file,
       () => ({
         version: 1,
@@ -780,10 +794,53 @@ export class WorkflowEngine {
       },
     );
   }
+  private readonly savedParallelIds = new Set<string>();
+
+  private parallelStore(id: string) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("병렬 작업 ID 오류");
+    return new JsonStore<ParallelRuntime | null>(
+      path.join(path.dirname(this.store.file), "parallel", id + ".json"),
+      () => null, value => runtimeSchema.parse(value),
+    );
+  }
+
+  private async restoreParallel(db: Database) {
+    const restored: Workflow[] = [];
+    for (const projected of db.workflows) {
+      const { id } = projected;
+      if (projected.contract < 8 || projected.plan?.id !== guardId(id, "plan")) {
+        restored.push(projected);
+        continue;
+      }
+      this.savedParallelIds.add(id);
+      const inline = db.parallelRuntime?.[id];
+      const runtime = inline ?? await this.parallelStore(id).read();
+      if (!runtime) {
+        projected.detail = "갈래 기록 없음, worktree는 보존됨";
+        restored.push(projected);
+        continue;
+      }
+      if (runtime.parent.id !== id || runtime.children.some(child => child.parentId !== id))
+        throw new Error("병렬 작업 복구 사본의 부모 ID가 다릅니다.");
+      const family = [runtime.parent, ...runtime.children];
+      if (!inline) for (const member of family) {
+        member.status = "paused";
+        member.detail = "롤백 뒤 복구: 상태 확인 필요";
+        member.quotaPause = null;
+        member.transientPause = null;
+      }
+      restored.push(...family);
+    }
+    db.workflows = restored;
+    delete db.parallelRuntime;
+    return db;
+  }
+
   private async db(): Promise<Database> {
     // A failed load (transient I/O, a bad file being repaired) is retried on the next call.
     this.loading ??= this.store
       .read()
+      .then(db => this.restoreParallel(db))
       .then(migrate)
       .catch((error: unknown) => {
         this.loading = null;
@@ -859,7 +916,16 @@ export class WorkflowEngine {
         w.status !== "completed" && !this.executorChoice.selectedExecutor(w),
     );
     for (const w of pickers) w.pickerPosted = true;
-    const persisted = { ...db, settings: this.frozenSettings, workflows: db.workflows.map(w => {
+    const parallelRuntime: Record<string, ParallelRuntime> = {};
+    const roots = db.workflows.filter(w => !w.parentId);
+    const persisted = { ...db, settings: this.frozenSettings, workflows: roots.map(w => {
+      if (capabilities(w).parallel && w.parallel?.enabled) {
+        parallelRuntime[w.id] = { parent: w, children: db.workflows.filter(child => child.parentId === w.id) };
+        const guard = (role: Role) => w[role] && { ...w[role], id: guardId(w.id, role) };
+        return { ...w, parallel: undefined, plan: guard("plan"), execute: guard("execute"), reviewer: guard("reviewer"),
+          status: "needs_input", pending: null, inbox: null, held: null, asker: "plan", quotaPause: null,
+          transientPause: null, selectionPlan: "", detail: "병렬개발 작업은 새 버전에서만 이어집니다" };
+      }
       const reviewerRuntime = w.pending?.role === "reviewer" || w.asker === "reviewer" || w.quotaPause?.role === "reviewer" || w.transientPause?.role === "reviewer" || w.held?.role === "reviewer";
       if (!reviewerRuntime && (!capabilities(w).planReview || !this.firstPlan(w) || w.reviewSelection.enabled === false)) return w;
       // One authoritative runtime snapshot. Legacy fields are only a rollback-safe projection;
@@ -869,10 +935,21 @@ export class WorkflowEngine {
         planReviewRuntime: { status: w.status, pending: w.pending, inbox: w.inbox, held: w.held,
           asker: w.asker, quotaPause: w.quotaPause, transientPause: w.transientPause, selectionPlan: w.selectionPlan } };
     }) };
+    if (Object.keys(parallelRuntime).length) persisted.parallelRuntime = parallelRuntime;
     const serialized = JSON.stringify(persisted);
     if (serialized !== this.savedDatabase) {
       try {
+        for (const [id, runtime] of Object.entries(parallelRuntime)) {
+          await this.parallelStore(id).write(runtime);
+          this.savedParallelIds.add(id);
+        }
         await this.store.write(persisted as Database);
+        for (const id of this.savedParallelIds) {
+          if (!db.workflows.some(w => w.id === id)) {
+            await rm(this.parallelStore(id).file, { force: true });
+            this.savedParallelIds.delete(id);
+          }
+        }
       } catch (error) {
         // Unsent notifications stay pending for the next successful save.
         for (const [w, previous] of marked) w.notifiedStatus = previous;
@@ -1124,6 +1201,7 @@ export class WorkflowEngine {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find((entry) => entry.id === id);
       if (!w) throw new Error("작업을 찾을 수 없습니다.");
+      if (w.parallel?.enabled) return { ok: false, detail: "병렬 실행 기능은 아직 제공되지 않습니다." };
       if (!capabilities(w).executorSelection) throw new Error("연합개발 작업에서만 구현 담당을 선택할 수 있습니다.");
       if (capabilities(w).firstPlanGate && choice.holdId && w.approvedHold === choice.holdId)
         return { ok: true, detail: "승인한 계획을 이미 처리했습니다." };
@@ -1235,7 +1313,7 @@ export class WorkflowEngine {
     return { ok: true, detail: "승인한 계획을 구현 담당에게 전달합니다." };
   }
   private async startReservedImplementation(w: Workflow): Promise<boolean> {
-    if (!capabilities(w).planReview || !this.firstPlan(w) || !w.implementationReserved || !w.heldApproval ||
+    if (w.parallel?.enabled || !capabilities(w).planReview || !this.firstPlan(w) || !w.implementationReserved || !w.heldApproval ||
         !(w.reviewSelection.enabled === false && w.planReview.stage === "off" ||
           w.reviewSelection.enabled === true && w.planReview.stage === "passed" && w.planReview.hash === w.heldApproval.decisionHash) ||
         w.selectionDraft?.stage !== "ready" || w.pending) return false;
@@ -1597,6 +1675,7 @@ export class WorkflowEngine {
         reservedPlacement: null,
         planIssue: null,
         planConflict: null,
+        ...(contract >= 8 ? { parallel: null, singlePlan: null, parentId: null, branchId: null } : {}),
         contract: mode === "general" && contract < 3 ? 1 : contract,
         completeRepairs: 0,
         verdict: null,
@@ -1818,7 +1897,7 @@ export class WorkflowEngine {
           await this.executorChoice.acceptSelection(w, "explicit", explicit, undefined, true);
         }
       }
-      if (capabilities(w).executorSelection && w.plan?.id === agentId &&
+      if (capabilities(w).executorSelection && !w.parallel?.enabled && w.plan?.id === agentId &&
           w.selection!.stage !== "ready" && failed === null && !this.sideDecision(w, "plan", text)) {
         const snapshot = await this.port.inspect(agentId);
         if (w.status !== "paused") w.status = snapshot?.permission ? "active" : "needs_input";
@@ -4153,7 +4232,7 @@ export class WorkflowEngine {
     }
     // While the flow waits for the user, a turn that decides nothing leaves that wait as it is.
     if (inbox.resumed && !this.sideDecision(w, role, inbox.text)) return this.setAside(w, inbox);
-    const d = this.read(w, role, inbox, false);
+    const d = this.read(w, role, inbox, capabilities(w).parallel && !!w.parallel?.enabled);
     if (d) await this.act(w, role, d, this.record(w, role, d, inbox), inbox);
   }
   /**
@@ -4238,7 +4317,7 @@ export class WorkflowEngine {
   }
   private sideDecision(w: Workflow, role: Role, text: string): Decision | null {
     try {
-      const d = parseDecision(text);
+      const d = parseDecision(text, capabilities(w).parallel && !!w.parallel?.enabled);
       return this.assignmentError(w, role, d) ? null : d;
     } catch {
       return null;
@@ -4254,7 +4333,13 @@ export class WorkflowEngine {
       this.seen(w, inbox.key); w.inbox = null; return null;
     }
     try {
-      const d = parseDecision(inbox.text);
+      const parallel = capabilities(w).parallel && !!w.parallel?.enabled;
+      const d = parseDecision(inbox.text, parallel);
+      if (parallel && role === "plan" && d.status === "plan") {
+        if (d.branch) throw new DecisionError("갈래 실행 전에는 보완 plan을 전달할 수 없습니다.");
+        const plan = parallelPlanSchema.safeParse(d);
+        if (!plan.success) throw new DecisionError(plan.error.issues[0].message);
+      }
       const assignmentError = this.assignmentError(w, role, d);
       // A correlated review answer settles the proposal even when note retains its existing rejection.
       if (!assignmentError) onDecision?.(d);
@@ -4470,6 +4555,16 @@ export class WorkflowEngine {
     if (this.firstPlan(w) && w.heldApproval?.inboxKey !== inbox.key) {
       this.invalidateApproval(w);
       w.heldApproval = { id: ++w.holdSeq, inboxKey: inbox.key, decisionHash: decisionHash(d), summary: d.summary, handoff: d.handoff, at: new Date().toISOString() };
+    }
+    if (capabilities(w).parallel && w.parallel?.enabled && !d.branch) {
+      w.parallel.plan = parallelPlanSchema.parse(d);
+      w.parallel.planVersion = decisionHash(d);
+      w.inbox = inbox;
+      w.selectionPlan = inbox.key;
+      w.status = "needs_input";
+      this.touch(w, "갈래별 담당 선택 대기");
+      await this.save();
+      return;
     }
     if (await this.planReviewGate.hold(w, inbox, d)) return;
     if (capabilities(w).executorSelection && !(await this.executorChoice.selectionReady(w))) {
