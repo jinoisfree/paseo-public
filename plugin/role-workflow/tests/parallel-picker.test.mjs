@@ -64,7 +64,7 @@ test("AT-19a resizing invalidates assignments and binds the card and reviewer to
   f.port.reviewerModes = async () => ({enabled:true,modes:["auto"]});
   assert.equal((await f.engine.selectPlanReview(f.id,{...choice,enabled:true,holdId:w.heldApproval.id})).ok,false);
   assert.equal((await f.engine.selectParallel({...input,holdId:w.heldApproval.id,planVersion:view.parallel.planVersion,
-    count:2,selections:{A:choice,B:choice},start:true,review:{...choice,enabled:true}})).ok,true);
+    candidate:view.parallel.displayCandidate,count:2,selections:{A:choice,B:choice},start:true,review:{...choice,enabled:true}})).ok,true);
   assert.match(f.sent.at(-1).prompt,new RegExp("planVersion: "+view.parallel.planVersion));
   assert.deepEqual(f.created.map(c=>c.role),["reviewer"]);
 });

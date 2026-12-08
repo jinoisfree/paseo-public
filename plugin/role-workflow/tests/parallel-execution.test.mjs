@@ -42,6 +42,7 @@ async function running(t, dependent = false, beforeStart) {
     id: f.id,
     holdId: parent.heldApproval.id,
     requiredBaseCommit: parent.parallel.plan.requiredBaseCommit,
+    candidate: parent.parallel.displayCandidate,
     planVersion: version,
     count: 3,
     selections: Object.fromEntries(branches.map((b) => [b.id, choice])),
@@ -68,6 +69,41 @@ async function running(t, dependent = false, beforeStart) {
     await f.settle();
   }
   return { f, parent, version, start, children, finish, git };
+}
+
+for (const move of ["HEAD", "branch"]) {
+  test("V-01 rejects outdated approval after moving " + move, async t => {
+    const {f,start,children} = await running(t,false,async ({f,parent,git,start}) => {
+      const shown = start.candidate;
+      if (move === "HEAD") git(parent.cwd,["commit","--allow-empty","-m","advanced"]);
+      else git(parent.cwd,["switch","-c","replacement"]);
+      const before = git(parent.cwd,["worktree","list","--porcelain"]);
+      f.port.reviewerModes = async () => ({enabled:true,modes:["auto"]});
+      for (const candidate of [shown,undefined]) {
+        const result = await f.engine.selectParallel({...start,candidate,review:{enabled:true,...choice}});
+        assert.equal(result.ok,false);
+        assert.match(result.detail,/갱신된/);
+        assert.equal(parent.parallel.approval,undefined);
+        assert.equal(parent.parallel.execution,undefined);
+        assert.equal(parent.pending,null);
+        assert.equal(parent.reviewer,null);
+        assert.deepEqual(f.created,[]);
+        assert.deepEqual(f.sent,[]);
+        assert.equal(git(parent.cwd,["worktree","list","--porcelain"]),before);
+      }
+      const current = parent.parallel.displayCandidate;
+      assert.equal(current.head,git(parent.cwd,["rev-parse","HEAD"]));
+      assert.equal(current.branch,git(parent.cwd,["branch","--show-current"]));
+      assert.equal(current.head===shown.head,move==="branch");
+      start.candidate = current;
+    });
+    assert.equal((await f.engine.selectParallel(start)).ok,true);
+    assert.equal((await f.engine.selectParallel({...start,candidate:undefined})).ok,false);
+    assert.equal((await f.engine.selectParallel({...start,candidate:{...start.candidate,branch:"different"}})).ok,false);
+    assert.equal(Object.keys(await children()).length,3);
+    assert.equal(new Set(f.sent.map(row=>row.id)).size,3);
+    assert.equal(f.sent.length,3);
+  });
 }
 
 test("AT3 legacy and mismatched bases cannot start, a follow-up preserves B and starts once in C", async t => {
@@ -106,7 +142,7 @@ test("AT3 legacy and mismatched bases cannot start, a follow-up preserves B and 
   assert.equal(f.sent.length,0);
   await f.say("","plan",{...plan,requiredBaseCommit:required});
   const start = w => f.engine.selectParallel({id:w.id,holdId:w.heldApproval.id,planVersion:w.parallel.planVersion,
-    requiredBaseCommit:required,count:2,selections:{A:choice,B:choice},common:true,start:true,review:{enabled:false}});
+    requiredBaseCommit:required,candidate:w.parallel.displayCandidate,count:2,selections:{A:choice,B:choice},common:true,start:true,review:{enabled:false}});
   assert.equal((await start(parent)).ok,false);
   const candidates = await request("candidates");
   const suitable = candidates.candidates.find(row=>row.includes);

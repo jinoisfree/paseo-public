@@ -1290,6 +1290,7 @@ export class WorkflowEngine {
     const required = parallel.plan?.requiredBaseCommit;
     const candidate = await this.probe?.identity?.(w.cwd);
     parallel.baseCommit = candidate?.head;
+    parallel.displayCandidate = candidate ?? undefined;
     if (!required) {
       parallel.basisIssue = "missing";
       return null;
@@ -1739,6 +1740,7 @@ export class WorkflowEngine {
       if (parallel.approval) {
         const prior = parallel.approval;
         const equal = choice.start && choice.count === parallel.plan.branches.length &&
+          canonicalDecision(choice.candidate) === canonicalDecision(prior.candidate) &&
           canonicalDecision(choice.selections) === canonicalDecision(prior.selections) &&
           canonicalDecision(choice.review) === canonicalDecision(prior.review) &&
           choice.requiredBaseCommit === prior.requiredBaseCommit && choice.common === prior.common;
@@ -1796,8 +1798,8 @@ export class WorkflowEngine {
           await this.save();
           return { ok: false, detail: w.detail };
         }
-        if (!await this.convertParallel(w))
-          return { ok: false, detail: "기존 병렬 작업이 안전하게 정지한 뒤 시작하세요." };
+        if (canonicalDecision(choice.candidate) !== canonicalDecision(candidate))
+          return this.rejectParallelCandidate(w);
         const draft = structuredClone(w);
         draft.parallel!.approval = {
           holdId: hold.id, inboxKey: hold.inboxKey, planVersion: choice.planVersion,
@@ -1816,7 +1818,14 @@ export class WorkflowEngine {
           else await this.planReviewGate.choose(draft, choice.review);
         } catch (error) { return { ok: false, detail: String(error) }; }
         if (!choice.review.enabled) draft.asker = null;
+        draft.parallel!.runtimeVersion = 2;
         await this.bindParallelUpdate(draft);
+        if (canonicalDecision(await this.probe?.identity?.(w.cwd)) !== canonicalDecision(candidate)) {
+          await this.parallelBasis(w);
+          return this.rejectParallelCandidate(w);
+        }
+        if (!await this.convertParallel(w))
+          return { ok: false, detail: "기존 병렬 작업이 안전하게 정지한 뒤 시작하세요." };
         Object.assign(w, draft);
         await this.save();
         if (choice.review.enabled && !reusePassed) await this.advance(w);
@@ -1829,6 +1838,11 @@ export class WorkflowEngine {
       await this.save();
       return {ok:true, detail:w.detail};
     });
+  }
+  private async rejectParallelCandidate(w: Workflow) {
+    this.touch(w, "갱신된 폴더·브랜치·HEAD를 확인하고 다시 시작을 누르세요.");
+    await this.save();
+    return { ok: false, detail: w.detail };
   }
   private async followupCandidates(w: Workflow, required: string) {
     const source = await this.probe?.identity?.(w.cwd);

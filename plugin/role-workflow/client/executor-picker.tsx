@@ -361,7 +361,8 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
     {!!message && <Text style={styles.muted}>{message}</Text>}
   </View>;
   if (!plan || !parallel.planVersion) return <Text style={styles.muted}>갈래 계획을 기다립니다.</Text>;
-  const issue = parallel.basisIssue ?? (!plan.requiredBaseCommit ? "missing" : undefined);
+  const candidate = parallel.displayCandidate;
+  const issue = parallel.basisIssue ?? (!plan.requiredBaseCommit ? "missing" : !candidate ? "invalid" : undefined);
   const issueLabel = {
     missing: "계획에 개발 기준 커밋이 빠져 있습니다.",
     invalid: "요구 기준 또는 인계서의 개발 기준을 확인할 수 없습니다.",
@@ -383,14 +384,15 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
         {enabled:false as const};
       const result = await choose({id:workflow.id,start,planVersion,holdId:workflow.heldApproval?.id,
         requiredBaseCommit:plan.requiredBaseCommit,count:Number(count),selections:resize ? {} : choices,common,
-        ...(start ? {review:reviewChoice} : {})});
+        ...(start ? {review:reviewChoice,candidate} : {})});
       setMessage(result.detail);
       onChanged?.();
     } catch(error) { setMessage(String(error)); }
     finally { setBusy(false); }
   };
   return <View style={styles.box}>
-    <Text selectable style={styles.text}>요구 기준 {plan.requiredBaseCommit ?? "보완 필요"}{"\n"}배정 후보 {parallel.baseCommit ?? "확인 불가"}</Text>
+    <Text selectable style={styles.text}>요구 기준 {plan.requiredBaseCommit ?? "보완 필요"}{"\n"}
+      배정 후보 {candidate ? `${candidate.root}\n${candidate.branch} ${candidate.head}` : "확인 불가"}</Text>
     {(issue || parallel.successor) && <View style={styles.box}>
       {issue && <Text style={styles.muted}>{issueLabel[issue]}</Text>}
       {option("배정 후보 다시 확인",false,()=>void requestRecovery("basis"))}

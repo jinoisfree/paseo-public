@@ -1105,7 +1105,28 @@ try {
           }
           assert(await page.getByRole("button",{name:start,exact:true}).count()===1,"expected one start button");
           assert(await page.getByRole("button",{name:"갈래 담당 저장",exact:true}).count()===0,"extra save button");
+          const git = async (...args) => {
+            const result = await run("git",["-C",repository,...args]);
+            assert(result.code===0,result.stderr);
+            return result.stdout.trim();
+          };
+          const shown = flow.parallel.displayCandidate;
+          await page.getByText(new RegExp(shown.branch+" "+shown.head)).waitFor();
           await page.screenshot({path:join(root,`parallel-${label}-approval.png`),fullPage:true});
+          const trees = await git("worktree","list","--porcelain");
+          await git("-c","user.name=Fixture","-c","user.email=fixture@example.invalid","commit","--allow-empty","-m","Advance after the card shows its basis");
+          const currentHead = await git("rev-parse","HEAD");
+          const staleLogStart = modelRows().length;
+          await page.getByRole("button",{name:start,exact:true}).click();
+          await page.getByText(/갱신된 폴더·브랜치·HEAD를 확인/).waitFor();
+          await page.getByText(new RegExp(shown.branch+" "+currentHead)).waitFor();
+          const refused = runtime();
+          assert(!refused.parent.parallel.approval && !refused.parent.parallel.execution && !refused.parent.reviewer &&
+            !refused.parent.pending && refused.children.length===0,"stale click reserved review or created a branch");
+          assert(await git("worktree","list","--porcelain")===trees.replace(shown.head,currentHead),"stale click changed the worktree list");
+          assert(!modelRows().slice(staleLogStart).some(row=>["parallel-review","parallel-recording","parallel-first"].includes(row.kind)),
+            "stale click delivered a review or first message");
+          await page.screenshot({path:join(root,`parallel-${label}-stale-candidate.png`),fullPage:true});
           const logStart = modelRows().length;
           await page.getByRole("button",{name:start,exact:true}).click();
           if (verify) {
@@ -1122,6 +1143,8 @@ try {
             const child = children.find(row=>row.branchId===receipt.branch);
             const launch = runtime().parent.parallel.execution.branches[receipt.branch].launch;
             const choice = runtime().parent.parallel.approval.selections[receipt.branch];
+            assert(child.worktree.base===currentHead &&
+              await git("rev-parse","refs/heads/"+child.worktree.branch)===currentHead,"branch did not use the refreshed HEAD");
             assert(receipt.deliveryId===launch.deliveryId && child.execute.config.provider===`claude/${choice.model}` &&
               (child.execute.config.thinkingOptionId??"")===choice.thinking && choice.model===(receipt.branch==="C"?y.id:x.id),
               "wrong authorized delivery or agent selection");
@@ -1247,6 +1270,7 @@ try {
       const before = await spaces();
       const started = await rpc("workflow.select-parallel",{id:flow.id,planVersion:flow.parallel.planVersion,
         holdId:flow.heldApproval.id,requiredBaseCommit:decision.requiredBaseCommit,review:{enabled:false},
+        candidate:flow.parallel.displayCandidate,
         count:3,selections:{A:selected,B:selected,C:selected},common:true,start:true});
       assert(started.ok,started.detail);
       const runtime=()=>JSON.parse(readFileSync(join(home,"role-workflow","parallel-v2",flow.id+".json"),"utf8"));

@@ -10,7 +10,7 @@ test('review picker shows eligibility, progress and blocks approval before verif
  const bundle=await build({stdin:{contents:`
 import React,{useState} from 'react';import {createRoot} from 'react-dom/client';import {ExecutorPicker} from './client/executor-picker';
 window.calls=[];window.w={id:'task',contract:7,mode:'federated',status:'needs_input',executeAgentId:null,firstPlan:true,heldPlan:true,heldApproval:{id:1,summary:'계획',handoff:'handoff.md',decisionHash:'a'.repeat(64)},selection:{provider:'codex',model:'builder',thinking:'high'},reviewSelection:{enabled:null},planReview:{stage:'waiting_choice',round:0,maxRounds:2,path:'docs/changes/test/plan-review.md',verdict:null,outcome:null}};
-if(location.search.includes('parallel'))Object.assign(window.w,{contract:8,parallel:{enabled:true,baseCommit:'c'.repeat(40),planVersion:'b'.repeat(64),plan:{requiredBaseCommit:'a'.repeat(40),recommendedBranches:5,branches:['A','B','C','D','E'].map(id=>({id,title:id,files:[id+'.ts']}))}}});
+if(location.search.includes('parallel'))Object.assign(window.w,{contract:8,parallel:{enabled:true,displayCandidate:{root:'/fixture',common:'/fixture/.git',branch:'main',head:'c'.repeat(40)},planVersion:'b'.repeat(64),plan:{requiredBaseCommit:'a'.repeat(40),recommendedBranches:5,branches:['A','B','C','D','E'].map(id=>({id,title:id,files:[id+'.ts']}))}}});
 window.options=async()=>({providers:[{provider:'codex',mode:'read-only',reason:'읽기 전용 모드 없음',models:[]},{provider:'claude',mode:'plan',reason:null,models:[{id:'same',label:'Same planner',reason:'계획담당과 같은 모델',thinkingOptions:[]},{id:'other',label:'Other reviewer',reason:null,thinkingOptions:[{id:'high',label:'Review high',isDefault:true}]}]}]});
 if(location.search.includes('none'))window.options=async()=>({providers:[{provider:'codex',mode:'read-only',reason:'읽기 전용 모드 없음',models:[]},{provider:'claude',mode:'plan',reason:'꺼진 제품',models:[]}]});
 if(location.search.includes('early'))Object.assign(window.w,{brainstorm:true,heldApproval:null,heldPlan:false,reviewSelection:{enabled:true}});
@@ -45,6 +45,7 @@ createRoot(document.getElementById('root')).render(<App/>);
   await page.getByRole('button',{name:'병렬 구현 시작',exact:true}).click();
   assert.deepEqual(await page.evaluate(()=>window.calls),[{
    id:'task',start:true,planVersion:'b'.repeat(64),holdId:1,requiredBaseCommit:'a'.repeat(40),count:5,common:false,
+   candidate:{root:'/fixture',common:'/fixture/.git',branch:'main',head:'c'.repeat(40)},
    selections:Object.fromEntries(['A','B','C','D','E'].map(id=>[id,{provider:id==='C'?'claude':'codex',model:'builder',thinking:'high'}])),
    review:{enabled:false},
   }]);

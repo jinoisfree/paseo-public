@@ -86,6 +86,7 @@ export const parallelStateSchema = z.object({
   acknowledgedOfflineBackup: z.string().optional(),
   approval: parallelApprovalSchema.optional(),
   basisIssue: z.enum(["missing", "invalid", "excluded", "changed"]).optional(),
+  displayCandidate: parallelCandidateSchema.optional(),
   firstPlanRequest: z.object({
     id: z.string(),
     stage: z.enum(["waiting", "sending", "sent", "retry", "check"]),
@@ -127,6 +128,7 @@ export const parallelChoiceSchema = z.object({
   start: z.boolean().optional(),
   holdId: z.number().int().positive().optional(),
   requiredBaseCommit: requiredBaseCommitSchema.optional(),
+  candidate: parallelCandidateSchema.optional(),
   review: parallelReviewChoiceSchema.optional(),
 });
 
