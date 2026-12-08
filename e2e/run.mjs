@@ -18,6 +18,7 @@ import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { createPaseoApi } from "@getpaseo/client";
 import { parallelBrowser } from "./parallel-browser.mjs";
 import { parallelRollout } from "./parallel-rollout.mjs";
+import { parallelReviewRestart } from "./parallel-review-restart.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, "../plugin/role-workflow");
@@ -26,6 +27,7 @@ const option = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : u
 const paseo = option("--paseo") ?? "/Applications/Paseo.app/Contents/Resources/bin/paseo";
 const keep = argv.includes("--keep");
 const rolloutCut = option("--parallel-rollout");
+const reviewRestart = argv.includes("--parallel-review-restart");
 
 const root = await mkdtemp(join(tmpdir(), "rw-e2e-"));
 const home = join(root, "home");
@@ -193,6 +195,8 @@ const results = [];
 async function step(name, fn) {
   if (rolloutCut && !/plugin installs|official old updater rollback/.test(name)) return;
   if (!rolloutCut && /official old updater rollback/.test(name)) return;
+  if (reviewRestart && !/plugin installs|parallel review checkpoint/.test(name)) return;
+  if (!reviewRestart && /parallel review checkpoint/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|airport C26|contract 8 parallel|the plugin logged/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
   const started = Date.now();
@@ -247,6 +251,18 @@ try {
         client=null;
         await stop(daemon);
         await startDaemon(extraPath);
+      },
+    });
+  });
+  await step("parallel review checkpoint recovery across four review and three branch daemon restarts", async () => {
+    await parallelReviewRestart({
+      root,home,work,pluginDir,control,modelLog,run,cli,rpc,waitFor,runAgent,assert,
+      restart:async ()=>{
+        await client?.close();
+        client=null;
+        process.kill(-daemon.pid,"SIGKILL");
+        await waitFor("interrupted daemon exits",()=>daemon.signalCode!==null);
+        await startDaemon();
       },
     });
   });
@@ -1042,16 +1058,17 @@ try {
     const browser = await parallelBrowser(pluginDir,rpc);
     const modelRows = () => readFileSync(modelLog,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse);
     try {
-      for (const width of [390,1280]) {
-        const repository = join(root,"click-repo-"+width);
+      for (const [width,verify] of [[390,false],[1280,false],[390,true],[1280,true]]) {
+        const label = width + (verify ? "-review" : "-direct");
+        const repository = join(root,"click-repo-"+label);
         const clone = await run("git",["clone",work,repository]);
         assert(clone.code===0,clone.stderr);
         const base = await run("git",["-C",repository,"rev-parse","HEAD"]);
         assert(base.code===0,base.stderr);
-        const recordingGate = join(root,"review-recorded-"+width);
-        const acceptGate = join(root,"branch-a-accepted-"+width);
+        const recordingGate = join(root,"review-recorded-"+label);
+        const acceptGate = join(root,"branch-a-accepted-"+label);
         const ids = ["A","B","C","D","E"];
-        writeFileSync(control,JSON.stringify({mode:"role",scenario:"parallel-click-"+width,recordingGate,acceptGate,
+        writeFileSync(control,JSON.stringify({mode:"role",scenario:"parallel-click-"+label,recordingGate,acceptGate,
           parallelClicks:{status:"plan",summary:"다섯 갈래",next:"갈래별 실행",requiredBaseCommit:base.stdout.trim(),
             branches:ids.map(id=>({id,title:id,files:[id+".ts"],dependsOn:id==="E"?["A"]:[],difficulty:"보통"})),
             recommendedBranches:5,requiredChecks:[{id:"unit",command:"git diff --check"}]},
@@ -1074,9 +1091,9 @@ try {
           await choose("A",x);
           await page.getByRole("button",{name:"첫 갈래 담당으로 모두 채우기"}).click();
           await choose("C",y);
-          const start = width===390 ? "병렬 구현 시작" : "검증 후 자동 시작";
+          const start = verify ? "검증 후 자동 시작" : "병렬 구현 시작";
           const review = page.getByTestId("plan-review-picker");
-          if (width===390) {
+          if (!verify) {
             await review.getByRole("button",{name:"검증 안 함",exact:true}).click();
           } else {
             const {providers} = await rpc("workflow.review-options",{id:flow.id});
@@ -1088,10 +1105,10 @@ try {
           }
           assert(await page.getByRole("button",{name:start,exact:true}).count()===1,"expected one start button");
           assert(await page.getByRole("button",{name:"갈래 담당 저장",exact:true}).count()===0,"extra save button");
-          await page.screenshot({path:join(root,`parallel-${width}-approval.png`),fullPage:true});
+          await page.screenshot({path:join(root,`parallel-${label}-approval.png`),fullPage:true});
           const logStart = modelRows().length;
           await page.getByRole("button",{name:start,exact:true}).click();
-          if (width!==390) {
+          if (verify) {
             await waitFor("planner records independent review",()=>modelRows().slice(logStart).some(row=>row.kind==="parallel-recording"),60000);
             assert(runtime().children.length===0,"executor created before recorded review");
             writeFileSync(recordingGate,"approved");

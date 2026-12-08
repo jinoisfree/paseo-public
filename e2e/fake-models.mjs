@@ -150,6 +150,7 @@ createServer((req, res) => {
           await new Promise(resolve => setTimeout(resolve,25));
       };
       if (role === "reviewer" && /planHash: [a-f0-9]{64}/.test(last)) {
+        appendFileSync(logFile, JSON.stringify({kind:"parallel-review",last}) + "\n");
         text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}});
       } else if (role === "plan") {
         if (last.includes("직전 요청의 갈래별 계획을 작성하세요")) text = block(settings.parallelClicks);
