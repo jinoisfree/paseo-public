@@ -10,6 +10,7 @@ test('review picker shows eligibility, progress and blocks approval before verif
  const bundle=await build({stdin:{contents:`
 import React,{useState} from 'react';import {createRoot} from 'react-dom/client';import {ExecutorPicker} from './client/executor-picker';
 window.calls=[];window.w={id:'task',contract:7,mode:'federated',status:'needs_input',executeAgentId:null,firstPlan:true,heldPlan:true,heldApproval:{id:1,summary:'계획',handoff:'handoff.md',decisionHash:'a'.repeat(64)},selection:{provider:'codex',model:'builder',thinking:'high'},reviewSelection:{enabled:null},planReview:{stage:'waiting_choice',round:0,maxRounds:2,path:'docs/changes/test/plan-review.md',verdict:null,outcome:null}};
+if(location.search.includes('parallel'))Object.assign(window.w,{contract:8,parallel:{enabled:true,planVersion:'b'.repeat(64),plan:{recommendedBranches:2,branches:['A','B'].map(id=>({id,title:id,files:[id+'.ts']}))}}});
 window.options=async()=>({providers:[{provider:'codex',mode:'read-only',reason:'읽기 전용 모드 없음',models:[]},{provider:'claude',mode:'plan',reason:null,models:[{id:'same',label:'Same planner',reason:'계획담당과 같은 모델',thinkingOptions:[]},{id:'other',label:'Other reviewer',reason:null,thinkingOptions:[{id:'high',label:'Review high',isDefault:true}]}]}]});
 if(location.search.includes('none'))window.options=async()=>({providers:[{provider:'codex',mode:'read-only',reason:'읽기 전용 모드 없음',models:[]},{provider:'claude',mode:'plan',reason:'꺼진 제품',models:[]}]});
 if(location.search.includes('early'))Object.assign(window.w,{brainstorm:true,heldApproval:null,heldPlan:false,reviewSelection:{enabled:true}});
@@ -29,6 +30,16 @@ createRoot(document.getElementById('root')).render(<App/>);
  const browser=await chromium.launch({headless:true});t.after(()=>browser.close());
  for(const width of [390,1280]){
   const page=await browser.newPage({viewport:{width,height:900}}),errors=[];page.on('pageerror',e=>errors.push(e.message));
+  await page.goto(`http://127.0.0.1:${server.address().port}?parallel=1`);
+  await page.getByText('계획 버전 '+'b'.repeat(64)).waitFor();
+  assert.equal(await page.getByRole('button',{name:'병렬 구현 시작'}).isDisabled(),true);
+  await page.getByText('병렬 실행 기능은 아직 제공되지 않습니다.').waitFor();
+  await page.getByRole('button',{name:'Codex',exact:true}).first().click();
+  await page.getByRole('button',{name:'Builder',exact:true}).click();
+  await page.getByRole('button',{name:'✓ High',exact:true}).waitFor();
+  await page.getByRole('button',{name:'첫 갈래 담당으로 모두 채우기'}).click();
+  await page.getByRole('button',{name:'갈래 담당 저장'}).click();
+  assert.deepEqual(await page.evaluate(()=>window.calls.at(-1).selections.B),{provider:'codex',model:'builder',thinking:'high'});
   await page.goto(`http://127.0.0.1:${server.address().port}`);const approve=page.getByRole('button',{name:'이 담당에게 구현 맡기기',exact:true});
   await page.getByRole('button',{name:'✓ High',exact:true}).waitFor();assert.equal(await approve.isDisabled(),true);
   await page.getByRole('button',{name:'검증 받기',exact:true}).click();

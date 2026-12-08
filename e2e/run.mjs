@@ -1016,6 +1016,30 @@ try {
     }
   });
 
+  await step("contract 8 saves parallel assignments and refuses execution", async () => {
+    const branches = ["A","B"].map(id => ({id,title:id,files:[id+".ts"],dependsOn:[],difficulty:"보통"}));
+    const decision = {status:"plan",summary:"병렬 계획",next:"갈래별 변경",handoff:"e2e",branches,
+      recommendedBranches:2,requiredChecks:[{id:"unit",command:"npm test"}]};
+    const text = `<paseo-workflow>${JSON.stringify(decision)}</paseo-workflow>`;
+    writeFileSync(control, JSON.stringify({mode:"role",scenario:"parallel-setup",plan:[text,text]}));
+    try {
+      const planner = await runAgent("병렬개발");
+      const view = async () => (await rpc("workflow.status",{})).workflows.find(w => w.planAgentId === planner);
+      const flow = await waitFor("held parallel plan",async () => {
+        const w = await view();
+        return w?.parallel?.planVersion && w;
+      });
+      const {models} = await rpc("workflow.models",{provider:"claude"});
+      const model = models.find(m=>m.isDefault) ?? models[0];
+      const selected = {provider:"claude",model:model.id,thinking:model.thinkingOptions[0]?.id ?? ""};
+      const saved = await rpc("workflow.select-parallel",{id:flow.id,planVersion:flow.parallel.planVersion,
+        count:2,selections:{A:selected,B:selected},common:true});
+      assert(saved.ok,saved.detail);
+      const start = await rpc("workflow.select-executor",{id:flow.id,holdId:flow.heldApproval.id,...selected});
+      assert(!start.ok && !(await view()).executeAgentId,"parallel setup created an executor");
+    } finally { writeFileSync(control, JSON.stringify({mode:"text",text:"2"})); }
+  });
+
   await step("the plugin logged no errors", async () => {
     const logs = (await cli("plugin", "logs", "role-workflow")).stdout + (await cli("plugin", "logs", "codex-usage")).stdout;
     const errors = logs.split("\n").filter((line) => /\bstderr\b|role-workflow:/.test(line));

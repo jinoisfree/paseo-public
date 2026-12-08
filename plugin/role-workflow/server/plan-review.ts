@@ -135,7 +135,7 @@ export class PlanReviewGate {
     review.stage = "reviewing"; review.round++; review.hash = hold.decisionHash; review.error = "";
     w.status = "active"; w.asker = null; w.inbox = null;
     const plan = w.reviewPlan.text;
-    this.host.queue(w, "reviewer", `첫 계획을 읽기 전용으로 검증하세요. 파일·커밋·푸시 금지.\n회차: ${review.round}/${review.maxRounds}\nplanHash: ${review.hash}\n작업 문서: ${path.dirname(review.path)}\n${review.round > 1 ? `이전 회차 기록: ${review.path}\n` : ""}보관 계획 전문(summary·handoff·next 포함):\n${plan}\n판정: status=result, planReview={planHash,verdict:APPROVED|BLOCKED,findings:[{id,severity:차단|권고,text,evidence}]}. 차단 지적이 있으면 BLOCKED. 파일은 쓰지 말고 근거를 응답으로만 반환하세요.`, "plan");
+    this.host.queue(w, "reviewer", `첫 계획을 읽기 전용으로 검증하세요. 파일·커밋·푸시 금지.\n회차: ${review.round}/${review.maxRounds}\nplanHash: ${review.hash}\n${w.parallel?.planVersion ? "planVersion: " + w.parallel.planVersion + "\n" : ""}작업 문서: ${path.dirname(review.path)}\n${review.round > 1 ? `이전 회차 기록: ${review.path}\n` : ""}보관 계획 전문(summary·handoff·next 포함):\n${plan}\n판정: status=result, planReview={planHash,verdict:APPROVED|BLOCKED,findings:[{id,severity:차단|권고,text,evidence}]}. 차단 지적이 있으면 BLOCKED. 파일은 쓰지 말고 근거를 응답으로만 반환하세요.`, "plan");
     this.host.touch(w, `계획 검증 중 (${review.round}/${review.maxRounds})`);
   }
   async hold(w: Workflow, inbox: Inbox, d: Decision): Promise<boolean> {

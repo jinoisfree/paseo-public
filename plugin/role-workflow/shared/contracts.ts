@@ -1,3 +1,4 @@
+import { parallelChoiceSchema, parallelStateSchema } from "./parallel-plan";
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
 import { executorSelectionSchema } from "./executor-selection";
 import { planConflictSchema } from "./plan-disposition";
@@ -91,6 +92,7 @@ export const archiveFinished = defineRpc({
   }),
 });
 export const workflowViewSchema = z.object({
+  parallel: parallelStateSchema.nullable().optional(),
   contract: z.number().int().default(1),
   selection: executorSelectionSchema.nullable().default(null),
   heldPlan: z.boolean().default(false),
@@ -197,6 +199,11 @@ export const selectPlacement = defineRpc({
 const reviewChoiceSchema = z.object({
   enabled: z.boolean(), provider: z.enum(["codex", "claude"]).optional(),
   model: z.string().optional(), thinking: z.string().optional(),
+});
+export const selectParallel = defineRpc({
+  name: "workflow.select-parallel",
+  input: parallelChoiceSchema,
+  output: z.object({ok:z.boolean(), detail:z.string()}),
 });
 export const selectExecutor = defineRpc({
   name: "workflow.select-executor",

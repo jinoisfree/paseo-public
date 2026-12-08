@@ -1,6 +1,6 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
-import { branchIdSchema, parallelPlanSchema } from "../shared/parallel-plan";
+import { branchIdSchema, parallelPlanSchema, parallelStateSchema, parallelChoiceSchema } from "../shared/parallel-plan";
 import { decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
 import { recommendedSettings } from "../shared/recommended";
@@ -149,11 +149,7 @@ const workflowSchema = z.object({
   selection: executorSelectionSchema.nullable().default(null),
   planIssue: z.object({ response: inboxSchema, pendingId: z.string(), reason: z.string() }).nullable().default(null),
   planConflict: planConflictSchema.nullable().default(null),
-  parallel: z.object({
-    enabled: z.literal(true),
-    planVersion: z.string().nullable().default(null),
-    plan: parallelPlanSchema.nullable().default(null),
-  }).nullable().optional(),
+  parallel: parallelStateSchema.nullable().optional(),
   parentId: z.string().nullable().optional(),
   branchId: branchIdSchema.nullable().optional(),
   singlePlan: z.object({ stage: z.literal("planning"), review: z.boolean() }).nullable().optional(),
@@ -817,6 +813,9 @@ export class WorkflowEngine {
       const inline = db.parallelRuntime?.[id];
       const runtime = inline ?? await this.parallelStore(id).read();
       if (!runtime) {
+        projected.status = "needs_input";
+        projected.pending = null;
+        projected.inbox = null;
         projected.detail = "갈래 기록 없음, worktree는 보존됨";
         restored.push(projected);
         continue;
@@ -975,7 +974,7 @@ export class WorkflowEngine {
     }
   }
   private earlyReviewPicker(w: Workflow) {
-    return capabilities(w).planReview && w.mode === "federated";
+    return capabilities(w).planReview && !w.parallel?.enabled && w.mode === "federated";
   }
   private firstPlan(w: Workflow) {
     return capabilities(w).firstPlanGate && !w.execute && !w.lastInstruction;
@@ -1194,6 +1193,58 @@ export class WorkflowEngine {
       await this.save();
       if (!draft && w.status === "active") await this.advance(w);
       return { ok: true, detail: draft && choice.enabled ? "검증 담당 초안을 저장했습니다. 첫 계획이 나오면 검증합니다." : w.detail };
+    });
+  }
+  selectParallel(choice: z.infer<typeof parallelChoiceSchema>) {
+    return this.serial(async () => {
+      const w = (await this.db()).workflows.find(row => row.id === choice.id);
+      const parallel = w?.parallel;
+      if (!w || !parallel?.plan || parallel.planVersion !== choice.planVersion ||
+          w.heldApproval?.decisionHash !== choice.planVersion)
+        return {ok:false, detail:"계획이 바뀌었습니다. 현재 계획을 다시 확인하세요."};
+      const {branches} = parallel.plan;
+      if (choice.count !== branches.length) {
+        if (w.pending) return {ok:false, detail:"현재 응답을 받은 뒤 다시 나누세요."};
+        parallel.requestedCount = choice.count;
+        parallel.planVersion = null;
+        parallel.plan = null;
+        parallel.selections = {};
+        this.invalidateApproval(w);
+        w.reviewPlan = null;
+        w.planReview = planReviewSchema.parse({});
+        w.inbox = null;
+        w.selectionPlan = "";
+        w.status = "active";
+        w.asker = null;
+        this.queue(w, "plan", `갈래를 ${choice.count}개로 다시 나눠 같은 형식으로 plan을 다시 내세요.`, "plan");
+        await this.save();
+        await this.advance(w);
+        return {ok:true, detail:"계획 담당에게 재분할을 요청했습니다."};
+      }
+      const settings = await this.startSettings(w.cwd, w.plan?.config.provider ?? "claude");
+      if (Object.keys(choice.selections).some(id => !branches.some(branch => branch.id === id)))
+        return {ok:false, detail:"현재 계획에 없는 갈래입니다."};
+      for (const branch of branches) {
+        const selected = choice.selections[branch.id];
+        if (!selected) return {ok:false, detail:branch.id + " 갈래 담당을 선택하세요."};
+        const writable = selected.provider === "codex" ? settings.executorMode === "full-access" : settings.claudeExecutorMode === "bypassPermissions";
+        if (!writable) return {ok:false, detail:branch.id + " 갈래 담당의 쓰기 제한 모드를 확인하세요."};
+        const draft = executorSelectionSchema.parse({});
+        try {
+          await applySelectionBatch(draft, {...selected, thinking:selected.thinking || "추론 없음"}, provider => this.executorChoice.catalog(w, provider));
+        } catch (error) { return {ok:false, detail:branch.id + ": " + String(error)}; }
+        if (draft.stage !== "ready") return {ok:false, detail:branch.id + ": " + draft.error};
+      }
+      if (choice.common && Object.values(choice.selections).some(value =>
+        value.provider !== choice.selections[branches[0].id].provider ||
+        value.model !== choice.selections[branches[0].id].model ||
+        value.thinking !== choice.selections[branches[0].id].thinking))
+        return {ok:false, detail:"모든 갈래에 같은 담당을 지정하세요."};
+      parallel.selections = structuredClone(choice.selections);
+      parallel.commonChoice = choice.common ? choice.selections[branches[0].id] : null;
+      this.touch(w, "선택 완료, 실행 기능 미구현");
+      await this.save();
+      return {ok:true, detail:w.detail};
     });
   }
   /** The executor chosen on the plugin screen; a held plan goes out once it is valid. */
@@ -1572,6 +1623,7 @@ export class WorkflowEngine {
         id: w.id,
         contract: w.contract,
         selection: this.firstPlan(w) ? w.selectionDraft ?? w.selection : w.selection,
+        ...(w.contract >= 8 ? { parallel: w.parallel ?? null } : {}),
         brainstorm: w.brainstorm,
         firstPlan: this.firstPlan(w),
         heldApproval: w.heldApproval,
@@ -1873,7 +1925,8 @@ export class WorkflowEngine {
       }
       if (w.contract >= 6 && w.mode === "undecided") {
         const requested = workflowRequestedMode(w, userText(request || goal));
-        if (requested && await this.allowMode(w, requested)) { w.mode = requested; await this.rememberProject(w); }
+        if (requested && w.singlePlan) await this.choosePlanningMode(w, requested === "general" ? "일반개발" : "연합개발");
+        else if (requested && await this.allowMode(w, requested)) { w.mode = requested; await this.rememberProject(w); }
       }
       await this.warnBrainstormChanges(w);
       if (this.firstPlan(w) && w.plan?.id === agentId && !w.selectionDraft?.explicitRead) {
@@ -2945,7 +2998,8 @@ export class WorkflowEngine {
       if (w && capabilities(w).current && w.mode === "undecided" && w.plan?.id === agentId) {
         const history = await this.port.history(agentId).catch(() => null);
         const requested = workflowRequestedMode(w, history?.goal ?? "");
-        if (requested && await this.allowMode(w, requested)) { w.mode = requested; await this.rememberProject(w); }
+        if (requested && w.singlePlan) await this.choosePlanningMode(w, requested === "general" ? "일반개발" : "연합개발");
+        else if (requested && await this.allowMode(w, requested)) { w.mode = requested; await this.rememberProject(w); }
       }
       const questionId = request.id.replace(/^permission-/, "");
       if (w && capabilities(w).executorSelection && !this.firstPlan(w) && w.plan?.id === agentId && request.kind === "question") {
@@ -3100,6 +3154,10 @@ export class WorkflowEngine {
     if (mode === "general" && w.execute && w.contract < 3) {
       await this.generalMode.returnToGeneral(w);
       return;
+    }
+    if (w.singlePlan) {
+      if (mode === "federated") w.reviewSelection.enabled = w.singlePlan.review;
+      w.singlePlan = null;
     }
     const established = w.mode !== "undecided";
     if (mode === "general" && !(w.contract >= 3 && automates(w))) this.generalMode.generalize(w);
@@ -4009,7 +4067,8 @@ export class WorkflowEngine {
     if (!request.trim()) return "empty";
     if (workflowRequestedMode(w, request) !== "federated") return;
     if (!w.goal) w.goal = history?.goal || request;
-    await this.applyModeChoice(w, agentId, "federated");
+    if (w.contract >= 8) await this.choosePlanningMode(w, "연합개발");
+    else await this.applyModeChoice(w, agentId, "federated");
   }
   async started(agentId: string) {
     const initial = await this.serial(async () => {
@@ -4392,6 +4451,8 @@ export class WorkflowEngine {
         if (d.branch) throw new DecisionError("갈래 실행 전에는 보완 plan을 전달할 수 없습니다.");
         const plan = parallelPlanSchema.safeParse(d);
         if (!plan.success) throw new DecisionError(plan.error.issues[0].message);
+        if (w.parallel?.requestedCount && plan.data.branches.length !== w.parallel.requestedCount)
+          throw new DecisionError(`요청한 갈래 수는 ${w.parallel.requestedCount}개입니다.`);
       }
       const assignmentError = this.assignmentError(w, role, d);
       // A correlated review answer settles the proposal even when note retains its existing rejection.
@@ -4610,8 +4671,11 @@ export class WorkflowEngine {
       w.heldApproval = { id: ++w.holdSeq, inboxKey: inbox.key, decisionHash: decisionHash(d), summary: d.summary, handoff: d.handoff, at: new Date().toISOString() };
     }
     if (capabilities(w).parallel && w.parallel?.enabled && !d.branch) {
+      if (w.parallel.planVersion !== decisionHash(d)) w.parallel.selections = {};
+      w.parallel.requestedCount = null;
       w.parallel.plan = parallelPlanSchema.parse(d);
       w.parallel.planVersion = decisionHash(d);
+      if (await this.planReviewGate.hold(w, inbox, d)) return;
       w.inbox = inbox;
       w.selectionPlan = inbox.key;
       w.status = "needs_input";

@@ -42,3 +42,24 @@ export const parallelPlanSchema = z.object({
     }
   }
 });
+
+export const branchChoiceSchema = z.object({
+  provider: z.enum(["codex", "claude"]),
+  model: z.string().trim().min(1).max(120),
+  thinking: z.string().trim().max(40),
+});
+export const parallelStateSchema = z.object({
+  enabled: z.literal(true),
+  planVersion: z.string().nullable().default(null),
+  plan: parallelPlanSchema.nullable().default(null),
+  requestedCount: z.number().int().min(MIN_BRANCHES).max(MAX_BRANCHES).nullable().optional(),
+  selections: z.record(branchIdSchema, branchChoiceSchema).optional(),
+  commonChoice: branchChoiceSchema.nullable().optional(),
+});
+export const parallelChoiceSchema = z.object({
+  id: z.string(),
+  planVersion: z.string().regex(/^[a-f0-9]{64}$/),
+  count: z.number().int().min(MIN_BRANCHES).max(MAX_BRANCHES),
+  selections: z.record(branchIdSchema, branchChoiceSchema),
+  common: z.boolean().default(false),
+});
