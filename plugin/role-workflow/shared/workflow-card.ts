@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { decisionSchema } from "./decision";
+import { parallelDecisionSchema } from "./decision";
 
 export const workflowCardSchema = z.object({
-  decision: decisionSchema,
+  decision: parallelDecisionSchema,
   raw: z.string(),
   prose: z.string(),
 }).strict();

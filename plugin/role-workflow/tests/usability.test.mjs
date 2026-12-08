@@ -160,3 +160,10 @@ test("no-push work has a distinct completed label while attention stays visible"
     ["working", "local"],
   );
 });
+
+test("AT-15 a parallel plan reaches the workflow card with its branch metadata",()=>{
+  const branches=["A","B"].map(id=>({id,title:id,difficulty:"보통",files:[id],dependsOn:[]}));
+  const message=block({...decision,status:"plan",branches,recommendedBranches:2,requiredChecks:[{id:"unit",command:"npm test"}]});
+  const data=workflowCardSchema.parse(transform(message).items[0].data);
+  assert.deepEqual(data.decision.branches,branches);
+});

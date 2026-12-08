@@ -752,7 +752,7 @@ export function Dashboard({ theme, navigation }: PluginSurfaceProps) {
           {w.planCompressionReason && <Text style={s.muted}>최근 압축 판정: {w.planCompressionReason}</Text>}
           {w.executeCompressionReason && <Text style={s.muted}>실행 대화 최근 압축 판정: {w.executeCompressionReason}</Text>}
           {repositoryPanel(w)}
-          <ManagedPushPanel workflow={w} refresh={load} styles={s} />
+          {(!w.parallel?.enabled || !!w.parallel.execution?.approvedTarget) && <ManagedPushPanel workflow={w} refresh={load} styles={s} />}
           {(w.automatic || w.mode === "federated") && (
             <Text style={s.muted}>
               반복 {w.cycles}회 · 자동 지시 {w.turns}회 · 압축 계획 {w.planCompactions}회 / 실행{" "}

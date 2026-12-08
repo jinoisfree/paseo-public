@@ -915,10 +915,11 @@ export class WorkflowEngine {
       else if (w.status === "completed" && w.cycles >= 1 && db.settings.notifyCompleted)
         kind = "completed";
       const member = w.plan ?? w.execute;
-      if (kind && member && automates(w))
+      const queuedReview = w.parentId && w.branchId && db.workflows.find(p=>p.id===w.parentId)?.parallel?.execution?.branches[w.branchId]?.status === "review";
+      if (kind && member && automates(w) && !(queuedReview && w.status === "needs_input"))
         events.push({
           kind,
-          title: `${kind === "stopped" ? "작업 중단" : "작업 완료"} · ${w.title}`,
+          title: `${kind === "stopped" ? "작업 중단" : "작업 완료"} · ${w.title}${w.branchId ? " · 갈래 " + w.branchId : ""}`,
           body: w.detail,
           agentId: member.id,
           workspaceId: member.workspaceId ?? "",

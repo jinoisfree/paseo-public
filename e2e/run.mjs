@@ -1080,9 +1080,10 @@ try {
       const disabled=await cli("plugin","disable","role-workflow");assert(disabled.code===0,disabled.stderr);
       writeFileSync(join(root,"parallel.release"),"ready");
       await waitFor("three replies recorded while plugin is offline",async()=>{
-        const replies=await Promise.all(sent.map(async w=>{
+        const replies=await Promise.all(receipts.map(async w=>{
           const timeline=await api.agents.ref(w.execute.id).timeline.refetch({direction:"tail",limit:40});
-          return timeline.entries.some(e=>e.item.type==="assistant_message" && e.item.text.includes('"status":"result"'));
+          const sentAt=timeline.entries.findLastIndex(e=>e.item.type==="user_message" && e.item.text.includes("전달 ID: "+w.pending.id));
+          return sentAt >= 0 && timeline.entries.slice(sentAt+1).some(e=>e.item.type==="assistant_message" && e.item.text.includes('"status":"result"'));
         }));
         return replies.every(Boolean);
       });

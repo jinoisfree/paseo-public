@@ -36,7 +36,7 @@ export const decisionSchema = z
       .optional(),
   })
   .strict();
-const parallelDecisionSchema = decisionSchema.extend({
+export const parallelDecisionSchema = decisionSchema.extend({
   branches: parallelPlanSchema.shape.branches.optional(),
   recommendedBranches: parallelPlanSchema.shape.recommendedBranches.optional(),
   requiredChecks: parallelPlanSchema.shape.requiredChecks.optional(),
