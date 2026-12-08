@@ -1,6 +1,7 @@
 import { isolateOwnerHome, configureFixture } from "./owner-fixture.mjs";
 import { gitTestEnvironment } from "./git-test-environment.mjs";
 import { test } from "node:test";
+import { branchLocation } from "../server/parallel-git.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
@@ -286,7 +287,7 @@ test("agent sessions open with the push guard by default and without it when the
 test("parallel executor tabs retain their committer marker under the default push guard", async t => {
   const on = await hooks(t, {});
   const env = {PASEO_ROLE_WORKFLOW_MANAGED:"1", PASEO_ROLE_WORKFLOW_ROLE:"execute",
-    GIT_COMMITTER_EMAIL:"rw-12345678-b-A@role-workflow.invalid", GIT_COMMITTER_NAME:"role-workflow A"};
+    ...branchLocation(on.dir, 1, "12345678", "A").env};
   for (const provider of ["claude","codex"]) {
     const request = await on.open(provider, env);
     for (const key of Object.keys(env)) assert.equal(request.env[key], env[key]);
