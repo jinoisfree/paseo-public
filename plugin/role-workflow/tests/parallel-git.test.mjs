@@ -115,3 +115,21 @@ test("AT-08 c,d,g,h,i,j,k commit attribution and acceptance history", async (t) 
     /다른 브랜치/,
   );
 });
+
+test("AT-13 only clean merged worktrees are removed after the evidence copy", async t => {
+  const {removeBranchWorktree,createRepoProbe}=await import("../server/git.ts");
+  const {root,base,run,location,commit}=await repo(t);
+  const probe=createRepoProbe();
+  for (const id of ["DIRTY","UNMERGED","STASH","CLEAN"]){
+    const loc=location(id);
+    await addBranchWorktree(root,loc,base);
+    if(id==="DIRTY") await writeFile(path.join(loc.path,"untracked"),"keep");
+    if(id==="UNMERGED") commit(loc);
+    if(id==="STASH"){await writeFile(path.join(loc.path,"tracked"),"keep");run(loc.path,["stash","push"]);}
+    let copied=false;
+    const remove=()=>removeBranchWorktree(root,loc,base,probe,async()=>{copied=true;});
+    if(id==="CLEAN"){await remove();assert.equal(copied,true);assert.equal(run(root,["branch","--list",loc.branch]),"");}
+    else {await assert.rejects(remove);assert.equal(copied,false);assert.equal(run(loc.path,["branch","--show-current"]),loc.branch);}
+    if(id==="STASH")run(loc.path,["stash","pop"]);
+  }
+});

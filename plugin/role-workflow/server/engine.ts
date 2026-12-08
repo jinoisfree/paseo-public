@@ -1,5 +1,8 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
+import { integrationLocation, integrationProblem } from "./parallel-integration";
+import { removeBranchWorktree } from "./git";
+import { preserveEvidence } from "./worktree-cleanup";
 import { branchIdSchema, parallelPlanSchema, parallelStateSchema, parallelChoiceSchema } from "../shared/parallel-plan";
 import { addBranchWorktree, branchLocation, plannerSnapshot, plannerViolation, parallelRefs, commitViolation } from "./parallel-git";
 import { decisionHash } from "../shared/plan-approval";
@@ -733,7 +736,7 @@ export class WorkflowEngine {
     invalidatePush: (w, progress) => this.invalidatePush(w, progress),
     setPushUnverified: (w, value) => this.setPushUnverified(w, value),
     renameWorkspaces: (w, marker) => this.renameWorkspaces(w, marker),
-    cleanupWorktree: (w) => this.worktreeCleanup.run(w),
+    cleanupWorktree: (w) => this.cleanupIntegrated(w),
     queuePushReview: (w) => this.queuePushReview(w),
     quiet: (snapshot) => this.quiet(snapshot),
     busyWriter: (w) => this.busyWriter(w),
@@ -1455,6 +1458,54 @@ export class WorkflowEngine {
     await this.advance(parent);
   }
 
+  private async cleanupIntegrated(w: Workflow) {
+    const run = w.parallel?.execution;
+    if (!run) return this.worktreeCleanup.run(w);
+    if (!this.probe || !w.integration?.ok || w.managedPush?.state !== "pushed" ||
+        !run.approvedTarget || run.approvedTarget !== pushReviewKey(w.managedPush.targets) || run.cleanupWarning) return;
+    const db = await this.db();
+    for (const id of [...Object.keys(run.branches), "int"]) {
+      if (run.cleaned?.includes(id)) continue;
+      const child = db.workflows.find(row => row.id === run.branches[id]?.childId);
+      const loc = id === "int" ? integrationLocation(w) : branchLocation(w.cwd,w.number,w.id,id);
+      try {
+        if (id !== "int") {
+          const tab = child?.execute && await this.port.inspect(child.execute.id);
+          if (!tab || !this.lifecycle.supportsTabArchive || !this.quiet(tab) || tab.workspaceId !== run.workspaceId)
+            throw new Error("실행 탭 소속·대기 상태 확인 필요");
+        }
+        await removeBranchWorktree(w.cwd, loc, w.integration.commit, this.probe, async () => {
+          for (const name of ["evidence",".build"]) await preserveEvidence(path.join(loc.path,name),
+            path.join(path.dirname(this.store.file),"evidence",w.id,id,name));
+        });
+        if (child?.execute) await this.lifecycle.archiveBranchTab(w, child);
+        (run.cleaned ??= []).push(id);
+        await this.save();
+      } catch (error) {
+        run.cleanupWarning = id + " 정리 중단: " + String(error);
+        this.touch(w,run.cleanupWarning);
+        await this.save(); return;
+      }
+    }
+  }
+
+  private async directIntegration(w: Workflow) {
+    const p = w.parallel!, run = p.execution!, loc = integrationLocation(w);
+    if (!w.worktree) {
+      await addBranchWorktree(w.cwd,loc,p.baseCommit!);
+      w.worktree = {...loc, base:p.baseCommit!, baseBranch:run.baseBranch, workspaceId:run.workspaceId, tab:true};
+      w.isolation = "worktree";
+    }
+    const branches = p.plan!.branches.map(({id})=>({id,branch:branchLocation(w.cwd,w.number,w.id,id).branch,acceptedSha:run.branches[id].acceptedSha}));
+    this.queue(w,"plan",[
+      "병렬 통합 worktree: "+loc.path, "갈래 순서: "+JSON.stringify(branches),
+      "필수 검사: "+JSON.stringify(p.plan!.requiredChecks),
+      "통합 worktree에서 순서대로 수락 SHA를 git merge --no-ff로 병합한다. 충돌 시 git merge --abort 후 해당 branch와 mergeFrom:[\"int\"] 보완 plan을 보낸다. 제품 파일을 직접 수정하지 않는다.",
+      "깨끗한 작업 트리에서 검사하고 로그는 Git 무시 경로 또는 worktree 밖 절대 경로에 기록한다.",
+      "통합 HEAD에 대한 verification, verdict 및 pushTargets 한 개를 complete로 보고한다. 대상 저장소 "+w.cwd+" 기준 브랜치 "+run.baseBranch
+    ].join("\n"),"review");
+  }
+
   private async parallelDecision(w: Workflow, d: Decision) {
     const run = w.parallel!.execution!,
       id = d.branch ?? run.reviewing,
@@ -1514,7 +1565,7 @@ export class WorkflowEngine {
     run.reviewing = null;
     await this.launchReadyBranches(w);
     if (Object.values(run.branches).every((branch) => branch.status === "accepted")) {
-      stop("모든 갈래 수락. 통합 기능 미구현");
+      try { await this.directIntegration(w); } catch (error) { stop("통합 생성 실패: "+String(error)); }
       return;
     }
     await this.nextBranchReview(w);
@@ -3826,7 +3877,7 @@ export class WorkflowEngine {
   private async syncWorkflow(w: Workflow) {
     await this.syncStartPin(w);
     await this.managedPushes.syncManagedPush(w);
-    await this.worktreeCleanup.run(w);
+    await this.cleanupIntegrated(w);
     if (this.pendingTitles.has(w.id))
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
     if (await this.syncPushReview(w))
@@ -4914,7 +4965,12 @@ export class WorkflowEngine {
       return;
     }
     if (w.parallel?.execution && role === "plan" && (d.status === "complete" || d.status === "plan")) {
-      await this.parallelDecision(w, d);
+      if (d.status === "complete" && !d.branch && (!w.parallel.execution.reviewing || d.pushTargets?.length)) {
+        await this.complete(w,d,role);
+      } else {
+        delete w.parallel.execution.approvedTarget;
+        await this.parallelDecision(w,d);
+      }
       return;
     }
     if (await this.planReviewGate.receive(w, role, d)) return;
@@ -4962,7 +5018,12 @@ export class WorkflowEngine {
   }
   private async complete(w: Workflow, d: Decision, role: Role) {
     if (automates(w) && w.contract >= 2 && role === "plan") {
-      let problem = await verdictProblem(w.cwd, d.verdict);
+      const run = w.parallel?.execution;
+      let problem = run ? await integrationProblem(w,d.pushTargets ?? [],this.probe) : null;
+      if (run && !problem && (w.invalidTargets || pushReviewKey(w.pushTargets) !== pushReviewKey(await resolvedPushTargets(this.probe,w.cwd,d.pushTargets!))))
+        problem ??= "통합 푸시 대상 확인 필요";
+      problem ??= await verdictProblem(w.cwd, d.verdict);
+      if (run) run.approvedTarget = problem ? undefined : pushReviewKey(w.pushTargets);
       if (
         !problem && w.contract >= 3 && w.plan && w.execute &&
         w.plan.config.provider === w.execute.config.provider &&

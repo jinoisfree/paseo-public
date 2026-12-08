@@ -25,7 +25,7 @@ export function branchLocation(repository: string, number: number, parentId: str
 
 export async function addBranchWorktree(
   repository: string,
-  location: ReturnType<typeof branchLocation>,
+  location: {path:string; branch:string},
   base: string,
 ) {
   if (!/^[0-9a-f]{40}$/.test(base)) throw new Error("갈래 기준 커밋을 확인할 수 없습니다.");

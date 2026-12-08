@@ -45,6 +45,21 @@ export class WorkspaceLifecycle {
     if (!this.#policy) throw new Error("작업 공간 정책이 연결되지 않았습니다.");
     return this.#policy;
   }
+  get supportsTabArchive() { return !!this.#transport.archiveTab; }
+  async archiveBranchTab(parent: Workflow, child: Workflow) {
+    const run = parent.parallel?.execution;
+    const member = child.execute;
+    const flows = (await this.#policyState.db()).workflows;
+    if (!run || !member || !flows.includes(parent) || !flows.includes(child) ||
+        parent.managedPush?.state !== "pushed" || !parent.integration?.ok || !child.branchId ||
+        child.parentId !== parent.id || run.branches[child.branchId]?.childId !== child.id ||
+        member.workspaceId !== run.workspaceId || !this.#transport.archiveTab) throw new Error("갈래 보관 소속 확인 실패");
+    const state = (await this.#inspect([run.workspaceId])).conversations.find(a => a.id === member.id && a.workspaceId === run.workspaceId);
+    if (state?.archived) return;
+    if (!state || state.activeTurn !== false || state.permission !== false || !["idle","closed"].includes(state.status))
+      throw new Error("실행 탭이 대기 상태가 아닙니다.");
+    await this.#transport.archiveTab(member.id);
+  }
   get supportsArchive() { return typeof this.#transport.archiveWorkspace === "function"; }
   get supportsPins() { return !!this.#transport.pushReview; }
   get supportsUnpin() { return typeof this.#transport.pushReview?.unpin === "function"; }
@@ -113,6 +128,7 @@ export class WorkspaceLifecycle {
 }
 
 interface LifecycleTransport {
+  archiveTab?(id:string):Promise<void>;
   archiveWorkspace?(id: string): Promise<void>;
   pushReview?: PushReviewPort;
 }
@@ -121,6 +137,10 @@ interface LifecycleTransport {
 function createLifecycleAccess(getApi: () => PaseoApi, home: string) {
   const pins = createWorkspacePins(home);
   const transport: LifecycleTransport = {
+    async archiveTab(id) {
+      const result = await getApi().agents.ref(id).archive();
+      if (!result.archivedAt) throw new Error("실행 탭 보관 확인 실패");
+    },
     async archiveWorkspace(id) {
       // Preserve the former port budget at the capability boundary, including lost replies.
       let timer: ReturnType<typeof setTimeout> | undefined;

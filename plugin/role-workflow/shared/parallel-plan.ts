@@ -61,6 +61,7 @@ export const parallelStateSchema = z.object({
   enabled: z.literal(true),
   baseCommit: z.string().optional(),
   execution: z.object({
+    approvedTarget: z.string().optional(), cleaned: z.array(z.string()).optional(), cleanupWarning: z.string().optional(),
     baseBranch: z.string(), docs: z.string(), workspaceId: z.string(),
     snapshot: z.object({head:z.string(),branch:z.string(),index:z.string(),files:z.array(z.tuple([z.string(),z.string()]))}),
     branches: z.record(branchIdSchema, z.object({

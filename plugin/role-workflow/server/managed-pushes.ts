@@ -6,6 +6,7 @@ import type { ManagedPushRunner } from "./managed-push";
 import { REMOTE_ADVANCED_ERROR, REMOTE_ADVANCED_NOTICE } from "./managed-push";
 import { pushReviewKey } from "./push-review";
 import { parseDecision } from "./protocol";
+import { integrationProblem } from "./parallel-integration";
 import { checkWorktreeBase, integrateWorktree } from "./worktree";
 
 /** What the approved (managed) push needs from the engine. State maps stay owned by the engine. */
@@ -50,6 +51,9 @@ export class ManagedPushes {
     // inbox for history; explicit prepare/approve must not restart implementation to read it.
     // compacted records an earlier completed compaction, not failure of the final response.
     // Active compaction remains blocked by the member/snapshot checks below.
+    if (w.parentId || (w.parallel?.enabled && (!w.parallel.execution?.approvedTarget ||
+        w.parallel.execution.approvedTarget !== pushReviewKey(w.pushTargets) || w.status !== "completed")))
+      throw new Error("통합 완료 검증 후 푸시 대상을 확인하세요.");
     const inbox = w.inbox;
     const decision = inbox && inbox.agentId === w.plan?.id && inbox.failed === null &&
       !inbox.canceled && !inbox.answers ? parseDecision(inbox.text) : null;
@@ -101,6 +105,10 @@ export class ManagedPushes {
     });
   }
   private async assertWorktreeBase(w: Workflow, targets: Workflow["pushTargets"]) {
+    if (w.parallel?.execution) {
+      const problem = await integrationProblem(w, targets, this.host.probe());
+      if (problem) throw new Error(problem);
+    }
     const base = await checkWorktreeBase(w, this.host.probe(), targets);
     if (!base.ok) {
       this.host.touch(w, base.detail);

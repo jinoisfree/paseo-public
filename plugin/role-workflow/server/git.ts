@@ -422,3 +422,30 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
     },
   };
 }
+
+/** Remove only an inspected linked checkout after its evidence has been preserved. */
+export async function removeBranchWorktree(repository: string, tree: {path:string; branch:string}, integrated: string,
+  probe: RepoProbe, copyEvidence: () => Promise<void>) {
+  async function inspect() {
+    const [origin, checkout] = await Promise.all([probe.identity?.(repository), probe.identity?.(tree.path)]);
+    if (!origin || !checkout || checkout.root !== await resolvedFolder(tree.path) || origin.root === checkout.root ||
+        checkout.common !== origin.common || checkout.branch !== tree.branch ||
+        await probe.isAncestor?.(repository, checkout.head, integrated) !== true ||
+        await probe.isAncestor?.(repository, integrated, origin.head) !== true) throw new Error("미병합 또는 소속 불일치");
+    if ((await git(tree.path, ["status","--porcelain","-z","--untracked-files=all"])) ||
+        (await git(tree.path, ["stash","list","-1"]))) throw new Error("변경 파일 또는 stash가 있습니다.");
+    const ignored = await git(tree.path, ["ls-files","--others","--ignored","--exclude-standard","-z"]);
+    if (ignored.split("\0").some(file => file && !/^(?:evidence|\.build)\//.test(file)))
+      throw new Error("증거 폴더 밖에 무시된 파일이 있습니다.");
+    const hazards = await probe.cleanupHazards?.(tree.path, integrated);
+    if (!hazards || hazards.length) throw new Error(hazards?.join(", ") || "Git 안전 검사 확인 불가");
+    return checkout.head;
+  }
+  const head = await inspect();
+  await copyEvidence();
+  if (head !== await inspect()) throw new Error("증거 복사 중 HEAD 변경");
+  await git(repository, ["worktree","remove","--",tree.path]);
+  if ((await git(repository, ["rev-parse","--verify","refs/heads/" + tree.branch])).trim() !== head)
+    throw new Error("정리 중 브랜치 변경");
+  await git(repository, ["branch","-d","--",tree.branch]);
+}

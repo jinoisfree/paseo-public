@@ -103,8 +103,9 @@ test("AT-06/07/09/10/19b parallel delivery, restart, ordered review and revision
   await finish(p.plan.id, "complete", { branch: "B" });
   await finish(C.execute.id, "result");
   await finish(p.plan.id, "complete", { branch: "C" });
-  assert.equal(p.status, "needs_input");
-  assert.match(p.detail, /통합 기능 미구현/);
+  assert.equal(p.status, "active");
+  assert.match(f.sent.at(-1).prompt, /병렬 통합 worktree/);
+  assert.match(p.worktree.branch, /-int$/);
 });
 
 test("AT-11 dependency starts once at the accepted commit", async (t) => {
@@ -195,3 +196,47 @@ test("AT-08 a rejected complete preserves the branch for an authorized integrati
   await finish(parent.plan.id, "complete", { branch: "B" });
   assert.equal(run.branches.B.status, "accepted");
 });
+
+for (const scenario of ["갈래 누락","다른 브랜치","실패 기록","필수 검사 누락","로그 없는 추가 실패","로그 없음","더러운 트리","보완 중","정상"]) {
+  test("AT-12 통합 승인 " + scenario, async t => {
+    const {f,parent,children,finish,git}=await running(t);
+    const run=parent.parallel.execution;
+    for (const child of Object.values(await children())) {
+      git(child.worktree.path,["commit","--allow-empty","-m",child.branchId],child.execute.env);
+      await finish(child.execute.id,"result");
+      await finish(parent.plan.id,"complete",{branch:child.branchId});
+    }
+    const tree=parent.worktree.path;
+    for (const [id,b] of Object.entries(run.branches)) {
+      if (id==="C" && scenario==="갈래 누락") continue;
+      git(tree,["merge","--no-ff","-m","merge "+id,b.acceptedSha]);
+    }
+    const commit=git(tree,["rev-parse","HEAD"]);
+    const logPath=path.join(f.dir,"check.log");
+    await writeFile(logPath,"pass");
+    const verdict={path:logPath,judgement:"완료",condition:"교차 모델"};
+    const target={repository:parent.cwd,remote:"origin",branch:scenario==="다른 브랜치"?"side":"main",commit};
+    const row={command:"npm test",cwd:tree,commit,exitCode:0,logPath};
+    if(scenario==="더러운 트리") await writeFile(path.join(tree,"dirty"),"changed");
+    if(scenario==="실패 기록") row.exitCode=1;
+    if(scenario==="로그 없음") row.logPath+=".missing";
+    if(scenario==="보완 중") await finish(parent.plan.id,"plan",{branch:"A",next:"수정"});
+    const verification=[row];
+    if(scenario==="필수 검사 누락") parent.parallel.plan.requiredChecks.push({id:"extra",command:"check extra"});
+    if(scenario==="로그 없는 추가 실패") verification.push({...row,command:"extra",exitCode:1,logPath:logPath+".missing"});
+    const response={pushTargets:[target],verification,verdict};
+    await finish(parent.plan.id,"complete",response);
+    if(scenario==="정상"){
+      assert.equal(parent.status,"completed", JSON.stringify([parent.verdictIssue,parent.verification,parent.pushTargets,parent.detail]));
+      assert.ok(run.approvedTarget);
+      assert.equal(parent.pushTargets.length,1);
+    } else {
+      assert.equal(parent.completeRepairs,1);
+      await finish(parent.plan.id,"complete",response);
+      assert.equal(parent.status,"needs_input");
+      assert.equal(run.approvedTarget,undefined);
+      await assert.rejects(f.engine.prepareManagedPush(parent.id));
+      assert.equal(parent.managedPush,null);
+    }
+  });
+}
