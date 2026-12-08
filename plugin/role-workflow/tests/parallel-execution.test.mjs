@@ -1,0 +1,197 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { mkdir, writeFile, readFile } from "node:fs/promises";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { createRepoProbe } from "../server/git.ts";
+import { fixture, choice, block } from "./brainstorm-fixture.mjs";
+
+async function running(t, dependent = false) {
+  const f = await fixture(t, { contract: 8, mode: "undecided", probe: createRepoProbe() });
+  const repository = path.join(f.dir, "repository");
+  await mkdir(repository);
+  const git = (cwd, args, env = {}) =>
+    execFileSync("git", args, {
+      cwd,
+      env: { ...process.env, ...env },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+  git(repository, ["init", "-b", "main"]);
+  git(repository, ["config", "user.name", "Fixture"]);
+  git(repository, ["config", "user.email", "fixture@example.invalid"]);
+  git(repository, ["commit", "--allow-empty", "-m", "base"]);
+  (await f.live()).cwd = repository;
+  f.agents.get("A").cwd = repository;
+  const branches = ["A", "B", "C"].map((id) => ({
+    id,
+    title: id,
+    files: [id + ".txt"],
+    dependsOn: dependent && id === "B" ? ["A"] : [],
+    difficulty: "보통",
+  }));
+  await f.say("병렬개발", "plan", {
+    branches,
+    recommendedBranches: 3,
+    requiredChecks: [{ id: "unit", command: "npm test" }],
+  });
+  const parent = await f.live(),
+    version = parent.parallel.planVersion;
+  await f.engine.selectPlanReview(f.id, { enabled: false, holdId: parent.heldApproval.id });
+  const start = {
+    id: f.id,
+    planVersion: version,
+    count: 3,
+    selections: Object.fromEntries(branches.map((b) => [b.id, choice])),
+    common: true,
+    start: true,
+  };
+  assert.equal((await f.engine.selectParallel(start)).ok, true);
+  const children = async () =>
+    Object.fromEntries(
+      (await f.engine.db()).workflows.filter((w) => w.parentId === parent.id).map((w) => [w.branchId, w]),
+    );
+  let seq = 0;
+  async function finish(agent, status, extra = {}) {
+    const w = (await f.engine.db()).workflows.find((w) => w.plan?.id === agent || w.execute?.id === agent);
+    const key = "response-" + ++seq,
+      text = block(status, extra),
+      receipt = w.pending?.id;
+    f.agents.get(agent).status = "idle";
+    f.histories.set(agent, { text, key, failed: null, messageIds: receipt ? [receipt] : [] });
+    await f.engine.ended(agent, key, text, null, "", false, "", false, receipt ? [receipt] : []);
+    await f.settle();
+  }
+  return { f, parent, version, start, children, finish, git };
+}
+
+test("AT-06/07/09/10/19b parallel delivery, restart, ordered review and revision", async (t) => {
+  const { f, version, start, children, finish } = await running(t);
+  const initial = await children();
+  assert.equal(f.created.length, 3);
+  for (const [id, c] of Object.entries(initial)) {
+    assert.equal(c.plan, null);
+    assert.equal(c.worktree.tab, true);
+    assert.equal(c.execute.workspaceId, "ws");
+    assert.equal(c.pending.stage, "sent");
+    assert.equal(c.execute.env.GIT_COMMITTER_NAME, "role-workflow " + id);
+    const prompt = f.sent.find((s) => s.id === c.execute.id).prompt;
+    assert.ok(
+      prompt.includes(version) &&
+        prompt.includes(c.worktree.path) &&
+        prompt.includes("impl-report-" + id + ".md"),
+    );
+    assert.ok(prompt.includes('"id":"' + id + '"'));
+  }
+  await f.restart();
+  await f.engine.tick();
+  assert.equal(f.sent.length, 3);
+  assert.equal((await f.engine.selectParallel(start)).ok, true);
+  assert.equal(f.created.length, 3);
+  const { A, B, C } = await children();
+  await Promise.all([finish(B.execute.id, "result"), finish(A.execute.id, "result")]);
+  let p = await f.live();
+  assert.equal(p.parallel.execution.reviewing, "B");
+  assert.deepEqual(p.parallel.execution.reviewQueue, ["A"]);
+  assert.match(f.sent.at(-1).prompt, /impl-report-B.md/);
+  await finish(p.plan.id, "plan", { branch: "B", next: "B 수정" });
+  assert.equal(B.status, "active");
+  assert.equal(p.parallel.execution.reviewing, "A");
+  assert.equal(f.sent.filter((s) => s.id === B.execute.id).length, 2);
+  await finish(p.plan.id, "complete", { branch: "A" });
+  await finish(B.execute.id, "result");
+  await finish(p.plan.id, "complete", { branch: "B" });
+  await finish(C.execute.id, "result");
+  await finish(p.plan.id, "complete", { branch: "C" });
+  assert.equal(p.status, "needs_input");
+  assert.match(p.detail, /통합 기능 미구현/);
+});
+
+test("AT-11 dependency starts once at the accepted commit", async (t) => {
+  const { f, parent, children, finish, git } = await running(t, true);
+  const { A, B } = await children();
+  assert.equal(B, undefined);
+  assert.equal(parent.parallel.execution.branches.B.status, "queued");
+  await writeFile(path.join(A.worktree.path, "A.txt"), "accepted");
+  git(A.worktree.path, ["add", "A.txt"]);
+  git(A.worktree.path, ["commit", "-m", "A"], A.execute.env);
+  const accepted = git(A.worktree.path, ["rev-parse", "HEAD"]);
+  await finish(A.execute.id, "result");
+  await finish(parent.plan.id, "complete", { branch: "A" });
+  const b = (await children()).B;
+  assert.equal(b.worktree.base, accepted);
+  assert.equal(await readFile(path.join(b.worktree.path, "A.txt"), "utf8"), "accepted");
+  await f.engine.tick();
+  assert.equal(f.sent.filter((s) => s.id === b.execute.id).length, 1);
+});
+
+test("AT-17 quota failure and retry belong only to branch B", async (t) => {
+  const { f, parent, children, finish } = await running(t);
+  await f.engine.configure({ ...(await f.engine.settings()), autoResumeQuota: true });
+  const { A, B, C } = await children(),
+    agent = B.execute.id,
+    receipt = B.pending.id;
+  const failure = "You've hit your usage limit";
+  f.agents.get(agent).status = "error";
+  f.histories.set(agent, {
+    key: "quota",
+    text: "",
+    failed: failure,
+    messageIds: [receipt],
+    turnId: "quota",
+    messageTurns: { [receipt]: "quota" },
+  });
+  await f.engine.tick();
+  assert.equal(B.status, "paused");
+  assert.equal(B.quotaPause.role, "execute");
+  assert.equal(A.quotaPause, null);
+  assert.equal(C.quotaPause, null);
+  await finish(A.execute.id, "result");
+  assert.equal(parent.parallel.execution.reviewing, "A");
+  B.quotaPause.nextCheckAt = Date.now() - 1;
+  f.port.quotaAvailable = async () => true;
+  await f.engine.tick();
+  await f.engine.tick();
+  assert.equal(f.sent.filter((s) => s.id === agent).length, 2);
+  assert.equal(f.sent.filter((s) => s.id === A.execute.id).length, 1);
+  assert.equal(f.sent.filter((s) => s.id === C.execute.id).length, 1);
+});
+
+test("AT-08 a rejected complete preserves the branch for an authorized integration merge and reacceptance", async (t) => {
+  const { f, parent, children, finish, git } = await running(t);
+  const { A, B } = await children();
+  const run = parent.parallel.execution;
+  const commit = (branch) =>
+    git(branch.worktree.path, ["commit", "--allow-empty", "-m", "branch work"], branch.execute.env);
+  commit(A);
+  await finish(A.execute.id, "result");
+  await finish(parent.plan.id, "complete", { branch: "A" });
+  const first = run.branches.A.acceptedSha;
+  // Only the fixture supplies an integration ref. Creating it is outside TASK-04.
+  const integration = "role-workflow/" + parent.number + "-" + parent.id.slice(0, 8) + "-int";
+  const tree = git(parent.cwd, ["rev-parse", "HEAD^{tree}"]);
+  const inherited = git(parent.cwd, ["commit-tree", tree, "-p", A.worktree.base, "-m", "integration"]);
+  git(parent.cwd, ["branch", integration, inherited]);
+  await finish(parent.plan.id, "plan", { branch: "A", next: "A 수정" });
+  commit(A);
+  git(A.worktree.path, ["merge", "--no-ff", "-m", "integration merge", inherited], A.execute.env);
+  await finish(A.execute.id, "result");
+  assert.match(f.sent.at(-1).prompt, /출처 미확인/);
+  await finish(parent.plan.id, "complete", { branch: "A" });
+  assert.equal(parent.status, "needs_input");
+  assert.equal(run.branches.A.status, "review");
+  await finish(parent.plan.id, "plan", { branch: "A", mergeFrom: ["int"], next: "통합 SHA 확인" });
+  assert.deepEqual(run.branches.A.allowedInherit, [inherited]);
+  await finish(A.execute.id, "result");
+  await finish(parent.plan.id, "complete", { branch: "A" });
+  assert.deepEqual(run.branches.A.acceptedHistory, [first]);
+  const accepted = run.branches.A.acceptedSha;
+  assert.equal(accepted, git(A.worktree.path, ["rev-parse", "HEAD"]));
+  await finish(B.execute.id, "result");
+  await finish(parent.plan.id, "plan", { branch: "B", mergeFrom: ["A"], next: "선행 SHA 병합" });
+  assert.deepEqual(run.branches.B.allowedInherit, [accepted]);
+  git(B.worktree.path, ["merge", "--no-ff", "-m", "approved A", accepted], B.execute.env);
+  await finish(B.execute.id, "result");
+  await finish(parent.plan.id, "complete", { branch: "B" });
+  assert.equal(run.branches.B.status, "accepted");
+});

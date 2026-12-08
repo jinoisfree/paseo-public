@@ -31,7 +31,7 @@ export class WorktreeCleanup {
   readonly #readyArchives = new WeakSet<Workflow>();
   constructor(private readonly host: WorktreeCleanupHost) {}
   async run(w: Workflow): Promise<void> {
-    if (w.mode !== "federated" || w.isolation !== "worktree" || !w.worktree) return;
+    if (w.worktree?.tab || w.mode !== "federated" || w.isolation !== "worktree" || !w.worktree) return;
     if (await this.preserveSnapshot(w)) return;
     if (isFinished(w) && await this.manuallyArchived(w)) return;
     if (w.progress !== "pushed") return;
@@ -104,6 +104,7 @@ export class WorktreeCleanup {
       ? this.releaseOwnedPin(w, checked.ownedPinAt) : checked;
   }
   async manuallyArchived(w: Workflow): Promise<boolean> {
+    if (w.worktree?.tab) return false;
     // observe() also calls this directly, without run()'s retention check.
     if (await this.preserveSnapshot(w)) return false;
     if (w.isolation !== "worktree" || !w.worktree || !w.execute) return false;

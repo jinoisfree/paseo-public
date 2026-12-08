@@ -76,6 +76,7 @@ async function checkWorktree(w: Workflow, probe: RepoProbe | null) {
 /** Both conversations learn where the executor works and how the result comes back. */
 export function worktreeContext(w: Workflow) {
   if (w.isolation !== "worktree" || !w.worktree) return "";
+  if (w.parentId && w.branchId) return `갈래 ${w.branchId}의 모든 변경·시험·커밋은 ${w.worktree.path}에서 진행한다. 브랜치 ${w.worktree.branch}, 기준 ${w.worktree.base}. 커미터 환경 변수를 바꾸지 않는다. 계획 담당에게 result로 보고한다.\n`;
   return (
     `구현 worktree: ${w.worktree.path} (브랜치 ${w.worktree.branch}, 기준 커밋 ${w.worktree.base}). ` +
     "구현 담당은 이 폴더에서만 변경하고 이 브랜치에 커밋한다. " +

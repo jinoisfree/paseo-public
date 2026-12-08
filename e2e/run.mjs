@@ -186,6 +186,7 @@ const assert = (ok, message) => {
 
 const results = [];
 async function step(name, fn) {
+  if (argv.includes("--parallel-only") && !/plugin installs|airport C26|contract 8 parallel|the plugin logged/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
   const started = Date.now();
   try {
@@ -1016,12 +1017,12 @@ try {
     }
   });
 
-  await step("contract 8 saves parallel assignments and refuses execution", async () => {
-    const branches = ["A","B"].map(id => ({id,title:id,files:[id+".ts"],dependsOn:[],difficulty:"보통"}));
+  await step("contract 8 parallel tabs survive restart and only B receives a revision", async () => {
+    const branches = ["A","B","C"].map(id => ({id,title:id,files:[id+".ts"],dependsOn:[],difficulty:"보통"}));
     const decision = {status:"plan",summary:"병렬 계획",next:"갈래별 변경",handoff:"e2e",branches,
-      recommendedBranches:2,requiredChecks:[{id:"unit",command:"npm test"}]};
+      recommendedBranches:3,requiredChecks:[{id:"unit",command:"npm test"}]};
     const text = `<paseo-workflow>${JSON.stringify(decision)}</paseo-workflow>`;
-    writeFileSync(control, JSON.stringify({mode:"role",scenario:"parallel-setup",plan:[text,text]}));
+    writeFileSync(control, JSON.stringify({mode:"role",scenario:"parallel-setup",parallelGate:join(root,"parallel.release"),plan:[text,text]}));
     try {
       const planner = await runAgent("병렬개발");
       const view = async () => (await rpc("workflow.status",{})).workflows.find(w => w.planAgentId === planner);
@@ -1032,11 +1033,56 @@ try {
       const {models} = await rpc("workflow.models",{provider:"claude"});
       const model = models.find(m=>m.isDefault) ?? models[0];
       const selected = {provider:"claude",model:model.id,thinking:model.thinkingOptions[0]?.id ?? ""};
-      const saved = await rpc("workflow.select-parallel",{id:flow.id,planVersion:flow.parallel.planVersion,
-        count:2,selections:{A:selected,B:selected},common:true});
-      assert(saved.ok,saved.detail);
-      const start = await rpc("workflow.select-executor",{id:flow.id,holdId:flow.heldApproval.id,...selected});
-      assert(!start.ok && !(await view()).executeAgentId,"parallel setup created an executor");
+      const api = createPaseoApi(client);
+      const spaces = async () => (await api.workspaces.list({page:{limit:200}})).entries.map(row=>row.id).sort().join(",");
+      const before = await spaces();
+      await rpc("workflow.select-plan-review",{id:flow.id,holdId:flow.heldApproval.id,enabled:false});
+      const started = await rpc("workflow.select-parallel",{id:flow.id,planVersion:flow.parallel.planVersion,
+        count:3,selections:{A:selected,B:selected,C:selected},common:true,start:true});
+      assert(started.ok,started.detail);
+      const runtime=()=>state().parallelRuntime[flow.id];
+      const sent=await waitFor("three sent branches",async()=>{
+        const children=runtime().children;
+        return children.length===3 && children.every(w=>w.pending?.stage==="sent") && children;
+      });
+      assert(await spaces()===before,"parallel tasks added native workspaces");
+      assert(new Set(sent.map(w=>w.execute.id)).size===3 && sent.every(w=>w.execute.workspaceId===runtime().parent.plan.workspaceId),"wrong branch tabs");
+      for (const child of sent) {
+        const {path,branch,base}=child.worktree;
+        const head=await run("git",["rev-parse","HEAD"],{cwd:path});
+        const ref=await run("git",["branch","--show-current"],{cwd:path});
+        assert(head.code===0 && head.stdout.trim()===base && base===runtime().parent.parallel.baseCommit &&
+          ref.code===0 && ref.stdout.trim()===branch,"wrong checkout for "+child.branchId);
+        const tab=JSON.parse(readFileSync(agentFile(child.execute.id),"utf8"));
+        assert(tab.workspaceId===runtime().parent.plan.workspaceId && tab.launchEnv?.GIT_COMMITTER_EMAIL===child.execute.env.GIT_COMMITTER_EMAIL,
+          "wrong persisted tab or committer for "+child.branchId);
+      }
+      // Hold delivery receipts on disk while each provider finishes. A daemon restart
+      // can then recover the unconsumed responses from the three real agent timelines.
+      const disabled=await cli("plugin","disable","role-workflow");assert(disabled.code===0,disabled.stderr);
+      writeFileSync(join(root,"parallel.release"),"ready");
+      await waitFor("three replies recorded while plugin is offline",async()=>{
+        const replies=await Promise.all(sent.map(async w=>{
+          const timeline=await api.agents.ref(w.execute.id).timeline.refetch({direction:"tail",limit:40});
+          return timeline.entries.some(e=>e.item.type==="assistant_message" && e.item.text.includes('"status":"result"'));
+        }));
+        return replies.every(Boolean);
+      });
+      assert(sent.every(w=>runtime().children.find(child=>child.id===w.id)?.pending?.id===w.pending.id),"offline delivery receipt replaced");
+      await client.close();client=null;await stop(daemon);await startDaemon();
+      const enabled=await cli("plugin","enable","role-workflow");assert(enabled.code===0,enabled.stderr);
+      await waitFor("parallel state after restart",async()=> (await view())?.parallel?.execution);
+
+      const finished=await waitFor("parallel integration wait",async()=>{
+        const p=runtime().parent;return p.detail.includes("통합 기능 미구현") && p;
+      },120000);
+      assert(finished.status==="needs_input" && Object.values(finished.parallel.execution.branches).every(b=>b.status==="accepted"),"branch acceptance lost");
+      const liveApi=createPaseoApi(client);
+      for (const child of runtime().children) {
+        const items=(await liveApi.agents.ref(child.execute.id).timeline.refetch({direction:"tail",limit:100})).entries;
+        const prompts=items.filter(row=>row.item.type==="user_message" && row.item.text.includes("작업 ID:"));
+        assert(prompts.length===(child.branchId==="B"?2:1),"unexpected deliveries for "+child.branchId+": "+prompts.length);
+      }
     } finally { writeFileSync(control, JSON.stringify({mode:"text",text:"2"})); }
   });
 

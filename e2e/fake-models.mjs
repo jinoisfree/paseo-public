@@ -142,6 +142,21 @@ createServer((req, res) => {
     }
     const lastUser = (parsed.messages ?? []).filter((m) => m.role === "user").at(-1);
     const last = textOf(lastUser?.content);
+    if (settings.parallelGate && (parsed.tools ?? []).length) {
+      if (role === "execute") {
+        const deadline = Date.now()+90000;
+        while (!existsSync(settings.parallelGate) && Date.now()<deadline && !res.destroyed)
+          await new Promise(resolve=>setTimeout(resolve,25));
+        const summary = last.includes("B만 수정") ? "B 보완 완료" : "갈래 결과";
+        text = "<paseo-workflow>"+JSON.stringify({status:"result",summary,next:"",handoff:"갈래 보고"})+"</paseo-workflow>";
+      } else {
+        const branch = /갈래 ([ABC]) 검토\./.exec(last)?.[1];
+        if (branch) {
+          const revise = branch === "B" && !last.includes("결과 보고: B 보완 완료") && !last.includes("B 보완 완료\n갈래 보고");
+          text = "<paseo-workflow>"+JSON.stringify({status:revise?"plan":"complete",branch,summary:"갈래 검토",next:revise?"B만 수정":"",handoff:"갈래 검토 완료"})+"</paseo-workflow>";
+        }
+      }
+    }
     text = text.replaceAll("__PLAN_HASH__", /planHash: ([a-f0-9]{64})/.exec(last)?.[1] ?? "");
     const toolResult = Array.isArray(lastUser?.content)
       ? lastUser.content.find((block) => block.type === "tool_result")

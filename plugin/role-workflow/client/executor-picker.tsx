@@ -343,10 +343,10 @@ function ParallelPicker({workflow, theme, onChanged}: PickerProps) {
     setCommon(false);
     setChoices(previous => ({...previous,[id]:value}));
   };
-  const submit = async () => {
+  const submit = async (start = false) => {
     setBusy(true);
     try {
-      const result = await choose({id:workflow.id,planVersion,count:Number(count),selections:resize ? {} : choices,common});
+      const result = await choose({id:workflow.id,start,planVersion,count:Number(count),selections:resize ? {} : choices,common});
       setMessage(result.detail);
       if (result.ok) onChanged?.();
     } catch(error) { setMessage(String(error)); }
@@ -380,8 +380,10 @@ function ParallelPicker({workflow, theme, onChanged}: PickerProps) {
     },"fill",!choices[plan.branches[0].id]?.model)}
     {option(resize ? "계획 다시 나누기" : "갈래 담당 저장",false,()=>void submit(),"save",
       !validCount || (!resize && plan.branches.some(b=>!choices[b.id]?.model)))}
-    {option("병렬 구현 시작",false,noChange,"start",true)}
-    <Text style={styles.muted}>병렬 실행 기능은 아직 제공되지 않습니다.</Text>
+    {option("병렬 구현 시작",false,()=>void submit(true),"start",resize || !validCount || !!parallel.execution ||
+      plan.branches.some(b=>!choices[b.id]?.model) || !(workflow.reviewSelection?.enabled === false ||
+        (workflow.planReview?.stage === "passed" && workflow.planReview.hash === planVersion)))}
+    <Text style={styles.muted}>{parallel.execution ? "병렬 실행을 시작했습니다." : "갈래별 담당과 계획 검증 여부를 확정하면 시작할 수 있습니다."}</Text>
     {!!message && <Text style={styles.text}>{message}</Text>}
   </View>;
 }

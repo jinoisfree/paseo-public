@@ -131,9 +131,9 @@ async function hooks(t, settings, installationDirectory) {
     else process.env.PASEO_ROLE_WORKFLOW_STATE_DIR = previous;
   });
   await configureFixture(rpcs, context, settingsSchema.parse({ autoStart: false, ...settings }));
-  const open = (provider) =>
+  const open = (provider, env = { KEEP: "1" }) =>
     registered.get("agent.open.before")(
-      { request: { agentId: "A", provider, reason: "resume", env: { KEEP: "1" } } },
+      { request: { agentId: "A", provider, reason: "resume", env } },
       context,
     );
   const permission = (input) =>
@@ -281,6 +281,17 @@ test("agent sessions open with the push guard by default and without it when the
   assert.equal((await on.open("opencode")).env.GIT_CONFIG_GLOBAL, undefined);
   const off = await hooks(t, { shellPushGuard: false });
   assert.equal((await off.open("claude")).env.GIT_CONFIG_GLOBAL, undefined);
+});
+
+test("parallel executor tabs retain their committer marker under the default push guard", async t => {
+  const on = await hooks(t, {});
+  const env = {PASEO_ROLE_WORKFLOW_MANAGED:"1", PASEO_ROLE_WORKFLOW_ROLE:"execute",
+    GIT_COMMITTER_EMAIL:"rw-12345678-b-A@role-workflow.invalid", GIT_COMMITTER_NAME:"role-workflow A"};
+  for (const provider of ["claude","codex"]) {
+    const request = await on.open(provider, env);
+    for (const key of Object.keys(env)) assert.equal(request.env[key], env[key]);
+    assert.equal(request.env.GIT_CONFIG_GLOBAL, path.join(on.dir, "push-guard.gitconfig"));
+  }
 });
 
 test("a git push permission request is denied while other commands are left to the user", async (t) => {

@@ -59,6 +59,17 @@ export const branchChoiceSchema = z.object({
 });
 export const parallelStateSchema = z.object({
   enabled: z.literal(true),
+  baseCommit: z.string().optional(),
+  execution: z.object({
+    baseBranch: z.string(), docs: z.string(), workspaceId: z.string(),
+    snapshot: z.object({head:z.string(),branch:z.string(),index:z.string(),files:z.array(z.tuple([z.string(),z.string()]))}),
+    branches: z.record(branchIdSchema, z.object({
+      status:z.enum(["queued","running","review","accepted","failed"]), childId:z.string().nullable(),
+      base:z.string(), initialRefs:z.record(z.string(),z.string()), allowedInherit:z.array(z.string()),
+      acceptedSha:z.string().nullable(), acceptedHistory:z.array(z.string()), tip:z.string(), issue:z.string(),
+    })),
+    reviewQueue:z.array(branchIdSchema), reviewing:branchIdSchema.nullable(),
+  }).optional(),
   planVersion: z.string().nullable().default(null),
   plan: parallelPlanSchema.nullable().default(null),
   requestedCount: z.number().int().min(MIN_BRANCHES).max(MAX_BRANCHES).nullable().optional(),
@@ -71,4 +82,5 @@ export const parallelChoiceSchema = z.object({
   count: z.number().int().min(MIN_BRANCHES).max(MAX_BRANCHES),
   selections: z.record(branchIdSchema, branchChoiceSchema),
   common: z.boolean().default(false),
+  start: z.boolean().optional(),
 });

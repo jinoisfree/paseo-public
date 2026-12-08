@@ -33,7 +33,7 @@ createRoot(document.getElementById('root')).render(<App/>);
   await page.goto(`http://127.0.0.1:${server.address().port}?parallel=1`);
   await page.getByText('계획 버전 '+'b'.repeat(64)).waitFor();
   assert.equal(await page.getByRole('button',{name:'병렬 구현 시작'}).isDisabled(),true);
-  await page.getByText('병렬 실행 기능은 아직 제공되지 않습니다.').waitFor();
+  await page.getByText('갈래별 담당과 계획 검증 여부를 확정하면 시작할 수 있습니다.').waitFor();
   await page.getByRole('button',{name:'Codex',exact:true}).first().click();
   await page.getByRole('button',{name:'Builder',exact:true}).click();
   await page.getByRole('button',{name:'✓ High',exact:true}).waitFor();
