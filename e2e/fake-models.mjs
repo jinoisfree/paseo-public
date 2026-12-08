@@ -153,6 +153,8 @@ createServer((req, res) => {
         text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}});
       } else if (role === "plan") {
         if (last.includes("직전 요청의 갈래별 계획을 작성하세요")) text = block(settings.parallelClicks);
+        else if (settings.basisPlan && (last.includes("인계서의 개발 기준을 확인하세요") || last.includes("이전 병렬 작업")))
+          text = block(settings.basisPlan);
         else if (last.includes("계획 검증 결과를")) {
           appendFileSync(logFile, JSON.stringify({kind:"parallel-recording",last}) + "\n");
           await waitClick(settings.recordingGate);

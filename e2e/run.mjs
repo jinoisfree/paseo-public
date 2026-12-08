@@ -53,7 +53,8 @@ const run = (file, args, options = {}) =>
 async function waitFor(what, check, ms = 20_000) {
   const until = Date.now() + ms;
   for (;;) {
-    const value = await check().catch(() => null);
+    let value;
+    try { value = await check(); } catch { value = null; }
     if (value) return value;
     if (Date.now() > until) throw new Error(`timed out waiting for ${what}`);
     await sleep(500);
@@ -1121,6 +1122,77 @@ try {
     } finally {
       writeFileSync(control, JSON.stringify({mode:"text",text:"2"}));
       await browser.close();
+    }
+  });
+
+  await step("contract 8 parallel basis mismatch opens a separately approved successor", async () => {
+    const b=join(root,"basis-B"), c=join(root,"basis-C");
+    const git=async (...args)=>{const result=await run("git",args);assert(result.code===0,result.stderr);return result.stdout.trim();};
+    await git("clone",work,b);
+    const before=await git("-C",b,"rev-parse","HEAD");
+    await git("-C",b,"config","user.name","Fixture");
+    await git("-C",b,"config","user.email","fixture@example.invalid");
+    await git("-C",b,"worktree","add","-b","eligible",c);
+    await git("-C",c,"commit","--allow-empty","-m","required");
+    const required=await git("-C",c,"rev-parse","HEAD");
+    await mkdir(join(b,"docs","fixture"),{recursive:true});
+    writeFileSync(join(b,"docs","fixture","handoff.md"),"base_commit "+required);
+    writeFileSync(join(b,"existing.txt"),"preserved");
+    const ids=["A","B","C","D","E"];
+    const plan={status:"plan",summary:"기준 확인",next:"갈래별 실행",handoff:"docs/fixture/handoff.md",
+      branches:ids.map(id=>({id,title:id,files:[id+".ts"],dependsOn:id==="E"?["A"]:[],difficulty:"보통"})),
+      recommendedBranches:5,requiredChecks:[{id:"diff",command:"git diff --check"}]};
+    const acceptGate=join(root,"basis-accept-a");
+    writeFileSync(control,JSON.stringify({mode:"role",scenario:"parallel-basis",parallelClicks:plan,basisPlan:{...plan,requiredBaseCommit:required},acceptGate}));
+    const browser=await parallelBrowser(pluginDir,rpc);
+    try {
+      const planner=await runAgent("기존 작업은 보존하고 기준을 확인하세요.","claude",b);
+      const page=await browser.page(planner,390);
+      const button=name=>page.getByRole("button",{name,exact:true});
+      await button("병렬개발").click();
+      await button("배정 후보 다시 확인").click();
+      const status=async()=> (await rpc("workflow.status",{})).workflows;
+      const source=await waitFor("legacy plan missing structured basis",async()=> (await status()).find(row=>row.planAgentId===planner&&row.parallel?.basisIssue==="missing"));
+      assert(!source.parallel.approval&&!source.parallel.execution,"legacy plan created an approval");
+      await button("기준 보완 요청").click();
+      await button("기준에 맞는 폴더에서 이어가기").click();
+      const select=page.getByRole("button",{name:/basis-C.*요구 기준 포함/s});
+      await select.waitFor();
+      await git("-C",c,"commit","--allow-empty","-m","candidate moved after listing");
+      const selectedHead=await git("-C",c,"rev-parse","HEAD");
+      await select.click();
+      await page.getByText(/선택한 폴더가 이동했거나 다른 작업이 사용 중입니다/).waitFor();
+      await button("목록 다시 확인").click();
+      await select.click();
+      const next=await waitFor("successor publishes its own held plan",async()=> (await status()).find(row=>row.parallel?.continuation?.sourceId===source.id&&row.heldApproval));
+      assert(next.id!==source.id&&next.parallel.baseCommit===selectedHead&&next.parallel.plan.requiredBaseCommit===required,
+        "successor reused source approval or wrong HEAD");
+      const selected=(await rpc("workflow.models",{provider:"claude"})).models.find(row=>row.isDefault);
+      const area=page.getByTestId("parallel-branch-A");
+      await area.getByRole("button",{name:"Claude Code",exact:true}).click();
+      await area.getByRole("button",{name:selected.label,exact:true}).click();
+      await button("첫 갈래 담당으로 모두 채우기").click();
+      await button("검증 안 함").click();
+      await button("병렬 구현 시작").click();
+      const receipts=()=>readFileSync(modelLog,"utf8").trim().split("\n").filter(Boolean).map(JSON.parse)
+        .filter(row=>row.kind==="parallel-first"&&row.version===next.parallel.planVersion);
+      const delivered=await waitFor("successor's four first receipts",()=>receipts().length>=4&&receipts(),60000);
+      assert(delivered.map(row=>row.branch).sort().join("")==="ABCD","wrong successor receipts");
+      const readFamily=id=>JSON.parse(readFileSync(join(home,"role-workflow","parallel-v2",id+".json"),"utf8"));
+      const family=readFamily(next.id);
+      assert(readFamily(source.id).children.length===0&&readFamily(source.id).parent.parallel.successor.id===next.id,
+        "source started or created another successor");
+      for(const child of family.children){
+        assert(await git("-C",child.worktree.path,"rev-parse","HEAD")===selectedHead,"worktree used stale candidate");
+        await git("-C",child.worktree.path,"merge-base","--is-ancestor",required,"HEAD");
+      }
+      assert(await git("-C",b,"rev-parse","HEAD")===before&&readFileSync(join(b,"existing.txt"),"utf8")==="preserved",
+        "original branch or files changed");
+      await page.screenshot({path:join(root,"parallel-basis-successor.png"),fullPage:true});
+    } finally {
+      writeFileSync(acceptGate,"end");
+      await browser.close();
+      writeFileSync(control, JSON.stringify({mode:"text",text:"2"}));
     }
   });
 

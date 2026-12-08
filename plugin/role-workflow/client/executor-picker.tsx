@@ -343,7 +343,7 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
     }).catch(error => { if (live) setMessage(String(error)); });
     return () => { live = false; };
   }, [readModels]);
-  const requestRecovery = async (action: "basis" | "replan" | "candidates" | "follow" | "confirm",
+  const requestRecovery = async (action: "basis" | "replan" | "revise" | "candidates" | "follow" | "confirm",
     folder?: string, head?: string) => {
     setBusy(true);
     try {
@@ -397,6 +397,9 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
       {parallel.successor && option("후속 작업 열기",false,()=>void requestRecovery("follow"))}
     </View>}
     {workflow.deliveryUnconfirmed && option("전달 내역 다시 확인",false,()=>void requestRecovery("confirm"))}
+    {!parallel.successor && !parallel.execution && workflow.status === "needs_input" &&
+      workflow.planReview?.verdict?.verdict === "BLOCKED" &&
+      option("계획 보완 요청",false,()=>void requestRecovery("revise"))}
     {!parallel.successor && !parallel.execution && <>
     <Text style={styles.text}>갈래 수 (추천 {plan.recommendedBranches}개)</Text>
     <TextInput accessibilityLabel="갈래 수" keyboardType="number-pad" value={count} onChangeText={setCount} style={styles.text} />

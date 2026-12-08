@@ -834,7 +834,11 @@ export class WorkflowEngine {
       }
       const inline = db.parallelRuntime?.[id];
       const legacy = inline ?? await this.parallelStore(id).read();
-      const current = legacy ? null : await this.parallelStore(id, 2).read();
+      const replacement = await this.parallelStore(id, 2).read();
+      if (legacy && replacement && (replacement.parent.parallel?.approval || replacement.children.length ||
+          replacement.parent.parallel?.successor || replacement.parent.parallel?.firstPlanRequest))
+        throw new Error("실행 가능한 구·신 병렬 가족 기록이 겹칩니다. 두 기록을 보존합니다.");
+      const current = legacy ? null : replacement;
       const runtime = legacy ?? current;
       if (!runtime) {
         projected.status = "needs_input";
@@ -1860,8 +1864,11 @@ export class WorkflowEngine {
         await this.save();
         return { ok: !!candidate, detail: w.detail };
       }
-      if (input.action === "replan") {
+      if (input.action === "replan" || input.action === "revise") {
         if (p.successor) return { ok: false, detail: "후속 작업에서 기준을 확인하세요." };
+        const findings = w.planReview.verdict;
+        if (input.action === "revise" && findings?.verdict !== "BLOCKED")
+          return { ok: false, detail: "현재 계획에 기록할 차단 지적이 없습니다." };
         this.invalidateApproval(w);
         w.reviewPlan = null;
         w.inbox = null;
@@ -1869,8 +1876,10 @@ export class WorkflowEngine {
         w.planReview.stage = "waiting_choice";
         w.status = "active";
         w.asker = null;
-        this.queue(w, "plan", "기존 목표와 수락 기준을 유지하고 인계서의 개발 기준을 확인하세요. 설치 기준과 구분한 requiredBaseCommit 전체 SHA를 넣어 새 plan을 내세요.", "plan");
-        this.touch(w, "계획 담당에게 개발 기준 보완을 요청했습니다.");
+        const review = input.action === "revise" ?
+          "계획 검증의 차단 지적을 기록하고 보완한 새 plan을 내세요.\n" + JSON.stringify(findings) + "\n" : "";
+        this.queue(w, "plan", review + "기존 목표와 수락 기준을 유지하고 인계서의 개발 기준을 확인하세요. 설치 기준과 구분한 requiredBaseCommit 전체 SHA를 넣어 새 plan을 내세요.", "plan");
+        this.touch(w, input.action === "revise" ? "계획 담당에게 차단 지적 보완을 요청했습니다." : "계획 담당에게 개발 기준 보완을 요청했습니다.");
         await this.save();
         await this.advance(w);
         return { ok: true, detail: w.detail };

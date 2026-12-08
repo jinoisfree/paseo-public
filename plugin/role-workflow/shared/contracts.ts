@@ -213,7 +213,7 @@ export const recoverParallel = defineRpc({
   name: "workflow.recover-parallel",
   input: z.object({
     id: z.string(), holdId: z.number().int().positive().optional(),
-    action: z.enum(["basis", "replan", "candidates", "follow", "confirm"]),
+    action: z.enum(["basis", "replan", "revise", "candidates", "follow", "confirm"]),
     folder: z.string().optional(), head: z.string().optional(), branchId: z.string().optional(),
   }),
   output: z.object({

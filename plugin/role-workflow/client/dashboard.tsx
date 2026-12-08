@@ -66,7 +66,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   const [archiveDays, setArchiveDays] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [filter, setFilter] = useState<WorkflowFilter>("all");
-  const [focusedWorkflow, setFocusedWorkflow] = useState(params?.workflowId);
+  const [focusedWorkflow, setFocusedWorkflow] = useState<string | undefined>(params?.workflowId);
   useEffect(() => setFocusedWorkflow(params?.workflowId), [params?.workflowId]);
   const [executorProvider, setExecutorProvider] = useState<WorkflowProvider>("codex");
   const [catalogs, setCatalogs] = useState<Record<WorkflowProvider, RpcOutput<typeof models>>>({
