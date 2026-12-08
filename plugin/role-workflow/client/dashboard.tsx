@@ -1,7 +1,7 @@
 import { reviewProgress } from "../shared/plan-review";
 import { selectionStageLabel } from "../shared/executor-selection";
 import { picksExecutor } from "../shared/executor-picker";
-import { ExecutorPicker } from "./executor-picker";
+import { BranchRows, ExecutorPicker } from "./executor-picker";
 import { generalAgentLabel } from "../shared/general-agent";
 import { capabilities } from "../shared/capabilities";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -735,6 +735,8 @@ export function Dashboard({ theme, navigation }: PluginSurfaceProps) {
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>
           <Text style={s.text}>{w.detail}</Text>
+          {!!w.branches?.length && <BranchRows rows={w.branches} color={theme.colors.foregroundMuted}/>}
+          {!!w.parallel?.execution?.cleanupWarning && w.detail !== w.parallel.execution.cleanupWarning && <Text style={s.text}>{w.parallel.execution.cleanupWarning}</Text>}
           {capabilities(w).standalone && <Text style={s.muted}>최초 대화에서 직접 구현 · 자체 점검</Text>}
           {w.selection && capabilities(w).executorSelection && (
             <Text style={s.muted}>구현 선택: {selectionStageLabel[w.selection.stage ?? "provider"]} {w.selection.error}</Text>

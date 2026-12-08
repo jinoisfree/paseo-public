@@ -85,3 +85,9 @@ export const parallelChoiceSchema = z.object({
   common: z.boolean().default(false),
   start: z.boolean().optional(),
 });
+
+export const branchViewSchema = z.object({
+  id:branchIdSchema, executor:z.string(), status:z.string(), worktree:z.string(),
+  reviewPosition:z.number().int().nullable(), issue:z.string(),
+});
+export type BranchView = z.infer<typeof branchViewSchema>;

@@ -240,3 +240,17 @@ for (const scenario of ["갈래 누락","다른 브랜치","실패 기록","필�
     }
   });
 }
+
+test("AT-15 parent lists executors, worktrees and their review queue without independent child rows",async t=>{
+  const {f,parent,children,finish}=await running(t);
+  const {A,B}=await children();
+  await finish(B.execute.id,"result");
+  await finish(A.execute.id,"result");
+  const {workflows}=await f.engine.list();
+  assert.equal(workflows.length,1);
+  const row=workflows.find(w=>w.id===parent.id);
+  assert.deepEqual(row.branches.map(b=>b.id),["A","B","C"]);
+  assert.deepEqual(row.branches.map(b=>b.reviewPosition),[1,0,null]);
+  assert.equal(row.branches[0].executor,A.execute.config.provider);
+  assert.equal(row.branches[1].worktree,B.worktree.path);
+});

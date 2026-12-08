@@ -319,6 +319,12 @@ const workflowSchema = z.object({
 export type Workflow = z.infer<typeof workflowSchema>;
 
 function describeExecutionStart(w: Workflow) {
+  if (w.parallel?.execution) {
+    const run=w.parallel.execution;
+    const branches=Object.entries(run.branches).map(([id,b])=>id+" "+b.status);
+    return {stage:"running", executorSelected:true,reserved:false,executor:branches.join(", "),blocker:null,
+      reason:run.cleanupWarning || w.detail, userAction:"", branches};
+  }
   const placement = w.placement;
   const reservation = capabilities(w).planReview && !w.approvedHold && w.implementationReserved && w.selectionDraft?.stage === "ready"
     ? w.selectionDraft : null;
@@ -2006,6 +2012,14 @@ export class WorkflowEngine {
         id: w.id,
         contract: w.contract,
         selection: this.firstPlan(w) ? w.selectionDraft ?? w.selection : w.selection,
+        ...(w.parallel?.execution && w.parallel.plan ? {branches:w.parallel.plan.branches.map(({id})=>{
+          const run=w.parallel!.execution!, b=run.branches[id];
+          const child=db.workflows.find(row=>row.id===b.childId);
+          const position=run.reviewQueue.indexOf(id);
+          return {id, executor:child?.execute?.config.provider ?? [w.parallel?.selections?.[id]?.provider,w.parallel?.selections?.[id]?.model].filter(Boolean).join("/"),
+            status:b.status==="running" && child?.status!=="active" ? child?.status ?? b.status : b.status,
+            worktree:child?.worktree?.path ?? "",reviewPosition:run.reviewing===id?0:position<0?null:position+1,issue:b.issue};
+        })} : {}),
         ...(w.contract >= 8 ? { parallel: w.parallel ?? null } : {}),
         brainstorm: w.brainstorm,
         firstPlan: this.firstPlan(w),

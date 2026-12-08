@@ -1,4 +1,4 @@
-import { parallelChoiceSchema, parallelStateSchema } from "./parallel-plan";
+import { branchViewSchema, parallelChoiceSchema, parallelStateSchema } from "./parallel-plan";
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
 import { executorSelectionSchema } from "./executor-selection";
 import { planConflictSchema } from "./plan-disposition";
@@ -92,6 +92,7 @@ export const archiveFinished = defineRpc({
   }),
 });
 export const workflowViewSchema = z.object({
+  branches: z.array(branchViewSchema).optional(),
   parallel: parallelStateSchema.nullable().optional(),
   contract: z.number().int().default(1),
   selection: executorSelectionSchema.nullable().default(null),

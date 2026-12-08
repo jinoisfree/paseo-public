@@ -7,13 +7,14 @@ import type { z } from "zod";
 import { models, selectExecutor, selectParallel, cancelImplementationReservation, status, reviewOptions, selectPlanReview, type ExecutorModel } from "../shared/contracts";
 import { DEFAULT_REVIEW_ROUNDS, reviewProgress, type PlanReview, type ReviewSelection } from "../shared/plan-review";
 import { type executorPickerCardSchema, picksExecutor, pickerBlockers, pickerFocus, BLINK_MS, type FocusTarget, pickerDefaultThinking, pickerThinking } from "../shared/executor-picker";
-import { MIN_BRANCHES, MAX_BRANCHES, type parallelStateSchema, type branchChoiceSchema } from "../shared/parallel-plan";
+import { MIN_BRANCHES, MAX_BRANCHES, type BranchView, type parallelStateSchema, type branchChoiceSchema } from "../shared/parallel-plan";
 import type { WorkflowProvider } from "../shared/assignment";
 
 type ReviewChoice = { enabled: boolean | null; provider: WorkflowProvider | null; model: string; thinking: string | null };
 
 type Workflow = Parameters<typeof picksExecutor>[0] & {
   id: string;
+  branches?: BranchView[];
   parallel?: z.input<typeof parallelStateSchema> | null;
   planAgentId?: string | null;
   heldPlan?: boolean;
@@ -389,17 +390,26 @@ function ParallelPicker({workflow, theme, onChanged}: PickerProps) {
 }
 
 /** Loads the live workflow that `find` names and offers the picker while it is open. */
+export function BranchRows({rows,color}:{rows:BranchView[];color:string}) {
+  const labels:Record<string,string>={queued:"선행 수락 대기",running:"구현 중",review:"검토 대기",accepted:"수락",failed:"실패",paused:"일시 정지",needs_input:"응답 대기",error:"오류"};
+  return <View>{rows.map(b=><Text key={b.id} selectable style={{color}}>
+    {b.id} · {b.executor} · {b.reviewPosition===0?"검토 중":labels[b.status] ?? b.status}
+    {b.reviewPosition ? " "+b.reviewPosition+"순위" : ""}{b.worktree ? "\n"+b.worktree : ""}{b.issue ? "\n"+b.issue : ""}
+  </Text>)}</View>;
+}
+
 function LivePicker({ find, theme, decision }: { find: (rows: Workflow[]) => Workflow | undefined; theme: PluginHostProps["theme"]; decision?: Decision }) {
   const read = useRpc(status);
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [placementDefault, setPlacementDefault] = useState<"ask" | "worktree" | "wait">("ask");
   const load = useCallback(() => {
     read({})
-      .then(({ workflows, settings }) => { setPlacementDefault(settings?.executorPlacement ?? "ask"); setWorkflow(find(workflows.filter(picksExecutor)) ?? null); })
+      .then(({ workflows, settings }) => { setPlacementDefault(settings?.executorPlacement ?? "ask"); setWorkflow(find(workflows.filter(row=>row.branches?.length || picksExecutor(row))) ?? null); })
       .catch(() => setWorkflow(null));
   }, [find, read]);
   useEffect(() => { load(); const timer = setInterval(load, 3000); return () => clearInterval(timer); }, [load]);
   if (!workflow) return null;
+  if (workflow.branches?.length) return <BranchRows rows={workflow.branches} color={theme.colors.foregroundMuted}/>;
   if (decision && (workflow.firstPlan ?? (workflow.contract ?? 1) >= 6) && (!workflow.heldApproval || decisionHash(decision) !== workflow.heldApproval.decisionHash))
     return <Text style={{color: theme.colors.foregroundMuted}}>이전 계획입니다. 현재 계획을 확인하세요.</Text>;
   return <ExecutorPicker key={`${workflow.id}:${workflow.heldApproval?.id ?? 0}`} workflow={workflow} theme={theme} onChanged={load} placementDefault={placementDefault} />;
