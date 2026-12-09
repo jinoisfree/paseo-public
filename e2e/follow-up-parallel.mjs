@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { mkdir, readdir, symlink } from "node:fs/promises";
+import { mkdir, readdir, rm, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parallelBrowser } from "./parallel-browser.mjs";
-import { withOfficialUpdate } from "./official-update.mjs";
+import { withOfficialUpdate, UNDEPLOYED_BUILD } from "./official-update.mjs";
 
-const previous = "0eb04562fe2de0bd6b9ff8fda7edd737a24b6378";
+const previous = UNDEPLOYED_BUILD;
 const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
 
 /**
@@ -68,7 +68,9 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
   const evidence = {};
   const browser = await parallelBrowser(pluginDir, rpc);
   const checkout = join(root, "previous-build-parallel");
-  const worktree = await run(gitPath, ["-C", resolve(pluginDir, "../.."), "worktree", "add", "--detach", checkout, previous]);
+  // Extract the commit into a plain directory: nothing is registered in the repository metadata if the run is interrupted.
+  await mkdir(checkout, { recursive: true });
+  const worktree = await run("/bin/sh", ["-c", 'set -e; "$0" -C "$1" archive "$3" | tar -x -C "$2"', gitPath, resolve(pluginDir, "../.."), checkout, previous]);
   assert(worktree.code === 0, `cannot check out the previous build: ${worktree.stderr}`);
   await symlink(resolve(pluginDir, "../../node_modules"), join(checkout, "node_modules"));
   const previousPlugin = join(checkout, "plugin/role-workflow");
@@ -150,13 +152,14 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
       }
     }
 
-    for (const variant of ["official", "official-6c9f15a"]) if (cases.includes(variant)) {
+    for (const variant of ["official", "official-0eb0456"]) if (cases.includes(variant)) {
+      const refused = variant === "official-0eb0456";
       // AT6-10b, official automatic-update failure path: the family is created while the candidate is being verified,
       // the review request is in flight when verification fails, and the previous build is restored by the updater.
       const gate = join(root, "fp-release-" + variant);
       let ctx;
       evidence[variant] = await withOfficialUpdate({
-        ...(variant === "official" ? {} : { previous: "6c9f15a38e49597f5883dc71d034e6e15dcda602" }),
+        ...(refused ? { previous: UNDEPLOYED_BUILD, rollback: "refused" } : {}),
         root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath,
         during: async () => {
           ctx = await launchFamily({ root, work, control, modelLog, rpc, waitFor, runAgent, run, assert, gitPath, browser, tag: variant, gate: { on: "review", file: gate } });
@@ -170,6 +173,8 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
           await new Promise(done => setTimeout(done, 9000));
           assert(rows().length === held.rows, "the previous build caused model traffic");
           assert(sha(held.family) === held.bytes, "the isolated family file changed under the previous build");
+          // The refused rollback never reloads the plugin, so the previous build's own record cannot be observed here.
+          if (refused) return;
           const seen = recordOf(held.id);
           assert(seen && seen.status === "needs_input" && !seen.pending && !seen.parallel, `previous build saw ${JSON.stringify(seen && { s: seen.status, d: seen.detail })}`);
           for (const folder of ["parallel", "parallel-v2"]) {
@@ -198,7 +203,7 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
   } finally {
     writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
     await browser.close();
-    await run(gitPath, ["-C", resolve(pluginDir, "../.."), "worktree", "remove", "--force", checkout]);
+    await rm(checkout, { recursive: true, force: true });
   }
   return evidence;
 }

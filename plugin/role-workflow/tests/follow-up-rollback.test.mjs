@@ -14,12 +14,13 @@ const BASE = '0eb04562fe2de0bd6b9ff8fda7edd737a24b6378';
 let scratch, Previous;
 before(async () => {
   scratch = await mkdtemp(path.join(tmpdir(), 'follow-up-previous-'));
-  execFileSync('git', ['-C', root, 'worktree', 'add', '--detach', path.join(scratch, 'previous'), BASE], { stdio: 'pipe' });
+  // A plain extraction keeps the repository's worktree list untouched even when the run is interrupted.
+  await mkdir(path.join(scratch, 'previous'));
+  execFileSync('/bin/sh', ['-c', 'git -C "$0" archive "$2" | tar -x -C "$1"', root, path.join(scratch, 'previous'), BASE], { stdio: 'pipe' });
   await symlink(path.join(root, 'node_modules'), path.join(scratch, 'previous/node_modules'));
   ({ WorkflowEngine: Previous } = await import(pathToFileURL(path.join(scratch, 'previous/plugin/role-workflow/server/engine.ts')).href));
 });
 after(async () => {
-  execFileSync('git', ['-C', root, 'worktree', 'remove', '--force', path.join(scratch, 'previous')], { stdio: 'pipe' });
   await rm(scratch, { recursive: true, force: true });
 });
 

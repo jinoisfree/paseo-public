@@ -264,7 +264,7 @@ try {
     assert(git.code === 0, git.stderr);
     const evidence = await followUpReview({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain,noreviewer").split(","),
+      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain,noreviewer,official-general").split(","),
       restart: async extraPath => {
         await client?.close();
         client = null;
@@ -280,7 +280,7 @@ try {
     assert(git.code === 0, git.stderr);
     const evidence = await parallelFollowUp({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--follow-up-parallel-cases") ?? "roundtrip,manual").split(","),
+      cases: (option("--follow-up-parallel-cases") ?? "roundtrip,manual,official").split(","),
       restart: async extraPath => {
         await client?.close();
         client = null;

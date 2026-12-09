@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { withOfficialUpdate } from "./official-update.mjs";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, symlink } from "node:fs/promises";
+import { mkdir, rm, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 
 const previous = "0eb04562fe2de0bd6b9ff8fda7edd737a24b6378";
@@ -22,7 +22,9 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
   writeFileSync(doc, "후속 계획 지정 문서 본문");
 
   const checkout = join(root, "previous-build");
-  const worktree = await run(gitPath, ["-C", resolve(pluginDir, "../.."), "worktree", "add", "--detach", checkout, previous]);
+  // Extract the commit into a plain directory: nothing is registered in the repository metadata if the run is interrupted.
+  await mkdir(checkout, { recursive: true });
+  const worktree = await run("/bin/sh", ["-c", 'set -e; "$0" -C "$1" archive "$3" | tar -x -C "$2"', gitPath, resolve(pluginDir, "../.."), checkout, previous]);
   assert(worktree.code === 0, `cannot check out the previous build: ${worktree.stderr}`);
   await symlink(resolve(pluginDir, "../../node_modules"), join(checkout, "node_modules"));
   const previousPlugin = join(checkout, "plugin/role-workflow");
@@ -386,7 +388,7 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
     }
   } finally {
     writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
-    await run(gitPath, ["-C", resolve(pluginDir, "../.."), "worktree", "remove", "--force", checkout]);
+    await rm(checkout, { recursive: true, force: true });
   }
   return evidence;
 }

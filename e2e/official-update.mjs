@@ -4,7 +4,9 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { cliGate, gitGate } from "./parallel-rollout.mjs";
 
-export const PREVIOUS_BUILD = "0eb04562fe2de0bd6b9ff8fda7edd737a24b6378";
+/** The deployed build the official updater restores. The build before the contract-9 family was never deployed. */
+export const PREVIOUS_BUILD = "6c9f15a38e49597f5883dc71d034e6e15dcda602";
+export const UNDEPLOYED_BUILD = "0eb04562fe2de0bd6b9ff8fda7edd737a24b6378";
 const read = file => JSON.parse(readFileSync(file, "utf8"));
 
 /**
@@ -12,10 +14,11 @@ const read = file => JSON.parse(readFileSync(file, "utf8"));
  * checkout's HEAD) is pulled and registered, and the old updater's verification is made to fail so that the
  * official rollback restores the previous build. The scenario supplies what happens in each of the three windows:
  * `during` (candidate active, verification held), `whileRolledBack` (previous build restored and restarted), and
- * `afterUpgrade` (a second, successful update installed the candidate again).
+ * `afterUpgrade` (a second, successful update installed the candidate again). With `rollback: "refused"` the previous
+ * build is one whose own updater cannot restore a contract-9 family; the scenario then ends after `whileRolledBack`.
  */
 export async function withOfficialUpdate({
-  root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath, previous = PREVIOUS_BUILD,
+  root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath, previous = PREVIOUS_BUILD, rollback = "succeeded",
   during, whileRolledBack, afterUpgrade,
 }) {
   const code = resolve(pluginDir, "../..");
@@ -71,6 +74,14 @@ export async function withOfficialUpdate({
     await waitFor("official reset and rollback result", () => first.exitCode !== null, 110000);
     assert(first.exitCode === 1, "first updater should report failed verification");
     const outcome = read(stateFile);
+    if (rollback === "refused") {
+      assert(outcome.rollback === "failed" && outcome.afterCommit === previous, "the old updater did not refuse the rollback: " + JSON.stringify(outcome));
+      const refused = (await run("/usr/bin/grep", ["-rl", "Missing parallel family", outcome.logDirectory])).stdout.trim();
+      assert(refused, "the rollback failed for another reason than the missing parallel family");
+      assert(await git("-C", operating, "rev-parse", "HEAD") === previous, "previous checkout was not restored");
+      await whileRolledBack({ ...context, held });
+      return { previous, candidate, rollback: outcome.rollback, refusedBy: refused };
+    }
     assert(outcome.rollback === "succeeded" && outcome.afterCommit === previous, "official rollback failed: " + JSON.stringify(outcome));
     assert(await git("-C", operating, "rev-parse", "HEAD") === previous, "previous checkout was not restored");
     const registered = await cli("plugin", "ls", "role-workflow", "--json");
