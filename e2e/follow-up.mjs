@@ -330,7 +330,8 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       // AT6-08 (no reviewer: the first plan was started without verification): nothing is delivered, one reason and action are shown.
       const d = await newDoc("noreviewer", "검토자 없음 시험 문서");
       const ctx = await begin("noreviewer", null, { ...standard,
-        plan: [standard.plan[0], block({ status: "note" }), submission("N 지시", "within", [d]), block({ status: "input", next: "끝" })] }, { review: false });
+        // Without a first review there is no recording turn: the first answer after the executor's result is the request.
+        plan: [standard.plan[0], submission("N 지시", "within", [d]), block({ status: "input", next: "끝" })] }, { review: false });
       const waiting = await waitFor("a reason and action are shown", async () => {
         const v = await view(ctx.flow.id);
         return v?.stage === "blocked" && v.reason && v.action && v;
