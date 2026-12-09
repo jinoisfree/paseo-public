@@ -96,6 +96,17 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
         await waitFor("branch A receives C", async () => executorRows(ctx.from, "A 보완 C").length === 1, 60000);
         assert(executorRows(ctx.from, "A 보완 B").length === 0, "branch A received the blocked version");
         assert(executorRows(ctx.from).filter(row => row.request.includes("고정 사본")).length === 1, "more than one fixed-copy delivery");
+        // The card, at both widths, shows the generation, round and hash of the record the server stores, and each step the record reached.
+        for (const width of [390, 1280]) {
+          const card = await browser.page(ctx.planner, width);
+          await card.getByTestId("follow-up-card").waitFor();
+          const title = await card.getByTestId("follow-up-title").innerText();
+          assert(title === `후속 계획 검토 · 세대 ${done.generation} · ${done.round}/${done.maxRounds}회${done.hash ? ` · ${done.hash.slice(0, 12)}` : ""}`, `the follow-up card title differs from the saved record at ${width}px: ${title}`);
+          const lit = await card.locator('[data-testid^="follow-up-step-"]').allInnerTexts();
+          assert(lit.length === done.steps.length && lit.slice(0, done.step + 1).every(text => text.startsWith("●")), `the follow-up steps differ from the record at ${width}px: ${lit}`);
+          await card.screenshot({ path: join(root, `t4-screen-follow-up-${width}.png`), fullPage: true });
+          await card.close();
+        }
         evidence.roundtrip = { receipts: { reviewer: 2, branchA: 1 }, followUp: { generation: done.generation, round: done.round, stage: done.stage } };
       } finally { await ctx.page.close(); }
     }

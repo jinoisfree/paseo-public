@@ -161,6 +161,7 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       await new Promise(done => setTimeout(done, 1500));
       const shown = await again.evaluate(() => document.body.innerText);
       await again.screenshot({ path: join(root, `delegation-${label}-reopened.png`), fullPage: true });
+      if (!verify) await again.screenshot({ path: join(root, `t4-screen-result-${width}.png`), fullPage: true });
       await again.close();
       assert(mutating().length === pressCalls, "reopening the screen caused an action");
       // The reopened screen shows the result and it is the independent evidence read earlier: the final commit, where the
@@ -304,14 +305,21 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       assert(!kids().some(k => k.branchId === "C") && !rowsOf("parallel-first").some(r => r.branch === "C"), "the branch that follows B received something");
       const refused = rowsOf("auth-refused").length;
       assert(refused >= 1, "the login refusal was never served");
-      // The reopened screen says who waits for what and shows the one thing to do, reading only.
-      const page = await browser.page(ctx.planner, 390);
-      await page.getByTestId("parallel-progress").waitFor();
-      const waiting = await page.evaluate(() => document.body.innerText);
-      await page.screenshot({ path: join(root, "delegation-a4-auth-waiting.png"), fullPage: true });
-      await page.close();
-      for (const text of ["로그인 대기 B", "선행 대기 C", "첫 지시 2/3", "수락 1/3"]) assert(waiting.includes(text), "the waiting screen does not show: " + text + " in " + waiting.slice(0, 500));
-      assert(waiting.includes("claude 로그인이 필요합니다"), "the screen does not name the one action: " + waiting.slice(0, 500));
+      // The reopened screen says who waits for what and shows the one thing to do, reading only; the same at both widths, from the server's own record.
+      const record = (await outcomeOf(ctx)).progress;
+      const expectedProgress = [`첫 지시 ${record.received}/${record.total}`, `선행 대기 ${record.waiting.join(", ")}`, `로그인 대기 ${record.login.join(", ")}`, `수락 ${record.accepted.length}/${record.total}`];
+      assert(record.received === 2 && record.total === 3 && record.waiting.join() === "C" && record.login.join() === "B" && record.accepted.join() === "A", "the server record is not the waiting state: " + JSON.stringify(record));
+      let waiting = "";
+      for (const width of [390, 1280]) {
+        const page = await browser.page(ctx.planner, width);
+        await page.getByTestId("parallel-progress").waitFor();
+        waiting = await page.evaluate(() => document.body.innerText);
+        await page.screenshot({ path: join(root, `t4-screen-progress-${width}.png`), fullPage: true });
+        if (width === 390) await page.screenshot({ path: join(root, "delegation-a4-auth-waiting.png"), fullPage: true });
+        await page.close();
+        for (const text of expectedProgress) assert(waiting.includes(text), `the waiting screen at ${width}px does not show: ${text} in ${waiting.slice(0, 500)}`);
+        assert(waiting.includes("claude 로그인이 필요합니다"), "the screen does not name the one action: " + waiting.slice(0, 500));
+      }
       await new Promise(done => setTimeout(done, 12000));
       assert(rowsOf("auth-refused").length === refused, "B was sent again while the login was missing");
       // The login at the operating system's window: the stored credentials change. Nobody chats or clicks.
@@ -371,12 +379,18 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
         assert(outcome.state === "incomplete" && outcome.incomplete.attempts === limit, "the outcome is not unfinished: " + JSON.stringify(outcome.state));
         assert(!(ctx.runtime().parent.notices ?? []).some(n => n.kind === "completed"), "an unfinished task was announced as complete");
         assert(ctx.runtime().parent.status !== "completed" && ctx.runtime().parent.verification?.length === 0, "an unfinished task was marked passed");
-        const page = await browser.page(ctx.planner, 390);
-        await page.getByTestId("parallel-incomplete").waitFor();
-        const shown = await page.evaluate(() => document.body.innerText);
-        await page.screenshot({ path: join(root, "delegation-a4-limit.png"), fullPage: true });
-        await page.close();
-        for (const text of ["미완료: 완료로 표시하지 않았습니다.", "원인:", "시도 3회", "보존:", "재개 조건:", "다시 시도"]) assert(shown.includes(text), "the unfinished screen does not show: " + text);
+        let shown = "";
+        for (const width of [390, 1280]) {
+          const page = await browser.page(ctx.planner, width);
+          await page.getByTestId("parallel-incomplete").waitFor();
+          shown = await page.evaluate(() => document.body.innerText);
+          await page.screenshot({ path: join(root, `t4-screen-incomplete-${width}.png`), fullPage: true });
+          if (width === 390) await page.screenshot({ path: join(root, "delegation-a4-limit.png"), fullPage: true });
+          await page.close();
+          for (const text of ["미완료: 완료로 표시하지 않았습니다.", "원인:", `시도 ${outcome.incomplete.attempts}회`, "보존:", "재개 조건:", "다시 시도", outcome.incomplete.cause.slice(0, 40), inc.preserved[0]])
+            assert(shown.includes(text), `the unfinished screen at ${width}px does not show: ${text}`);
+          assert(!shown.includes("완료: 필수 검사를 모두 통과했습니다."), "the unfinished screen shows a finished task");
+        }
         assert(mutating().join() === "workflow.select-parallel", "more than the press was needed: " + mutating());
         evidence.limit = { workflow: ctx.flow.id, roundLimit: limit, repairRounds: repairs().length, cause: inc.cause, preserved: inc.preserved, resume: inc.resume, screen: shown.slice(0, 500) };
         await rpc("workflow.control", { id: ctx.flow.id, action: "pause" });

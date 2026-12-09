@@ -13,6 +13,7 @@ export async function parallelBrowser(pluginDir, rpc) {
         import {createRoot} from "react-dom/client";
         import {ModePickerCard} from "./client/mode-picker";
         import {ExecutorPicker,BranchRows} from "./client/executor-picker";
+        import {FollowUpCard} from "./client/follow-up-card";
         import {status} from "./shared/contracts";
         import {useRpc} from "@getpaseo/plugin/client";
         let target = new URLSearchParams(location.search).get("agent");
@@ -27,8 +28,9 @@ export async function parallelBrowser(pluginDir, rpc) {
           if (workflow.mode === "undecided" || workflow.parallel?.firstPlanRequest)
             return <ModePickerCard item={{data:{workflowId:workflow.id}}} theme={theme} />;
           const props={workflow,theme,onChanged:refresh,openAgent};
-          return workflow.branches?.length ? <BranchRows {...props}/> :
+          const body = workflow.branches?.length ? <BranchRows {...props}/> :
             <ExecutorPicker key={workflow.id+":"+workflow.heldApproval?.id} {...props}/>;
+          return workflow.followUp ? <><FollowUpCard id={workflow.id} view={workflow.followUp} onChanged={refresh}/>{body}</> : body;
         }
         createRoot(document.getElementById("root")).render(<App/>);
       `,

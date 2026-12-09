@@ -57,6 +57,7 @@ export async function designPlansDaemon({ root, control, modelLog, pluginDir, rp
     const names = await page.getByRole("button").allInnerTexts();
     assert(JSON.stringify(names) === JSON.stringify(["일반개발로 진행", "병렬개발로 진행 · 3갈래", "단일개발", "논의로 마침"]), `${tag}: buttons ${JSON.stringify(names)}`);
     await page.screenshot({ path: join(root, `design-plans-${tag}-${width}.png`), fullPage: true });
+    if (tag === "parallel") await page.screenshot({ path: join(root, `t4-screen-selection-${width}.png`), fullPage: true });
   };
   try {
     // Parallel: the fixed branches arrive in the settings screen; the planner is asked nothing.
@@ -76,6 +77,13 @@ export async function designPlansDaemon({ root, control, modelLog, pluginDir, rp
       assert(chosen.parallel.plan.branches.find(b => b.id === "C").dependsOn.join() === "B", "the prerequisite was lost");
       for (const id of ["A", "B", "C"]) await wide.getByTestId(`parallel-branch-${id}`).waitFor();
       await wide.screenshot({ path: join(root, "design-plans-parallel-settings-1280.png"), fullPage: true });
+      await wide.screenshot({ path: join(root, "t4-screen-settings-1280.png"), fullPage: true });
+      // The same settings screen at the narrow width: one row per branch of the saved plan, with its prerequisite.
+      const settings390 = await browser.page(planner, 390);
+      for (const id of ["A", "B", "C"]) await settings390.getByTestId(`parallel-branch-${id}`).waitFor();
+      for (const screen of [wide, settings390]) assert(await screen.locator('[data-testid^="parallel-branch-"]').count() === chosen.parallel.plan.branches.length, "the settings screen does not list the saved branches");
+      await settings390.screenshot({ path: join(root, "t4-screen-settings-390.png"), fullPage: true });
+      await settings390.close();
       await wide.close();
       await new Promise(done => setTimeout(done, 4000));
       const after = plannerRequests(from);
