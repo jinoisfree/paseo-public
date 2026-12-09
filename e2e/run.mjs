@@ -913,22 +913,14 @@ try {
       const planner=await runAgent("브레인스토밍");
       let flow=await waitFor("early brainstorm enrollment",async()=>state().workflows.find(w=>w.plan?.id===planner&&w.brainstorm));
       const plannerConfig=JSON.parse(readFileSync(agentFile(planner),"utf8")).config;
-      assert(plannerConfig.systemPrompt.includes("계획 검증을 켤까요?"),"contract7 review question missing from the actual planner system prompt");
-      const questions=[
-        {question:"진행 방식을 선택하세요",header:"방식",multiSelect:false,options:["단일개발","병렬개발","개발 안 함"].map(label=>({label,description:label}))},
-        {question:"계획 검증을 켤까요?",header:"계획검증",multiSelect:false,options:["켜기","끄기"].map(label=>({label,description:label}))},
-      ];
-      writeFileSync(control,JSON.stringify({mode:"question",questions,text:workflowBlock("note","")}));
+      // Contract 9 ends a brainstorm with two finished plans and asks no verification question (A1); the review is chosen on the picker below.
+      assert(!plannerConfig.systemPrompt.includes("계획 검증을 켤까요?") && plannerConfig.systemPrompt.includes("designPlans"),"the contract 9 planner prompt still asks the plan review question or lacks the plans");
       const api=createPaseoApi(client),agent=api.agents.ref(planner);
-      await agent.send("브레인스토밍을 끝내고 질문해줘.");
-      const permission=await waitFor("two question permission",async()=>{
-        const a=(await agent.refresh())?.agent;return a?.pendingPermissions.find(p=>p.kind==="question");
-      },60000);
-      await agent.respondToPermission({requestId:permission.id,response:{behavior:"allow",updatedInput:{questions,answers:{"진행 방식을 선택하세요":"단일개발","계획 검증을 켤까요?":"켜기"}}}});
-      await waitFor("single plan with review",async()=>state().workflows.find(w=>w.id===flow.id&&w.singlePlan?.review));
+      await cli("send",planner,"단일개발");
+      await waitFor("single plan stage",async()=>state().workflows.find(w=>w.id===flow.id&&w.singlePlan?.stage==="planning"));
       writeFileSync(control,JSON.stringify({mode:"role",scenario:"single-plan-finished",plan:[workflowBlock("note","")]}));
       await cli("send",planner,"연합개발");
-      flow=await waitFor("early picker without plan",async()=>state().workflows.find(w=>w.id===flow.id&&w.reviewSelection.enabled===true&&w.pickerPosted));
+      flow=await waitFor("early picker without plan",async()=>state().workflows.find(w=>w.id===flow.id&&w.mode==="federated"&&w.pickerPosted));
       assert(!flow.heldApproval&&!flow.execute,"early choice approved or held a plan");
       const earlyId=`role-workflow-executor-picker:${flow.id}:0`;
       const cards=async()=>(await agent.timeline.refetch({direction:"tail",limit:200})).entries.filter(e=>e.item.type==="plugin"&&e.item.kind==="executor-picker");
