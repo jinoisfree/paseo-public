@@ -281,6 +281,13 @@ try {
     const evidence = await parallelFollowUp({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
       cases: (option("--follow-up-parallel-cases") ?? "roundtrip,manual").split(","),
+      restart: async extraPath => {
+        await client?.close();
+        client = null;
+        await stop(daemon);
+        await startDaemon(extraPath);
+      },
+      paseo, publicConfig, env, detached,
     });
     writeFileSync(join(root, "follow-up-parallel-evidence.json"), JSON.stringify(evidence, null, 2));
   });

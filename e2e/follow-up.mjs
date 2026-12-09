@@ -310,8 +310,9 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
           await new Promise(done => setTimeout(done, 9000));
           assert(rows().length === held.rows, "the previous build caused model traffic");
           assert(sha(authority(held.id)) === held.bytes, "the authority file changed under the previous build");
-          const seen = await status(held.id);
-          assert(seen?.status === "needs_input" && !seen.followUp, `the previous build did not see a safe wait: ${JSON.stringify(seen && { s: seen.status, f: seen.followUp })}`);
+          // The previous build's own record: a wait that dispatches nothing, with no trace of the generation.
+          const seen = main().find(w => w.id === held.id);
+          assert(seen?.status === "needs_input" && !seen.pending && !seen.followUp && /\[후속검토:1\]/.test(seen.detail), `the previous build did not leave a safe wait: ${JSON.stringify(seen && { s: seen.status, p: seen.pending, d: seen.detail })}`);
         },
         afterUpgrade: async ({ held }) => {
           const resumed = await waitFor("generation restored", async () => {

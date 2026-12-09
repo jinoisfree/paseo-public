@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { mkdir, readdir, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parallelBrowser } from "./parallel-browser.mjs";
+import { withOfficialUpdate } from "./official-update.mjs";
 
 const previous = "0eb04562fe2de0bd6b9ff8fda7edd737a24b6378";
 const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -57,7 +58,7 @@ export async function launchFamily({ root, work, control, modelLog, rpc, waitFor
   return { flow, planner, page, from, repository, doc };
 }
 
-export async function parallelFollowUp({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases }) {
+export async function parallelFollowUp({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases, restart, paseo, publicConfig, env, detached }) {
   const rows = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
   const viewOf = async id => (await rpc("workflow.status", {})).workflows.find(w => w.id === id) ?? null;
   const reviewerRows = (from, text) => rows().slice(from).filter(row => row.role === "reviewer" && row.request?.includes("후속 계획을 읽기 전용으로 검증하세요") && (!text || row.request.includes(text)));
@@ -145,6 +146,51 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
         writeFileSync(gate, "go");
         await ctx.page.close();
       }
+    }
+
+    if (cases.includes("official")) {
+      // AT6-10b, official automatic-update failure path: the family is created while the candidate is being verified,
+      // the review request is in flight when verification fails, and the previous build is restored by the updater.
+      const gate = join(root, "fp-release-official");
+      let ctx;
+      evidence.official = await withOfficialUpdate({
+        root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath,
+        during: async () => {
+          ctx = await launchFamily({ root, work, control, modelLog, rpc, waitFor, runAgent, run, assert, gitPath, browser, tag: "official", gate: { on: "review", file: gate } });
+          await waitFor("review request in flight", async () => reviewerRows(ctx.from, "A 보완 B").length === 1, 180000);
+          const family = join(home, "role-workflow", "parallel-v3", ctx.flow.id + ".json");
+          const record = JSON.parse(readFileSync(family, "utf8"));
+          assert(record.parent.parallel.updateReceipt, "the family was not bound to the updater round");
+          return { id: ctx.flow.id, family, bytes: sha(family), rows: rows().length, children: record.children.map(child => child.id).sort() };
+        },
+        whileRolledBack: async ({ held }) => {
+          await new Promise(done => setTimeout(done, 9000));
+          assert(rows().length === held.rows, "the previous build caused model traffic");
+          assert(sha(held.family) === held.bytes, "the isolated family file changed under the previous build");
+          const seen = await viewOf(held.id);
+          assert(seen && /갈래 기록 없음/.test(seen.detail) && seen.status === "needs_input", `previous build saw ${JSON.stringify(seen && { s: seen.status, d: seen.detail })}`);
+          for (const folder of ["parallel", "parallel-v2"]) {
+            const files = await readdir(join(home, "role-workflow", folder)).catch(() => []);
+            assert(files.length === 0, `${folder} holds a copy of the family`);
+          }
+        },
+        afterUpgrade: async ({ held }) => {
+          const waiting = await waitFor("recovery wait", async () => (await viewOf(held.id))?.parallel?.rollbackRecovery && (await viewOf(held.id)), 60000);
+          assert(waiting, "the family did not wait for the recovery confirmation");
+          const before = rows().length;
+          await new Promise(done => setTimeout(done, 8000));
+          assert(rows().length === before, "something was sent before the recovery confirmation");
+          assert(reviewerRows(ctx.from, "A 보완 B").length === 1, "the held review was delivered again before the confirmation");
+          const confirmed = await rpc("workflow.recover-parallel", { id: held.id, action: "confirm" });
+          assert(confirmed.ok, `recovery confirmation refused: ${confirmed.detail}`);
+          writeFileSync(gate, "go");
+          await waitFor("delivered after confirmation", async () => (await viewOf(held.id))?.followUp?.stage === "delivered", 240000);
+          await waitFor("branch A receives C", async () => executorRows(ctx.from, "A 보완 C").length === 1, 60000);
+          assert(JSON.stringify(JSON.parse(readFileSync(held.family, "utf8")).children.map(child => child.id).sort()) === JSON.stringify(held.children), "child IDs changed");
+          assert(reviewerRows(ctx.from, "A 보완 B").length === 1 && reviewerRows(ctx.from, "A 보완 C").length === 1, "reviewer receipts differ from the uninterrupted flow");
+          assert(executorRows(ctx.from, "A 보완 B").length === 0, "branch A received the blocked version");
+        },
+      });
     }
   } finally {
     writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
