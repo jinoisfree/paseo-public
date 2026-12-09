@@ -831,7 +831,7 @@ try {
 
   await step("A1 design plans: a brainstorm ends with two finished plans and each choice reaches its plan", async () => {
     const evidence = await designPlansDaemon({
-      root, control, modelLog, pluginDir, rpc, waitFor, runAgent, agentFile, assert,
+      root, control, modelLog, pluginDir, rpc, waitFor, runAgent, agentFile, cli, assert,
       restart: async () => {
         await client?.close();
         client = null;

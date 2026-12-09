@@ -29,6 +29,8 @@ function DesignChoice({ design, mode, busy, message, theme, onPick }: {
     <View style={{ gap: 8 }}>
       <Text style={{ ...text, fontWeight: "600" }}>두 실행안이 준비됐습니다. 진행 방식을 선택하세요</Text>
       {!plans && <Text style={muted}>{design.issue || "실행안을 기다리는 중입니다."}</Text>}
+      {plans && design.stale && <Text style={text}>{design.issue}. 아래 안은 이전 논의 기준입니다.</Text>}
+      {!!design.notice && <Text style={muted}>{design.notice}</Text>}
       {plans && <View style={{ ...panel, flexBasis: "auto" }}>
         <Text style={{ ...text, fontWeight: "600" }}>공통 요구</Text>
         <Text style={text}>목표: {plans.requirements.goal}</Text>

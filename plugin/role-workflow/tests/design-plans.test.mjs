@@ -286,3 +286,142 @@ test('the rules the planner reads describe the contract-9 end of brainstorming',
   for (const text of ['계약9 끝내기', 'designPlans', 'parallelUnavailable', '병렬개발로 진행 · N갈래', '논의로 마침', '새 계획을 쓰지 않는다', '계획 검증 질문은 하지 않으며'])
     assert.ok(guide.includes(text), text);
 });
+
+const sentTo = f => f.sent.filter(s => s.id === 'A');
+const view = async f => (await f.engine.list()).workflows[0].designPlans;
+
+test('AT1-14 discussion after the plans withdraws both development choices until new plans arrive', async t => {
+  const f = await brainstorm(t);
+  const stored = (await f.state()).designPlans.plans;
+  await f.say('요구를 조금 바꾸자', 'note');
+  let v = await view(f);
+  assert.equal(v.stale, true);
+  assert.equal(v.issue, '논의가 이어져 실행안을 다시 받아야 합니다');
+  assert.deepEqual(v.labels, { general: null, parallel: null, single: '단일개발', discuss: '논의로 마침' });
+  assert.deepEqual((await f.state()).designPlans.plans, stored, 'the stored plans are kept, only marked');
+  assert.match((await f.state()).detail, /논의가 이어져 실행안을 다시 받아야 합니다/);
+  assert.equal(f.modeCards.length, 1);
+  // RPC, question tool and typed labels are all refused.
+  for (const mode of ['general', 'parallel']) assert.equal((await f.engine.selectMode(f.id, mode)).ok, false);
+  await ask(f, '일반개발로 진행');
+  await ask(f, '병렬개발로 진행 · 3갈래', ['병렬개발로 진행 · 3갈래', '단일개발', '논의로 마침']);
+  await f.say('일반개발로 진행');
+  await f.say('병렬개발');
+  let w = await f.live();
+  assert.equal(w.mode, 'undecided');
+  assert.ok(!w.parallel);
+  assert.equal(asked(f).length, 0);
+  // Single and ending the discussion stay.
+  assert.deepEqual(modeLabels(w), ['단일개발', '논의로 마침']);
+  // New plans restore the choices; so does the same plans resubmitted.
+  const revised = example();
+  revised.requirements.goal = '바뀐 요구';
+  await f.say('', 'note', { designPlans: revised });
+  v = await view(f);
+  assert.equal(v.stale, false);
+  assert.equal(v.labels.general, '일반개발로 진행');
+  assert.equal(v.plans.requirements.goal, '바뀐 요구');
+  await f.say('또 바꾸자', 'note');
+  assert.equal((await view(f)).stale, true);
+  await f.say('', 'note', { designPlans: revised });
+  assert.equal((await view(f)).stale, false);
+  assert.equal((await f.engine.selectMode(f.id, 'parallel')).ok, true);
+});
+
+test('AT1-14 what is not discussion never withdraws the choices: host messages, a typed choice and the plan turn itself', async t => {
+  const f = await brainstorm(t);
+  await f.say('작업 ID: x\n안내', 'note');
+  assert.equal((await view(f)).stale, false);
+  await f.say('', 'note');
+  assert.equal((await view(f)).stale, false);
+  await f.say('논의로 마침', 'note');
+  const v = await view(f);
+  assert.equal(v.stale, false);
+  assert.equal(v.closed, true);
+  const g = await brainstorm(t);
+  await g.say('일반개발로 진행', 'note');
+  assert.equal((await g.state()).mode, 'general');
+});
+
+test('AT1-15 a choice made while the planner is answering sends its instruction exactly once when the conversation is free', async t => {
+  const f = await brainstorm(t);
+  f.agents.get('A').status = 'running';
+  assert.equal((await f.engine.selectMode(f.id, 'general')).ok, true);
+  assert.equal((await f.state()).mode, 'general');
+  assert.equal(asked(f).length, 0, 'nothing is sent into a running answer');
+  assert.equal((await f.state()).designPlans.outbox.stage, 'queued');
+  assert.match((await view(f)).notice, /응답을 마치면 안내를 한 번 보냅니다/);
+  await f.engine.tick();
+  assert.equal(asked(f).length, 0);
+  // The queued instruction survives a restart and still goes out once.
+  await f.restart();
+  f.agents.get('A').status = 'idle';
+  await f.engine.tick(); await f.engine.tick(); await f.engine.tick();
+  assert.equal(asked(f).length, 1);
+  assert.match(asked(f)[0].prompt, /저장된 일반개발안으로 바로 진행한다/);
+  assert.equal((await f.state()).designPlans.outbox.stage, 'sent');
+  f.agents.get('A').status = 'idle';
+  await f.engine.tick(); await f.restart(); await f.engine.tick();
+  assert.equal(asked(f).length, 1);
+  assert.equal((await view(f)).notice, '');
+});
+
+test('AT1-15 a repair request waits for a busy planner and is sent once', async t => {
+  const broken = example();
+  broken.parallel.branches[2].covers = ['AC9'];
+  const f = await fixture(t, { mode: 'undecided', contract: 9 });
+  await f.say('브레인스토밍');
+  f.agents.get('A').status = 'idle';
+  // The planner has started its next answer by the time the host looks.
+  const original = f.port.inspect;
+  f.port.inspect = async id => ({ ...(await original(id)), status: 'running' });
+  await f.say('', 'note', { designPlans: broken });
+  assert.equal(asked(f).length, 0);
+  assert.equal((await f.state()).designPlans.outbox.stage, 'queued');
+  f.port.inspect = original;
+  await f.engine.tick(); await f.engine.tick();
+  assert.equal(asked(f).length, 1);
+  assert.match(asked(f)[0].prompt, /두 실행안을 저장하지 못했습니다/);
+});
+
+test('AT1-15 a failed send is looked up before it is repeated: once more, then the card says the receipt is unknown', async t => {
+  const f = await brainstorm(t);
+  let failures = 2;
+  const send = f.port.send;
+  f.port.send = async (id, prompt, messageId) => { if (failures-- > 0) throw new Error('daemon unreachable'); return send(id, prompt, messageId); };
+  await f.engine.selectMode(f.id, 'general');
+  assert.equal((await f.state()).designPlans.outbox.stage, 'sending');
+  assert.match((await f.state()).detail, /안내를 보내지 못했습니다/);
+  await f.engine.tick();
+  let box = (await f.state()).designPlans.outbox;
+  assert.equal(box.attempts, 2);
+  assert.equal(box.stage, 'sending');
+  await f.engine.tick();
+  box = (await f.state()).designPlans.outbox;
+  assert.equal(box.stage, 'uncertain');
+  assert.equal(asked(f).length, 0);
+  assert.match((await view(f)).notice, /수신을 확인하지 못했습니다/);
+  await f.engine.tick(); await f.engine.tick();
+  assert.equal(asked(f).length, 0, 'nothing is sent a third time');
+  // One failure only: the second attempt arrives, exactly once.
+  const g = await brainstorm(t);
+  let once = 1;
+  const original = g.port.send;
+  g.port.send = async (id, prompt, messageId) => { if (once-- > 0) throw new Error('daemon unreachable'); return original(id, prompt, messageId); };
+  await g.engine.selectMode(g.id, 'general');
+  g.agents.get('A').status = 'idle';
+  await g.engine.tick(); await g.engine.tick(); await g.engine.tick();
+  assert.equal(asked(g).length, 1);
+  assert.equal((await g.state()).designPlans.outbox.stage, 'sent');
+});
+
+test('AT1-15 a send that did arrive but threw is not sent again', async t => {
+  const f = await brainstorm(t);
+  const send = f.port.send;
+  f.port.send = async (id, prompt, messageId) => { await send(id, prompt, messageId); throw new Error('lost acknowledgement'); };
+  await f.engine.selectMode(f.id, 'general');
+  f.agents.get('A').status = 'idle';
+  await f.engine.tick(); await f.engine.tick();
+  assert.equal(asked(f).length, 1);
+  assert.equal((await f.state()).designPlans.outbox.stage, 'sent');
+});

@@ -1,5 +1,5 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { designChoiceLabels, designChoiceOf, designPlansStateSchema, designPlansView, generalPlanText, parallelPlanBlock, validateDesignPlans, type DesignChoice } from "../shared/design-plans";
+import { STALE_REASON, designChoiceLabels, designChoiceOf, designPlansStateSchema, designPlansView, generalPlanText, offeredPlans, parallelPlanBlock, validateDesignPlans, type DesignChoice } from "../shared/design-plans";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { integrationLocation, integrationProblem } from "./parallel-integration";
@@ -3029,7 +3029,7 @@ export class WorkflowEngine {
         resumed: false,
         answers: true,
       };
-      await this.designPlansTurn(w, agentId, key, text, failed);
+      await this.designPlansTurn(w, agentId, text, failed, userText(request), messageIds);
       if (w.contract >= 8 && w.mode === "undecided" && w.plan?.id === agentId) {
         const label = userText(request || goal).trim();
         await this.choosePlanningMode(w, label);
@@ -4250,30 +4250,78 @@ export class WorkflowEngine {
     return false;
   }
   /** The planner's two finished plans, validated and stored before the user chooses (contract 9). */
-  private async designPlansTurn(w: Workflow, agentId: string, key: string, text: string, failed: string | null) {
+  private async designPlansTurn(w: Workflow, agentId: string, text: string, failed: string | null, request: string, messageIds?: readonly string[]) {
     if (w.contract < 9 || !w.brainstorm || w.mode !== "undecided" || w.plan?.id !== agentId || failed !== null) return;
+    const box = w.designPlans?.outbox;
+    // A real turn that answers the owed message establishes its receipt even if the send acknowledgement was lost.
+    if (box && box.stage !== "sent" && messageIds?.includes(box.id)) box.stage = "sent";
     let submitted: Record<string, unknown> | undefined;
-    try { submitted = parseDecision(text).designPlans; } catch { return; }
-    if (!submitted) return;
+    try { submitted = parseDecision(text).designPlans; } catch { /* a block this turn cannot carry plans */ }
+    if (!submitted) {
+      // The user kept talking after the plans were stored: they no longer describe the discussion until new ones arrive.
+      // A label typed as a choice, and the host's own messages, are not discussion.
+      const current = w.designPlans;
+      if (current?.plans && !current.stale && request.trim() && !designChoiceOf(request, current.plans)) {
+        current.stale = true;
+        this.touch(w, `${STALE_REASON}.`);
+        await this.save();
+      }
+      return;
+    }
     const checked = validateDesignPlans(submitted);
     if (checked.ok) {
       const version = createHash("sha256").update(JSON.stringify(checked.plans)).digest("hex");
       if (w.designPlans?.version !== version)
-        w.designPlans = designPlansStateSchema.parse({ version, plans: checked.plans, posted: w.designPlans?.posted });
+        w.designPlans = designPlansStateSchema.parse({ version, plans: checked.plans, posted: w.designPlans?.posted, outbox: w.designPlans?.outbox });
+      w.designPlans!.stale = false;
       this.touch(w, `두 실행안이 준비됐습니다. 일반개발${checked.plans.parallel ? ` · 병렬개발 ${checked.plans.parallel.branches.length}갈래` : ""} 중 고르세요.`);
     } else {
       const issue = `실행안이 완성되지 않아 개발 선택지를 내지 않습니다: ${checked.reasons.join("; ")}`;
       const asked = !!w.designPlans && !w.designPlans.plans && w.designPlans.repairAsked;
-      w.designPlans = designPlansStateSchema.parse({ issue, repairAsked: true, posted: w.designPlans?.posted });
+      w.designPlans = designPlansStateSchema.parse({ issue, repairAsked: true, posted: w.designPlans?.posted, outbox: w.designPlans?.outbox });
       this.touch(w, issue);
       // One repair request per incomplete streak; after that the user sees the reason on the card.
-      if (!asked) await this.port.send(w.plan.id,
-        `작업 ID: ${w.id}\n두 실행안을 저장하지 못했습니다: ${checked.reasons.join("; ")}\n빠진 항목을 채워 note 상태 블록의 designPlans로 다시 내세요. 방식은 묻지 않는다.`,
-        `role-workflow-design:${w.id}:${key}`).catch(() => {});
+      if (!asked) this.queueDesignMessage(w,
+        `작업 ID: ${w.id}\n두 실행안을 저장하지 못했습니다: ${checked.reasons.join("; ")}\n빠진 항목을 채워 note 상태 블록의 designPlans로 다시 내세요. 방식은 묻지 않는다.`);
     }
     // The earlier brainstorm start suppresses the ordinary mode card; this screen has its own marker.
     if (w.designPlans && !w.designPlans.posted && this.port.modePicker)
       w.designPlans.posted = await this.port.modePicker(w.plan.id, w.id).then(() => true, () => false);
+    await this.save();
+    await this.deliverDesign(w);
+  }
+  /** Records the one message the planner is owed; it goes out when the conversation is free, and only once. */
+  private queueDesignMessage(w: Workflow, prompt: string) {
+    if (!w.designPlans) w.designPlans = designPlansStateSchema.parse({});
+    w.designPlans.outbox = { id: randomUUID(), prompt, stage: "queued", attempts: 0 };
+  }
+  /**
+   * Sends the owed message once the planner is free. A failed send is looked up in the history before anything is
+   * sent again; one more attempt is made, and after that the card says the receipt is unknown instead of staying silent.
+   */
+  private async deliverDesign(w: Workflow) {
+    const box = w.designPlans?.outbox;
+    if (!box || !w.plan || box.stage === "sent" || box.stage === "uncertain") return;
+    const received = async () => (await this.port.history(w.plan!.id, box.id).catch(() => null))?.messageIds.includes(box.id) ?? false;
+    if (box.stage === "sending") {
+      if (await received()) box.stage = "sent";
+      else if (box.attempts < 2) box.stage = "queued";
+      else { box.stage = "uncertain"; this.touch(w, "계획 담당에게 보낸 안내의 수신을 확인하지 못했습니다. 계획 담당 대화에서 확인하고 직접 이어가세요."); }
+      await this.save();
+      if (box.stage !== "queued") return;
+    }
+    const snapshot = await this.port.inspect(w.plan.id).catch(() => null);
+    if (!snapshot || snapshot.archived || snapshot.permission || snapshot.status === "running" || snapshot.status === "initializing") return;
+    box.stage = "sending";
+    box.attempts++;
+    await this.save();
+    try {
+      await this.port.send(w.plan.id, box.prompt, box.id);
+      box.stage = "sent";
+    } catch {
+      // The next check reads the history first: a send that did arrive is never repeated.
+      this.touch(w, "계획 담당에게 안내를 보내지 못했습니다. 수신 여부를 확인하고 한 번 더 시도합니다.");
+    }
     await this.save();
   }
 
@@ -4281,7 +4329,7 @@ export class WorkflowEngine {
     if (w.contract < 8 || w.mode !== "undecided" || !w.plan) return false;
     let designed: DesignChoice | null = null;
     if (w.contract >= 9 && w.brainstorm) {
-      designed = designChoiceOf(label, w.designPlans?.plans);
+      designed = designChoiceOf(label, offeredPlans(w.designPlans));
       if (!designed) return false;
       if (designed === "discuss") {
         // Ending the discussion asks nothing and sends nothing.
@@ -4476,18 +4524,20 @@ export class WorkflowEngine {
   }
   /** The last screen of a brainstorm (contract 9): each choice goes straight to the plan that was finished before it. */
   private async chooseDesign(w: Workflow, choice: DesignChoice) {
-    const label = designChoiceLabels(w.designPlans?.plans)[choice];
+    const label = designChoiceLabels(offeredPlans(w.designPlans))[choice];
     if (w.contract < 9 || !w.brainstorm || !label)
       return { ok: false, detail: "완성된 실행안이 없어 이 방식은 고를 수 없습니다." };
     const ok = await this.choosePlanningMode(w, label);
     if (!ok) return { ok: false, detail: w.detail };
     if (choice === "discuss") return { ok: true, detail: "논의로 마쳤습니다." };
-    const snapshot = await this.port.inspect(w.plan!.id).catch(() => null);
     const prompt = choice === "general"
       ? `진행 방식: 일반개발 (사용자가 화면에서 선택). 저장된 일반개발안으로 바로 진행한다. 새 계획을 쓰지 않고 방식을 다시 묻지 않는다.\n${generalPlanText(w.designPlans!.plans!)}`
       : choice === "single" ? "진행 방식: 단일개발 (사용자가 화면에서 선택). 단일 계획을 작성한 뒤 일반개발 또는 연합개발을 선택하게 한다." : "";
-    if (prompt && snapshot && this.quiet(snapshot))
-      await this.port.send(w.plan!.id, `작업 ID: ${w.id}\n${prompt}`, `role-workflow-mode:${w.id}${choice === "single" ? ":single" : ""}`).catch(() => {});
+    if (prompt) {
+      this.queueDesignMessage(w, `작업 ID: ${w.id}\n${prompt}`);
+      await this.save();
+      await this.deliverDesign(w);
+    }
     const detail = { general: "일반개발로 진행합니다.", parallel: w.detail, single: "단일 계획을 작성합니다." }[choice];
     return { ok: true, detail };
   }
@@ -4788,6 +4838,7 @@ export class WorkflowEngine {
       return false;
     }
     if (await this.parallelFamilyBlocked(w)) return false;
+    if (w.designPlans?.outbox) await this.deliverDesign(w);
     if (w.parallel?.approval && !w.parallel.execution && !w.parallel.basisIssue &&
         (!w.asker || ["off", "passed"].includes(w.planReview.stage))) await this.startReservedParallel(w);
     await this.retryPush(w);

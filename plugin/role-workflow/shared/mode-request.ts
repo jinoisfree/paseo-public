@@ -1,4 +1,4 @@
-import { designChoiceLabels } from "./design-plans";
+import { designChoiceLabels, offeredPlans } from "./design-plans";
 
 /** Only a direct choice or an imperative at the start of the message changes intent. */
 export function requestedMode(text: string): "general" | "federated" | null {
@@ -68,11 +68,11 @@ export function workflowRequestedMode(w: {contract?: number; brainstorm?: boolea
 }
 
 
-export function modeLabels(w: {singlePlan?: unknown; brainstorm?: boolean; contract?: number; designPlans?: {plans?: Parameters<typeof designChoiceLabels>[0]} | null}) {
+export function modeLabels(w: {singlePlan?: unknown; brainstorm?: boolean; contract?: number; designPlans?: {plans?: Parameters<typeof designChoiceLabels>[0]; stale?: boolean} | null}) {
   if (w.singlePlan) return ["일반개발", "연합개발"];
   // Contract 9 offers only finished plans; the v5 "write the plan after choosing" route is gone from brainstorming.
   if (w.brainstorm && (w.contract ?? 1) >= 9)
-    return Object.values(designChoiceLabels(w.designPlans?.plans)).filter((label): label is string => label !== null);
+    return Object.values(designChoiceLabels(offeredPlans(w.designPlans))).filter((label): label is string => label !== null);
   if (w.brainstorm) return ["단일개발", "병렬개발", "개발 안 함"];
   return ["브레인스토밍", "일반개발", "연합개발", "병렬개발"];
 }

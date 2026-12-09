@@ -166,11 +166,26 @@ export const designPlansStateSchema = z.object({
   posted: z.boolean().default(false),
   /** The user ended the discussion without developing; nothing is asked or sent for that. */
   closed: z.boolean().default(false),
+  /** The discussion went on after the plans were stored: they stay for reading but are no longer offered as ways to develop. */
+  stale: z.boolean().default(false),
+  /** The one message the host still owes the planner (a repair request or the instruction after a choice). */
+  outbox: z.object({
+    id: z.string(),
+    prompt: z.string(),
+    stage: z.enum(["queued", "sending", "sent", "uncertain"]),
+    attempts: z.number().int().nonnegative().default(0),
+  }).strict().nullable().default(null),
 }).strict();
 export type DesignPlansState = z.infer<typeof designPlansStateSchema>;
 
+/** What the screen may offer as a way to develop: nothing once the plans are out of date. */
+export function offeredPlans(state: { plans?: DesignPlans | null; stale?: boolean } | null | undefined): DesignPlans | null {
+  return state && !state.stale ? state.plans ?? null : null;
+}
+export const STALE_REASON = "논의가 이어져 실행안을 다시 받아야 합니다";
+
 export const designPlansViewSchema = z.object({
-  version: z.string(), closed: z.boolean(), issue: z.string(),
+  version: z.string(), closed: z.boolean(), issue: z.string(), stale: z.boolean().default(false), notice: z.string().default(""),
   plans: designPlansSchema.nullable(),
   labels: z.object({ general: z.string().nullable(), parallel: z.string().nullable(), single: z.string().nullable(), discuss: z.string() }),
   immediate: z.number(),
@@ -178,9 +193,14 @@ export const designPlansViewSchema = z.object({
 export type DesignPlansView = z.infer<typeof designPlansViewSchema>;
 export function designPlansView(state: DesignPlansState | null | undefined): DesignPlansView | null {
   if (!state) return null;
-  const labels = designChoiceLabels(state.plans);
+  const labels = designChoiceLabels(offeredPlans(state));
+  const box = state.outbox;
+  const notice = !box || box.stage === "sent" ? ""
+    : box.stage === "uncertain" ? "계획 담당에게 보낸 안내의 수신을 확인하지 못했습니다. 계획 담당 대화에서 확인하고 직접 이어가세요."
+      : "계획 담당이 응답을 마치면 안내를 한 번 보냅니다.";
   return {
-    version: state.version, closed: state.closed, issue: state.issue, plans: state.plans,
+    version: state.version, closed: state.closed, stale: state.stale, notice,
+    issue: state.issue || (state.stale ? STALE_REASON : ""), plans: state.plans,
     labels: { general: labels.general, parallel: labels.parallel, single: labels.single, discuss: labels.discuss! },
     immediate: state.plans ? immediateBranches(state.plans) : 0,
   };

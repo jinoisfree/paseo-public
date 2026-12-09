@@ -15,7 +15,7 @@ import {ModePickerCard} from './client/mode-picker';
 import {designPlansView,validateDesignPlans} from './shared/design-plans';
 const scenario=window.__scenario;
 const checked=scenario.plans?validateDesignPlans(scenario.plans):null;
-const state={version:'a'.repeat(64),key:'k',plans:checked?.ok?checked.plans:null,issue:scenario.issue||'',repairAsked:!!scenario.issue,posted:true,closed:!!scenario.closed};
+const state={version:'a'.repeat(64),key:'k',plans:checked?.ok?checked.plans:null,issue:scenario.issue||'',repairAsked:!!scenario.issue,posted:true,closed:!!scenario.closed,stale:!!scenario.stale,outbox:scenario.outbox||null};
 window.__workflow={id:'task',contract:9,mode:scenario.mode||'undecided',brainstorm:true,status:'active',detail:'',parallel:null,planAgentId:'A',designPlans:designPlansView(state)};
 window.__calls=[];window.__read=async()=>({workflows:[window.__workflow]});
 window.__mode=async input=>{window.__calls.push(input);return {ok:true,detail:'선택했습니다'};};
@@ -80,6 +80,20 @@ createRoot(document.getElementById('root')).render(<ModePickerCard item={{data:{
     await incomplete.page.getByText('일반안이 수락 기준을 빠뜨렸습니다: AC3', { exact: false }).waitFor();
     assert.deepEqual(await incomplete.page.getByRole('button').allInnerTexts(), ['단일개발', '논의로 마침']);
     await incomplete.page.close();
+
+    // The discussion went on: the plans stay readable, only the ways that need them are gone, and the reason is shown.
+    const stale = await open(viewport, { plans: example(), stale: true });
+    await stale.page.getByText('논의가 이어져 실행안을 다시 받아야 합니다. 아래 안은 이전 논의 기준입니다.', { exact: true }).waitFor();
+    assert.deepEqual(await stale.page.getByRole('button').allInnerTexts(), ['단일개발', '논의로 마침']);
+    assert.ok(await stale.page.getByText('병렬개발안 · 3갈래', { exact: false }).first().isVisible());
+    await stale.page.close();
+    // A message the planner still owes is announced instead of dropped.
+    const owed = await open(viewport, { plans: example(), outbox: { id: 'x', prompt: 'p', stage: 'queued', attempts: 0 } });
+    await owed.page.getByText('계획 담당이 응답을 마치면 안내를 한 번 보냅니다.', { exact: true }).waitFor();
+    await owed.page.close();
+    const unknown = await open(viewport, { plans: example(), outbox: { id: 'x', prompt: 'p', stage: 'uncertain', attempts: 2 } });
+    await unknown.page.getByText('계획 담당에게 보낸 안내의 수신을 확인하지 못했습니다. 계획 담당 대화에서 확인하고 직접 이어가세요.', { exact: true }).waitFor();
+    await unknown.page.close();
 
     // After the discussion was ended or a way was chosen the screen keeps the plans and offers nothing.
     for (const [scenario, text] of [[{ plans: example(), closed: true }, '논의로 마쳤습니다.'], [{ plans: example(), mode: 'general' }, '진행 방식을 정했습니다.']]) {

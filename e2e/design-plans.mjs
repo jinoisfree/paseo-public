@@ -32,7 +32,7 @@ const note = extra => `<paseo-workflow>${JSON.stringify({ status: "note", summar
  * wide and a narrow width, and each choice reaches its plan without another plan request. Receipts are what the fake
  * planner model really received.
  */
-export async function designPlansDaemon({ root, control, modelLog, pluginDir, rpc, waitFor, runAgent, agentFile, restart, assert }) {
+export async function designPlansDaemon({ root, control, modelLog, pluginDir, rpc, waitFor, runAgent, agentFile, restart, cli, assert }) {
   const rows = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
   const plannerRequests = from => rows().slice(from).filter(row => row.role === "plan" && row.request);
   const viewOf = async id => (await rpc("workflow.status", {})).workflows.find(w => w.id === id) ?? null;
@@ -132,6 +132,36 @@ export async function designPlansDaemon({ root, control, modelLog, pluginDir, rp
       assert(plannerRequests(from).length === 1, "a plan request followed the choice after the restart");
       await page.close();
       evidence.restart = { workflow: flow.id, version: kept.designPlans.version, plannerRequests: 1 };
+      await rpc("workflow.control", { id: flow.id, action: "pause" });
+    }
+    // The discussion goes on after the plans: both development choices are withdrawn until new plans arrive.
+    {
+      const revised = plans();
+      revised.requirements.goal = "논의 뒤 바뀐 목표";
+      const { planner, flow, from } = await start("stale", [note({ designPlans: plans() }), note({}), note({ designPlans: revised }), note({})]);
+      const page = await browser.page(planner, 390);
+      await checkScreen(page, 390, "stale-before");
+      await cli("send", planner, "요구를 조금 바꾸고 싶다. 더 논의하자");
+      const stale = await waitFor("plans marked out of date", async () => { const v = await viewOf(flow.id); return v?.designPlans?.stale && v; }, 90000);
+      assert(stale.designPlans.labels.general === null && stale.designPlans.labels.parallel === null && stale.designPlans.plans, "the stale plans still offer development");
+      assert(stale.designPlans.issue === "논의가 이어져 실행안을 다시 받아야 합니다", "the reason is not shown");
+      await page.getByText("논의가 이어져 실행안을 다시 받아야 합니다. 아래 안은 이전 논의 기준입니다.", { exact: true }).waitFor();
+      assert(JSON.stringify(await page.getByRole("button").allInnerTexts()) === JSON.stringify(["단일개발", "논의로 마침"]), "development buttons remain on stale plans");
+      await page.screenshot({ path: join(root, "design-plans-stale-390.png"), fullPage: true });
+      const refused = await rpc("workflow.select-mode", { id: flow.id, mode: "parallel" });
+      assert(refused.ok === false, "a stale parallel plan was accepted");
+      const general = await rpc("workflow.select-mode", { id: flow.id, mode: "general" });
+      assert(general.ok === false, "a stale general plan was accepted");
+      assert(!(await viewOf(flow.id)).parallel && (await viewOf(flow.id)).mode === "undecided", "a refused choice changed the task");
+      await cli("send", planner, "정리됐으니 실행안을 다시 내줘");
+      const fresh = await waitFor("new plans restore the choices", async () => { const v = await viewOf(flow.id); return v?.designPlans && !v.designPlans.stale && v.designPlans.plans?.requirements.goal === "논의 뒤 바뀐 목표" && v; }, 90000);
+      assert(fresh.designPlans.labels.parallel === "병렬개발로 진행 · 3갈래", "the choices did not return");
+      await page.getByRole("button", { name: "병렬개발로 진행 · 3갈래", exact: true }).waitFor();
+      await page.getByRole("button", { name: "병렬개발로 진행 · 3갈래", exact: true }).click();
+      const chosen = await waitFor("parallel plan after new plans", async () => { const v = await viewOf(flow.id); return v?.heldApproval && v.parallel?.plan && v; }, 60000);
+      assert(chosen.parallel.plan.branches.length === 3, "the new plans did not carry over");
+      await page.close();
+      evidence.stale = { workflow: flow.id, plannerRequests: plannerRequests(from).length, refused: [refused.ok, general.ok] };
       await rpc("workflow.control", { id: flow.id, action: "pause" });
     }
     // An incomplete plan: one repair request, then only the reason and the paths that need no finished plan.
