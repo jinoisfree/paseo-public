@@ -30,7 +30,7 @@ const textOf = (content) =>
     : (content ?? []).map((block) => block.text ?? "").filter(Boolean).join(" ");
 
 // OpenAI Responses API, as Codex calls it through a custom model provider.
-function responses(parsed, res) {
+async function responses(parsed, res) {
   const settings = control();
   const { mode = "text" } = settings;
   let command = settings.command ?? "";
@@ -64,10 +64,22 @@ function responses(parsed, res) {
       system: instructions.length,
       instructions: instructions.slice(0, 200000),
       last: textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content).slice(-2000),
+      ...(settings.followUpLog && tools.length ? { request: textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content).slice(0, 40000) } : {}),
       toolResult: toolOutput ? JSON.stringify(toolOutput.output).slice(0, 4000) : undefined,
       callsTool,
     }) + "\n",
   );
+  // Same hold as the Messages API branch, for conversations served through Codex.
+  if (settings.followUpGate && tools.length) {
+    const full = textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content);
+    const kind = /후속 계획을 읽기 전용으로 검증하세요/.test(full) ? "review"
+      : /후속 계획 검증 결과를/.test(full) ? (full.includes('"verdict":"BLOCKED"') ? "revise" : "record") : "";
+    if (kind && kind === settings.followUpGate.on) {
+      const deadline = Date.now() + 170000;
+      while (!existsSync(settings.followUpGate.file) && Date.now() < deadline && !res.destroyed)
+        await new Promise(resolve => setTimeout(resolve, 25));
+    }
+  }
   if (settings.quotaPrompt && textOf(lastUser?.content).includes(settings.quotaPrompt)) {
     res.writeHead(400, { "content-type": "application/json" });
     return res.end(JSON.stringify({ error: { code: "insufficient_quota", message: "You've hit your usage limit." } }));
@@ -121,7 +133,7 @@ createServer((req, res) => {
       res.writeHead(status, { "content-type": "application/json", ...headers });
       res.end(JSON.stringify(value));
     };
-    if (req.url.startsWith("/v1/responses")) return responses(parsed, res);
+    if (req.url.startsWith("/v1/responses")) return await responses(parsed, res);
     if (!req.url.startsWith("/v1/messages")) return json(404, { error: "fixture" });
     if (req.url.includes("count_tokens")) return json(200, { input_tokens: 10 });
     const settings = control();
@@ -237,10 +249,22 @@ createServer((req, res) => {
         system: system.length,
         role,
         last: last.slice(-2000),
+        // The whole request, for scenarios that must count what a conversation really received.
+        ...(settings.followUpLog && (parsed.tools ?? []).length ? { request: last.slice(0, 40000) } : {}),
         toolResult: toolResult ? JSON.stringify(toolResult.content).slice(0, 4000) : undefined,
         callsTool,
       }) + "\n",
     );
+    // Hold one kind of follow-up request in flight until the scenario releases it by creating a file.
+    if (settings.followUpGate && (parsed.tools ?? []).length) {
+      const kind = /후속 계획을 읽기 전용으로 검증하세요/.test(last) ? "review"
+        : /후속 계획 검증 결과를/.test(last) ? (last.includes('"verdict":"BLOCKED"') ? "revise" : "record") : "";
+      if (kind && kind === settings.followUpGate.on) {
+        const deadline = Date.now() + 170000;
+        while (!existsSync(settings.followUpGate.file) && Date.now() < deadline && !res.destroyed)
+          await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
     if ((settings.failRole === role && (parsed.tools ?? []).length) ||
         (settings.quotaPrompt && last.includes(settings.quotaPrompt))) {
       // Non-retryable at the SDK boundary: the workflow must own the later retry.

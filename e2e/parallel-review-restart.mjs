@@ -90,7 +90,7 @@ export async function parallelReviewRestart({
         await button("병렬개발").click();
         const flow = await waitFor("review restart held plan",async()=> (await rpc("workflow.status",{})).workflows
           .find(row=>row.planAgentId===planner&&row.heldApproval));
-        const file = join(home,"role-workflow","parallel-v2",flow.id+".json");
+        const file = join(home,"role-workflow","parallel-v3",flow.id+".json");
         const {providers} = await rpc("workflow.review-options",{id:flow.id});
         const reviewer = providers.find(p=>p.provider==="claude"&&!p.reason)?.models.find(m=>!m.reason);
         const model = (await rpc("workflow.models",{provider:"claude"})).models.find(m=>m.isDefault);

@@ -19,6 +19,7 @@ import { createPaseoApi } from "@getpaseo/client";
 import { parallelBrowser } from "./parallel-browser.mjs";
 import { parallelRollout } from "./parallel-rollout.mjs";
 import { parallelReviewRestart } from "./parallel-review-restart.mjs";
+import { followUpReview } from "./follow-up.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, "../plugin/role-workflow");
@@ -28,6 +29,7 @@ const paseo = option("--paseo") ?? "/Applications/Paseo.app/Contents/Resources/b
 const keep = argv.includes("--keep");
 const rolloutCut = option("--parallel-rollout");
 const reviewRestart = argv.includes("--parallel-review-restart");
+const followUpOnly = argv.includes("--follow-up");
 
 const root = await mkdtemp(join(tmpdir(), "rw-e2e-"));
 const home = join(root, "home");
@@ -197,6 +199,8 @@ async function step(name, fn) {
   if (!rolloutCut && /official old updater rollback/.test(name)) return;
   if (reviewRestart && !/plugin installs|parallel review checkpoint/.test(name)) return;
   if (!reviewRestart && /parallel review checkpoint/.test(name)) return;
+  if (followUpOnly && !/plugin installs|follow-up review/.test(name)) return;
+  if (!followUpOnly && /follow-up review/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|airport C26|contract 8 parallel|the plugin logged/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
   const started = Date.now();
@@ -253,6 +257,15 @@ try {
         await startDaemon(extraPath);
       },
     });
+  });
+  await step("follow-up review round trip and previous-build rollback in the isolated daemon", async () => {
+    const git = await run("/usr/bin/which", ["git"]);
+    assert(git.code === 0, git.stderr);
+    const evidence = await followUpReview({
+      root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
+      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording").split(","),
+    });
+    writeFileSync(join(root, "follow-up-evidence.json"), JSON.stringify(evidence, null, 2));
   });
   await step("parallel review checkpoint recovery across four review and three branch daemon restarts", async () => {
     await parallelReviewRestart({
@@ -337,7 +350,7 @@ try {
       const thinking = model.thinkingOptions.find(o => o.isDefault)?.id ?? model.thinkingOptions[0]?.id ?? "";
       await rpc("workflow.select-plan-review", {id:flow.id,holdId:flow.heldApproval.id,enabled:false});
       const selected = await rpc("workflow.select-executor", { id: flow.id, provider: "claude", model: model.id, thinking, holdId: flow.heldApproval?.id });
-      assert(flow.contract === 8 && flow.heldApproval?.id > 0, "fresh flow did not hold a contract8 plan");
+      assert(flow.contract === 9 && flow.heldApproval?.id > 0, "fresh flow did not hold a contract9 plan");
       assert(selected.ok, selected.detail);
       flow = await waitFor("shared executor tab", async () => state().workflows.find(w => w.id === flow.id && w.execute?.workspaceId), 60_000);
       assert(flow.isolation === "shared", `isolation ${flow.isolation}`);
@@ -751,7 +764,7 @@ try {
     try {
       const planner = await runAgent("브레인스토밍");
       let flow = await waitFor("brainstorm flag", async () => state().workflows.find(w => w.plan?.id === planner && w.brainstorm));
-      assert(flow.contract === 8 && flow.mode === "undecided", "brainstorm changed the persisted mode");
+      assert(flow.contract === 9 && flow.mode === "undecided", "brainstorm changed the persisted mode");
       await rpc("workflow.status", {});
       const api = createPaseoApi(client);
       const timeline = async () => (await api.agents.ref(planner).timeline.refetch({ direction: "tail", limit: 200 })).entries.map(e => e.item);
@@ -1079,7 +1092,7 @@ try {
         try {
           await page.getByRole("button",{name:"병렬개발",exact:true}).click();
           const flow = await waitFor("plan from mode click",async()=>{const w=await view();return w?.heldApproval&&w;});
-          const runtime = () => JSON.parse(readFileSync(join(home,"role-workflow","parallel-v2",flow.id+".json"),"utf8"));
+          const runtime = () => JSON.parse(readFileSync(join(home,"role-workflow","parallel-v3",flow.id+".json"),"utf8"));
           const options = (await rpc("workflow.models",{provider:"claude"})).models.filter(m=>m.isSelectable!==false);
           const x = options.find(m=>m.isDefault) ?? options[0], y = options.find(m=>m.id!==x.id);
           assert(y,"two selectable fixture model settings required");
@@ -1218,7 +1231,7 @@ try {
         .filter(row=>row.kind==="parallel-first"&&row.version===next.parallel.planVersion);
       const delivered=await waitFor("successor's four first receipts",()=>receipts().length>=4&&receipts(),60000);
       assert(delivered.map(row=>row.branch).sort().join("")==="ABCD","wrong successor receipts");
-      const readFamily=id=>JSON.parse(readFileSync(join(home,"role-workflow","parallel-v2",id+".json"),"utf8"));
+      const readFamily=id=>JSON.parse(readFileSync(join(home,"role-workflow","parallel-v3",id+".json"),"utf8"));
       const family=readFamily(next.id);
       assert(readFamily(source.id).children.length===0&&readFamily(source.id).parent.parallel.successor.id===next.id,
         "source started or created another successor");
@@ -1273,7 +1286,7 @@ try {
         candidate:flow.parallel.displayCandidate,
         count:3,selections:{A:selected,B:selected,C:selected},common:true,start:true});
       assert(started.ok,started.detail);
-      const runtime=()=>JSON.parse(readFileSync(join(home,"role-workflow","parallel-v2",flow.id+".json"),"utf8"));
+      const runtime=()=>JSON.parse(readFileSync(join(home,"role-workflow","parallel-v3",flow.id+".json"),"utf8"));
       const sent=await waitFor("three sent branches",async()=>{
         const children=runtime().children;
         return children.length===3 && children.every(w=>w.pending?.stage==="sent") && children;

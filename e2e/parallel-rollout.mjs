@@ -32,7 +32,7 @@ import json, os, pathlib, sys, time
 binary = ${JSON.stringify(git)}
 args = sys.argv[1:]
 waiting = pathlib.Path(${JSON.stringify(waiting)})
-states = pathlib.Path(${JSON.stringify(workflowDir)}) / 'parallel-v2'
+states = pathlib.Path(${JSON.stringify(workflowDir)}) / 'parallel-v3'
 cut = ${JSON.stringify(cut)}
 should_wait = False
 if not waiting.exists():
@@ -130,7 +130,7 @@ export async function parallelRollout({
     await page.getByRole("button",{name:"병렬개발",exact:true}).click();
     const view = async () => (await rpc("workflow.status",{})).workflows.find(row=>row.planAgentId===planner);
     const flow = await waitFor("rollout held plan",async()=>{const row=await view();return row?.heldApproval&&row;});
-    const file = join(stateDir,"parallel-v2",flow.id+".json");
+    const file = join(stateDir,"parallel-v3",flow.id+".json");
     const runtime = () => read(file);
     const model = (await rpc("workflow.models",{provider:"claude"})).models.find(row=>row.isDefault);
     const firstBranch = page.getByTestId("parallel-branch-A");
