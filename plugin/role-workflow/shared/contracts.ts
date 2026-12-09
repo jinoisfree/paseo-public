@@ -2,6 +2,7 @@ import { branchViewSchema, parallelChoiceSchema, parallelStateSchema } from "./p
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
 import { followUpViewSchema } from "./follow-up";
 import { designPlansViewSchema } from "./design-plans";
+import { outcomeSchema } from "./parallel-outcome";
 import { executorSelectionSchema } from "./executor-selection";
 import { planConflictSchema } from "./plan-disposition";
 import { generalAgentSchema } from "./general-agent";
@@ -95,6 +96,8 @@ export const archiveFinished = defineRpc({
 });
 export const workflowViewSchema = z.object({
   branches: z.array(branchViewSchema).optional(),
+  /** Contract 9 parallel tasks: what the task has come to, read by every card, notification and the push approval. */
+  outcome: outcomeSchema.optional(),
   parallel: parallelStateSchema.nullable().optional(),
   contract: z.number().int().default(1),
   selection: executorSelectionSchema.nullable().default(null),

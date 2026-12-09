@@ -16,7 +16,15 @@ export const transientPauseSchema = z.object({
   nextCheckAt: z.number(),
   firstAt: z.number(),
   kind: z.enum(["turn", "error"]),
+  /**
+   * The login the conversation's provider needs. The retry waits for the credentials to change, which only the user can
+   * cause at the operating system's login window; `fingerprint` is what they were when the turn failed (null when the
+   * host cannot observe them, and the retry then follows the saved schedule).
+   */
+  auth: z.object({ provider: z.string(), fingerprint: z.string().nullable() }).optional(),
 });
+/** How often a waiting login is looked at. Reading one credentials file is cheap, so this is short. */
+export const AUTH_POLL_MS = 5_000;
 export function transientFailure(text: string, code?: string): boolean {
   if (permanentFailure(text, code)) return false;
   if (usageLimit("codex", text, code) || usageLimit("claude", text, code)) return false;

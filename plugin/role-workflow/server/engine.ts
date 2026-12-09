@@ -7,6 +7,7 @@ import { removeBranchWorktree, git } from "./git";
 import { preserveEvidence } from "./worktree-cleanup";
 import { branchIdSchema, parallelPlanSchema, parallelStateSchema, parallelChoiceSchema } from "../shared/parallel-plan";
 import { checkResplit, delegationOf } from "../shared/parallel-delegation";
+import { parallelOutcome, type ParallelOutcome } from "../shared/parallel-outcome";
 import { addBranchWorktree, branchLocation, plannerSnapshot, plannerViolation, parallelRefs, commitViolation, registeredWorktrees } from "./parallel-git";
 import { canonicalDecision, decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
@@ -167,6 +168,10 @@ const workflowSchema = z.object({
   completeRepairs: z.number().int().nonnegative().default(0),
   verdict: verdictRecordSchema.nullable().default(null),
   verdictIssue: z.string().default(""),
+  /** The final report's summary, kept so the result card, the notification and the push approval show the same words. Contract 9 parallel only. */
+  finalSummary: z.string().optional(),
+  /** Every notification the host dispatched for this task, by what it was about; one result is one entry, and a repeat is not sent. */
+  notices: z.array(z.object({ kind: z.string(), key: z.string(), at: z.string() })).max(30).optional(),
   projectId: z.string(),
   cwd: z.string(),
   title: z.string(),
@@ -506,6 +511,8 @@ export interface WorkflowPort {
   models?(provider: "codex" | "claude", cwd: string): Promise<readonly ExecutorModel[]>;
   syncProjectTitles?(): Promise<void>;
   quotaAccount(provider: string): Promise<string | null>;
+  /** A digest of the provider's stored login, or null when it cannot be observed; a change means the user logged in. */
+  authFingerprint?(provider: string): Promise<string | null>;
   quotaAvailable(provider: string): Promise<boolean | null>;
   archiveInspection(workspaceIds: readonly string[]): Promise<ArchiveInspection>;
 
@@ -795,6 +802,7 @@ export class WorkflowEngine {
     queuePushReview: (w) => this.queuePushReview(w),
     quiet: (snapshot) => this.quiet(snapshot),
     busyWriter: (w) => this.busyWriter(w),
+    outcome: async (w) => this.outcomeOf(w, await this.db()),
   });
   private readonly executorChoice = new ExecutorChoice({
     port: () => this.port,
@@ -1173,9 +1181,26 @@ export class WorkflowEngine {
     }
     return marked;
   }
+  /** What a parallel task came to; the cards, the notification and the push approval all read this. Null outside contract 9. */
+  private outcomeOf(w: Workflow, db: Database): ParallelOutcome | null {
+    const p = w.parallel;
+    if (!p?.execution || !p.plan || w.contract < 9) return null;
+    const run = p.execution;
+    const branches = p.plan.branches.map(({ id, dependsOn }) => {
+      const state = run.branches[id], child = db.workflows.find(row => row.id === state.childId);
+      const launch = state.launch;
+      return { id, dependsOn, status: state.status, received: !!child && !!launch && !(child.pending?.id === launch.deliveryId && child.pending.stage !== "sent"),
+        repairs: state.repairs ?? 0, login: child?.status === "paused" ? child.transientPause?.auth?.provider ?? null : null, childStatus: child?.status ?? null,
+        tip: state.acceptedSha ?? state.tip, worktree: child?.worktree?.path ?? launch?.path ?? "", ...(state.incomplete ? { incomplete: state.incomplete } : {}) };
+    });
+    return parallelOutcome({ status: w.status, detail: w.detail, required: p.plan.requiredChecks, branches, verification: w.verification, pushTargets: w.pushTargets,
+      verdictIssue: w.verdictIssue, verdictCondition: w.verdict?.condition ?? "", integrationWorktree: w.worktree?.path ?? "", summary: w.finalSummary ?? "",
+      stopped: ["needs_input", "paused", "error"].includes(w.status) });
+  }
   private async save() {
     const db = await this.db();
     const events: NotificationEvent[] = [];
+    const ledger: [Workflow, number][] = [];
     const marked: [Workflow, Workflow["notifiedStatus"]][] = [];
     const markedWaits = this.markWriterWaits(db, events);
     for (const w of db.workflows) {
@@ -1191,11 +1216,28 @@ export class WorkflowEngine {
         !(w.quotaPause?.attempts || w.transientPause?.attempts)
       )
         kind = "stopped";
-      else if (w.status === "completed" && w.cycles >= 1 && db.settings.notifyCompleted)
+      else if (w.status === "completed" && (w.cycles >= 1 || (w.contract >= 9 && !!w.parallel?.execution)) && db.settings.notifyCompleted)
         kind = "completed";
       const member = w.plan ?? w.execute;
       const queuedReview = w.parentId && w.branchId && db.workflows.find(p=>p.id===w.parentId)?.parallel?.execution?.branches[w.branchId]?.status === "review";
-      if (kind && member && automates(w) && !(queuedReview && w.status === "needs_input"))
+      let key = "";
+      if (kind && w.contract >= 9) {
+        // One result for a parallel task, from the one judgement: a branch never reports on its own, and a task that is not
+        // finished and verified is never announced as complete. The same result is not announced twice, even after a restart.
+        const parent = w.parentId ? db.workflows.find(p => p.id === w.parentId) : null;
+        const outcome = this.outcomeOf(parent ?? w, db);
+        if (parent && outcome) kind = kind === "completed" || outcome.progress.failed.includes(w.branchId ?? "") ? null : kind;
+        else if (outcome) {
+          if (kind === "completed" && outcome.state !== "completed") kind = "stopped";
+          key = `${kind}:${outcome.result?.commit ?? outcome.incomplete?.cause ?? w.detail}`.slice(0, 300);
+          if (w.notices?.some(row => row.key === key)) kind = null;
+        }
+      }
+      if (kind && member && automates(w) && !(queuedReview && w.status === "needs_input")) {
+        if (w.contract >= 9 && w.parallel?.execution) {
+          ledger.push([w, w.notices?.length ?? 0]);
+          w.notices = [...(w.notices ?? []), { kind, key, at: new Date().toISOString() }].slice(-30);
+        }
         events.push({
           kind,
           title: `${kind === "stopped" ? "작업 중단" : "작업 완료"} · ${w.title}${w.branchId ? " · 갈래 " + w.branchId : ""}`,
@@ -1203,6 +1245,7 @@ export class WorkflowEngine {
           agentId: member.id,
           workspaceId: member.workspaceId ?? "",
         });
+      }
     }
     // Contract 5 offers the picker as soon as the flow is federated, not after the plan.
     const pickers = db.workflows.filter(
@@ -1293,6 +1336,7 @@ export class WorkflowEngine {
       } catch (error) {
         // Unsent notifications stay pending for the next successful save.
         for (const [w, previous] of marked) w.notifiedStatus = previous;
+        for (const [w, length] of ledger) w.notices = w.notices?.slice(0, length);
         for (const w of pickers) w.pickerPosted = false;
         markedWaits.forEach(([w, previous]) => {
           w.notifiedWriterWait = previous;
@@ -1931,11 +1975,90 @@ export class WorkflowEngine {
     const observed = await this.inspectBranch(parent, id, d.pushTargets?.[0]?.commit);
     if (d.pushTargets?.some((target) => target.commit !== observed.tip))
       observed.issue = "보고한 커밋과 갈래 tip이 다릅니다.";
+    // From contract 9 a branch that reports failing checks is sent back to its own executor first, inside its rounds.
+    const failing = parent.contract >= 9 ? (d.verification ?? []).filter(v => v.exitCode !== null && v.exitCode !== 0) : [];
+    if (failing.length) {
+      await this.repairBranch(parent, child, id, observed.tip, failing, report);
+      return;
+    }
     Object.assign(state, observed, { status: "review" });
     child.status = "needs_input";
     child.lastResult = report;
     run.reviewQueue.push(id);
     await this.nextBranchReview(parent);
+  }
+
+  /**
+   * A branch reported failing build or test checks. The cause is the executor's to find: the same conversation gets the failing
+   * commands and logs and is asked to fix them and run the failed and affected checks again. Rounds are limited by the
+   * configured round limit; a failure that comes back unchanged is investigated differently on each round, and when the rounds
+   * are spent the branch is left unfinished with what was tried and kept, while the independent branches go on.
+   */
+  private async repairBranch(parent: Workflow, child: Workflow, id: string, tip: string,
+    failing: { command: string; exitCode: number | null; logPath: string }[], report: string) {
+    const run = parent.parallel!.execution!, state = run.branches[id];
+    const limit = (await this.settings()).maxCycles;
+    const key = createHash("sha256").update(JSON.stringify([tip, failing.map(row => [row.command, row.exitCode])])).digest("hex");
+    state.stalled = key === state.failureKey ? (state.stalled ?? 0) + 1 : 0;
+    state.failureKey = key;
+    state.tip = tip;
+    const rounds = state.repairs ?? 0;
+    if (rounds >= limit) {
+      const commands = failing.map(row => row.command).join(", ");
+      state.status = "failed";
+      state.incomplete = {
+        cause: `검사 ${commands}가 보완 ${rounds}회 뒤에도 통과하지 않았습니다${state.stalled ? "(같은 실패가 반복됨)" : ""}`,
+        attempts: rounds,
+        preserved: [child.worktree?.path ?? "", `${id} 마지막 커밋 ${tip}`, path.join(run.docs, "impl-report-" + id + ".md")].filter(Boolean),
+        resume: `원인을 해결한 뒤 갈래 ${id}의 '다시 시도'를 누르거나 계획 담당에게 보완 계획을 요청하세요`,
+        at: new Date().toISOString(),
+      };
+      child.status = "paused";
+      child.pending = null;
+      child.asker = null;
+      child.lastResult = report;
+      this.touch(child, `미완료: ${state.incomplete.cause}`);
+      this.touch(parent, `갈래 ${id}를 끝내지 못했습니다: ${state.incomplete.cause}. 다른 갈래를 마무리합니다.`);
+      await this.save();
+      await this.settleParallel(parent);
+      return;
+    }
+    state.repairs = rounds + 1;
+    state.status = "running";
+    state.issue = "";
+    child.status = "active";
+    child.lastResult = report;
+    const lines = failing.map(row => `- ${row.command} → 종료 ${row.exitCode} (로그: ${row.logPath})`).join("\n");
+    this.queue(child, "execute", [
+      `갈래 ${id}의 검사가 통과하지 않았습니다(보완 ${state.repairs}/${limit}회).`, lines,
+      state.stalled
+        ? "같은 실패가 지난 시도 뒤에도 반복됩니다. 로그를 처음부터 다시 읽어 원인을 새로 좁히고, 지금까지와 다른 접근으로 고치세요."
+        : "로그로 원인을 좁혀 코드를 수정하세요.",
+      "실패한 검사와 영향받는 검사를 다시 실행한 뒤 결과를 verification과 함께 result로 보고하세요. 승인된 소유 경로 밖은 바꾸지 않습니다.",
+    ].join("\n"), "execute", true);
+    this.touch(parent, `갈래 ${id} 검사 실패: 같은 담당에게 보완을 보냈습니다(${state.repairs}/${limit}회).`);
+    await this.save();
+    await this.advance(child);
+  }
+  /**
+   * A branch was left unfinished and nothing else can move: every other branch is accepted or waits behind the failed one. The
+   * task is reported as unfinished with the causes, and nothing more is sent; it is never marked complete.
+   */
+  private async settleParallel(parent: Workflow) {
+    const run = parent.parallel?.execution;
+    if (!run || parent.contract < 9 || parent.status !== "active" || parent.pending || run.reviewing || run.reviewQueue.length) return;
+    const states = parent.parallel!.plan!.branches.map(b => ({ b, state: run.branches[b.id] }));
+    if (!states.some(row => row.state.status === "failed")) return;
+    const dead = (id: string): boolean => {
+      const parentId = parent.parallel!.plan!.branches.find(b => b.id === id)!.dependsOn[0];
+      return !!parentId && (run.branches[parentId].status === "failed" || dead(parentId));
+    };
+    if (states.some(({ b, state }) => state.status === "running" || state.status === "review" || (state.status === "queued" && !dead(b.id)))) return;
+    const causes = states.filter(row => row.state.incomplete).map(row => `${row.b.id}: ${row.state.incomplete!.cause}`);
+    parent.status = "needs_input";
+    parent.asker = "plan";
+    this.touch(parent, `미완료: ${causes.join(" / ")}. 보존한 작업과 다시 시도하는 방법을 결과 화면에서 확인하세요.`);
+    await this.save();
   }
 
   private async nextBranchReview(parent: Workflow) {
@@ -2068,6 +2191,7 @@ export class WorkflowEngine {
       return;
     }
     await this.nextBranchReview(w);
+    await this.settleParallel(w);
   }
 
   selectParallel(choice: z.infer<typeof parallelChoiceSchema>) {
@@ -2342,6 +2466,20 @@ export class WorkflowEngine {
       return { ok: state.issue === "", detail: parent.detail };
     }
     if (!w) return { ok: false, detail: "연결된 갈래를 찾을 수 없습니다." };
+    if (state?.incomplete) {
+      // The user fixed the cause: a new round of repairs starts from what was kept, and the task is open again.
+      const id = branchId!;
+      delete state.incomplete;
+      state.repairs = 0; state.stalled = 0; delete state.failureKey;
+      state.status = "running"; state.issue = "";
+      w.status = "active"; w.pending = null;
+      parent.status = "active"; parent.asker = null;
+      this.queue(w, "execute", `갈래 ${id}를 다시 시도합니다. 마지막 실패와 보존된 작업을 확인하고 이어서 수정한 뒤 검사를 다시 실행해 result로 보고하세요.`, "execute", true);
+      this.touch(parent, `갈래 ${id}를 다시 시도합니다.`);
+      await this.save();
+      await this.advance(w);
+      return { ok: true, detail: parent.detail };
+    }
     const pending = w.pending, member = pending ? w[pending.role] : null;
     if (state?.launch && pending?.id === state.launch.deliveryId && pending.stage === "queued" && w.worktree) {
       try {
@@ -2805,14 +2943,18 @@ export class WorkflowEngine {
           const child=db.workflows.find(row=>row.id===b.childId);
           const position=run.reviewQueue.indexOf(id);
           const recovery = child?.pending?.stage === "sending" ? "lookup" as const :
+            b.incomplete ? "retry" as const :
             b.status === "failed" || child?.pending?.stage === "queued" && child.status === "error" ? "placement" as const : undefined;
+          const login = child?.status === "paused" ? child.transientPause?.auth?.provider : undefined;
           return {id, executor:child?.execute?.config.provider ?? [w.parallel?.selections?.[id]?.provider,w.parallel?.selections?.[id]?.model].filter(Boolean).join("/"),
             status:b.status==="running" && child?.status!=="active" ? child?.status ?? b.status : b.status,
             worktree:child?.worktree?.path ?? b.launch?.path ?? "",
             reviewPosition:run.reviewing===id?0:position<0?null:position+1,
             issue:b.issue || (child && child.status !== "active" ? child.detail : ""),
-            agentId:child?.execute?.workspaceId ? child.execute.id : undefined,recovery};
+            agentId:child?.execute?.workspaceId ? child.execute.id : undefined,recovery,
+            ...(login ? {login} : {}), ...(b.repairs ? {repairs:b.repairs} : {})};
         })} : {}),
+        ...(() => { const outcome = this.outcomeOf(w, db); return outcome ? { outcome } : {}; })(),
         ...(w.contract >= 8 ? { parallel: w.parallel ?? null } : {}),
         brainstorm: w.brainstorm,
         firstPlan: this.firstPlan(w),
@@ -4949,6 +5091,7 @@ export class WorkflowEngine {
       if (w.parallel?.execution && w.status === "active") {
         await this.launchReadyBranches(w);
         await this.nextBranchReview(w);
+        await this.settleParallel(w);
       }
       await this.planReviewGate.followUpStep(w);
       await this.recover(w);
@@ -6104,6 +6247,7 @@ export class WorkflowEngine {
   private async complete(w: Workflow, d: Decision, role: Role) {
     if (automates(w) && w.contract >= 2 && role === "plan") {
       const run = w.parallel?.execution;
+      if (run && w.contract >= 9) w.finalSummary = d.summary.slice(0, 2000);
       let problem = run ? await integrationProblem(w,d.pushTargets ?? [],this.probe) : null;
       if (run && !problem && (w.invalidTargets || pushReviewKey(w.pushTargets) !== pushReviewKey(await resolvedPushTargets(this.probe,w.cwd,d.pushTargets!))))
         problem ??= "통합 푸시 대상 확인 필요";

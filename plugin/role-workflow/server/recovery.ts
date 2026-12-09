@@ -1,9 +1,9 @@
 import type { Settings } from "../shared/contracts";
 import { capabilities } from "../shared/capabilities";
 import type { Workflow, WorkflowPort } from "./engine";
-import { recordQuotaFailure, usageLimit, quotaDelay, quotaCheckDue } from "./quota";
+import { recordQuotaFailure, usageLimit, quotaDelay, quotaCheckDue, authFailure } from "./quota";
 import { isFinished } from "./archive";
-import { transientFailure, transientDelay } from "./transient";
+import { transientFailure, transientDelay, AUTH_POLL_MS } from "./transient";
 
 /** Legacy sent/sending entries were charged at their durable send boundary. */
 export function pendingCharged(pending: NonNullable<Workflow["pending"]>): boolean {
@@ -24,7 +24,7 @@ type Role = "plan" | "execute" | "reviewer";
 
 /** What usage-limit and transient-error recovery needs from the engine. */
 export interface RecoveryHost {
-  port(): Pick<WorkflowPort, "quotaAccount" | "inspect">;
+  port(): Pick<WorkflowPort, "quotaAccount" | "inspect" | "authFingerprint">;
   now(): number;
   settings(): Promise<Settings>;
   touch(w: Workflow, detail: string): void;
@@ -160,10 +160,15 @@ export class Recovery {
   async recordTransient(w: Workflow, role: Role, failure: string, kind: "turn" | "error", failureCode?: string, failedPending: Workflow["pending"] = w.pending) {
     const previous = w.transientPause;
     if (w.status !== "active") return;
-    if (!transientFailure(failure, failureCode)) {
+    // From contract 9 a missing or rejected login is something to wait for, not a reason to stop: only the branch whose
+    // conversation needs it waits, and it continues from where it stopped once the credentials change.
+    const provider = w[role]?.config.provider.split("/")[0] ?? "";
+    const login = w.contract >= 9 && authFailure(failure, failureCode) && (provider === "codex" || provider === "claude");
+    if (!login && !transientFailure(failure, failureCode)) {
       if (kind === "turn") w.transientPause = null;
       return;
     }
+    const auth = login ? { provider, fingerprint: await this.host.port().authFingerprint?.(provider).catch(() => null) ?? null } : undefined;
     const request = instruction(failedPending?.role === role ? failedPending : null);
     const same = previous?.role === role && previous.phase === w.phase && previous.sourcePendingId === request.sourcePendingId;
     const attempts = same ? previous.attempts : 0;
@@ -177,7 +182,8 @@ export class Recovery {
       attempts,
       checksFailed: 0,
       firstAt: same ? previous.firstAt : this.host.now(),
-      nextCheckAt: this.host.now() + transientDelay(attempts),
+      nextCheckAt: this.host.now() + (auth?.fingerprint ? AUTH_POLL_MS : transientDelay(attempts)),
+      ...(auth ? { auth } : {}),
     };
     if ((await this.transientBlock(w)) === "permanent") w.transientPause = null;
     else {
@@ -189,6 +195,11 @@ export class Recovery {
     const record = w.transientPause;
     if (!record) {
       if (transientFailure(failure)) this.stopTransient(w, failure);
+      return;
+    }
+    if (record.auth) {
+      const detail = `로그인이 필요합니다(${record.auth.provider}): ${record.failure.slice(0, 160)} · 이 갈래와 이어받을 갈래만 기다립니다. 운영체제의 인증 창에서 로그인하면 사용자 입력 없이 중단한 지점부터 이어갑니다.`;
+      if (w.detail !== detail) this.host.touch(w, detail);
       return;
     }
     const detail = `일시 오류로 중단: ${record.failure} · 재시도 ${record.attempts}회 · 최근 확인 ${record.lastCheckedAt === null ? "아직 없음" : new Date(record.lastCheckedAt).toISOString()} · ${record.checksFailed ? "사전 확인 대기 · " : ""}다음 시도 ${new Date(record.nextCheckAt).toISOString()}`;
@@ -204,6 +215,16 @@ export class Recovery {
     const block = await this.transientBlock(w);
     if (block === "permanent") { this.stopTransient(w, record.failure); return; }
     if (this.host.now() < record.nextCheckAt) return;
+    if (record.auth?.fingerprint) {
+      // The login comes back when the credentials change; until then nothing is sent and no attempt is spent.
+      const now = await this.host.port().authFingerprint?.(record.auth.provider).catch(() => null) ?? null;
+      if (now === record.auth.fingerprint) {
+        record.nextCheckAt = this.host.now() + AUTH_POLL_MS;
+        this.describeTransient(w);
+        return;
+      }
+      record.auth.fingerprint = now;
+    }
     const status = w.status;
     record.lastCheckedAt = this.host.now();
     record.nextCheckAt = this.host.now() + transientDelay(record.attempts);

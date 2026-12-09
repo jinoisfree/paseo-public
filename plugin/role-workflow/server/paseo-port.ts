@@ -458,6 +458,9 @@ export function createPort(
   return {
     syncProjectTitles: createProjectTitleSync(getApi),
     federationAvailability: (cwd) => federationAvailability(getApi(), cwd),
+    async authFingerprint(provider) {
+      return authFingerprint(provider);
+    },
     async quotaAccount(provider) {
       return quotaAccount(provider);
     },
@@ -895,6 +898,31 @@ export async function quotaAccount(
   const file = path.join(codexHome, "auth.json");
   try {
     return (await lstat(file)).isSymbolicLink() ? await realpath(file) : null;
+  } catch {
+    return null;
+  }
+}
+/**
+ * A digest of the provider's stored login, so that a login at the operating system's window is observed as a change. The
+ * credentials' own contents are read only to be hashed. Unknown (no file, a keychain, a failed read) is null, never a change.
+ */
+export async function authFingerprint(provider: string, home = paseoHome()): Promise<string | null> {
+  if (provider !== "codex" && provider !== "claude") return null;
+  let directory = provider === "codex" ? path.join(home, "codex-home") : path.join(process.env.HOME ?? "", ".claude");
+  try {
+    const config = JSON.parse(await readFile(path.join(home, "config.json"), "utf8"));
+    const env = config?.agents?.providers?.[provider]?.env ?? {};
+    const configured = provider === "codex" ? env.CODEX_HOME : env.CLAUDE_CONFIG_DIR;
+    if (configured !== undefined) {
+      if (typeof configured !== "string" || !path.isAbsolute(configured)) return null;
+      directory = configured;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return null;
+  }
+  try {
+    const file = path.join(directory, provider === "codex" ? "auth.json" : ".credentials.json");
+    return createHash("sha256").update(await readFile(file)).digest("hex");
   } catch {
     return null;
   }

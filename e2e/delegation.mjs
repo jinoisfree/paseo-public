@@ -158,8 +158,20 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       await again.screenshot({ path: join(root, `delegation-${label}-reopened.png`), fullPage: true });
       await again.close();
       assert(mutating().length === pressCalls, "reopening the screen caused an action");
-      evidence[label] = { workflow: ctx.flow.id, head, checks: finished.verification.map(v => [v.command, v.exitCode]), files: expectedFiles, receipts: receipts.map(r => r.branch),
-        mutatingCalls: mutating(), generation: saved.generation, screenShowsHead: shown.includes(head.slice(0, 7)), screenText: shown.slice(0, 600) };
+      // The reopened screen shows the result and it is the independent evidence read earlier: the final commit, where the
+      // result is, and every required check with its own exit code; the one result was announced once.
+      assert(shown.includes(head), "the reopened screen does not show the final commit " + head);
+      assert(shown.includes(integrated), "the reopened screen does not show where the result is: " + integrated);
+      for (const [index, check] of CHECKS.entries()) {
+        const code = Number(readFileSync(join(runDir, `check-${check.id}.exit`), "utf8").trim());
+        assert(shown.includes(`검사 ${check.id}`) && shown.includes(check.command) && shown.includes(`종료 ${code}`) && finished.verification[index].exitCode === code,
+          "the reopened screen does not show check " + check.id + " with its exit code");
+      }
+      assert(shown.includes("완료: 필수 검사를 모두 통과했습니다."), "the reopened screen does not show a finished task");
+      const notices = ctx.runtime().parent.notices ?? [];
+      assert(notices.length === 1 && notices[0].kind === "completed" && notices[0].key === "completed:" + head, "the result was not announced exactly once: " + JSON.stringify(notices));
+      evidence[label] = { workflow: ctx.flow.id, head, notices: notices.map(n => [n.kind, n.key]), checks: finished.verification.map(v => [v.command, v.exitCode]), files: expectedFiles, receipts: receipts.map(r => r.branch),
+        mutatingCalls: mutating(), generation: saved.generation, screenShowsHead: shown.includes(head), screenText: shown.slice(0, 900) };
     }
     // A3 scenarios.
     const resplit = (tag, verdicts, revised, extra = {}) => ({ control: (plan, base) => ({ resplit: { verdicts, revised: revised(plan, base) }, ...extra }) });

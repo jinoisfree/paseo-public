@@ -123,6 +123,10 @@ export const delegationSchema = z.object({
 }).strict();
 export type Delegation = z.infer<typeof delegationSchema>;
 
+export const branchIncompleteSchema = z.object({
+  cause: z.string(), attempts: z.number().int().nonnegative(), preserved: z.array(z.string()), resume: z.string(), at: z.string(),
+}).strict();
+
 export const parallelStateSchema = z.object({
   enabled: z.literal(true),
   /** 2 keeps the family in parallel-v2; 3 (contract 9) keeps it in a vault no earlier build reads. */
@@ -157,6 +161,10 @@ export const parallelStateSchema = z.object({
       launch: z.object({ childId: z.string(), agentId: z.string(), deliveryId: z.string(), path: z.string(), branch: z.string() }).optional(),
       base:z.string(), initialRefs:z.record(z.string(),z.string()), allowedInherit:z.array(z.string()),
       acceptedSha:z.string().nullable(), acceptedHistory:z.array(z.string()), tip:z.string(), issue:z.string(),
+      /** Repair rounds the host sent for failing checks, the fingerprint of the last failure, and how often it came back unchanged. */
+      repairs: z.number().int().nonnegative().optional(), failureKey: z.string().optional(), stalled: z.number().int().nonnegative().optional(),
+      /** What is left when a branch could not be finished within its rounds: cause, attempts, what was kept and how to continue. */
+      incomplete: branchIncompleteSchema.optional(),
     })),
     reviewQueue:z.array(branchIdSchema), reviewing:branchIdSchema.nullable(),
   }).optional(),
@@ -183,6 +191,9 @@ export const branchViewSchema = z.object({
   id:branchIdSchema, executor:z.string(), status:z.string(), worktree:z.string(),
   reviewPosition:z.number().int().nullable(), issue:z.string(),
   agentId: z.string().optional(),
-  recovery: z.enum(["lookup", "placement"]).optional(),
+  recovery: z.enum(["lookup", "placement", "retry"]).optional(),
+  /** Contract 9: the provider whose login this branch waits for, and the repair rounds spent on failing checks. */
+  login: z.string().optional(),
+  repairs: z.number().int().nonnegative().optional(),
 });
 export type BranchView = z.infer<typeof branchViewSchema>;

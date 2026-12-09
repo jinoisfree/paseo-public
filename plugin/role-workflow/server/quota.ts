@@ -33,6 +33,14 @@ export function permanentFailure(text: string, code?: string): boolean {
   return /\b(?:401|403)\b|permission denied|access denied|unauthorized|forbidden|invalid[ _-]?(?:api[ _-]?)?key|authentication|context window|context length|\bcancel(?:ed|led)\b/i.test(`${code ?? ""} ${text}`);
 }
 
+/**
+ * A login the user can restore from the operating system: the credentials are missing, expired or rejected. Permission and
+ * policy refusals (403, forbidden) are not this; nothing the user does at a login window changes them.
+ */
+export function authFailure(text: string, code?: string): boolean {
+  return /\b401\b|unauthori[sz]ed|authentication|invalid[ _-]?(?:api[ _-]?)?key|not (?:logged|signed) in|please (?:run )?\/?log ?in|log in again|oauth token (?:has )?expired|credentials? (?:are |is |have )?(?:expired|missing|invalid)/i.test(`${code ?? ""} ${text}`);
+}
+
 /** Called only for a failed outcome, never for successful assistant text. */
 export function usageLimit(provider: string, failure: string, code?: string, failureObservedAt?: number): { retryAt: number | null } | null {
   if (permanentFailure(failure, code)) return null;

@@ -32,6 +32,8 @@ export interface ManagedPushHost {
   cleanupWorktree(w: Workflow): Promise<void>;
   quiet(snapshot: Snapshot): boolean;
   busyWriter(w: Workflow): Promise<Workflow | null>;
+  /** The one judgement of what a parallel task came to (contract 9); null for any other task. */
+  outcome?(w: Workflow): Promise<{ state: string; incomplete: { cause: string } | null } | null>;
 }
 
 /**
@@ -54,6 +56,10 @@ export class ManagedPushes {
     if (w.parentId || (w.parallel?.enabled && (!w.parallel.execution?.approvedTarget ||
         w.parallel.execution.approvedTarget !== pushReviewKey(w.pushTargets) || w.status !== "completed")))
       throw new Error("통합 완료 검증 후 푸시 대상을 확인하세요.");
+    // The approval reads the same judgement as the result card and the notification.
+    const outcome = await this.host.outcome?.(w);
+    if (outcome && outcome.state !== "completed")
+      throw new Error("완료 판정이 통과하지 않아 푸시 대상을 확인할 수 없습니다" + (outcome.incomplete ? `: ${outcome.incomplete.cause}` : "") + ".");
     const inbox = w.inbox;
     const decision = inbox && inbox.agentId === w.plan?.id && inbox.failed === null &&
       !inbox.canceled && !inbox.answers ? parseDecision(inbox.text) : null;

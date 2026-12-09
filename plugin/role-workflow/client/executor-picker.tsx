@@ -9,12 +9,14 @@ import { DEFAULT_REVIEW_ROUNDS, reviewProgress, type PlanReview, type ReviewSele
 import { type executorPickerCardSchema, picksExecutor, pickerBlockers, pickerFocus, BLINK_MS, type FocusTarget, pickerDefaultThinking, pickerThinking } from "../shared/executor-picker";
 import { MIN_BRANCHES, MAX_BRANCHES, type BranchView, type parallelStateSchema, type branchChoiceSchema } from "../shared/parallel-plan";
 import type { WorkflowProvider } from "../shared/assignment";
+import type { ParallelOutcome } from "../shared/parallel-outcome";
 
 type ReviewChoice = { enabled: boolean | null; provider: WorkflowProvider | null; model: string; thinking: string | null };
 
 type Workflow = Parameters<typeof picksExecutor>[0] & {
   id: string;
   branches?: BranchView[];
+  outcome?: ParallelOutcome;
   parallel?: z.input<typeof parallelStateSchema> | null;
   planAgentId?: string | null;
   heldPlan?: boolean;
@@ -472,12 +474,42 @@ export function BranchRows({workflow, theme, openAgent, onChanged}: PickerProps)
   };
   const labels:Record<string,string>={queued:"선행 수락 대기",running:"구현 중",review:"검토 대기",accepted:"수락",failed:"실패",paused:"일시 정지",needs_input:"응답 대기",error:"오류"};
   if (workflow.parallel?.rollbackRecovery) return <ParallelPicker {...{workflow, theme, openAgent, onChanged}} />;
-  return <View style={styles.box}>{workflow.branches?.map(b=><View key={b.id} style={styles.box}>
+  const outcome = workflow.outcome;
+  const progress = outcome?.progress;
+  return <View style={styles.box}>
+    {!!outcome && <View testID="parallel-outcome" style={styles.box}>
+      {outcome.state === "completed" && outcome.result && <View testID="parallel-result" style={styles.box}>
+        <Text style={styles.text}>완료: 필수 검사를 모두 통과했습니다.</Text>
+        <Text selectable style={styles.text}>결과물 위치 {outcome.result.worktree}{"\n"}최종 커밋 {outcome.result.commit}</Text>
+        {!!outcome.result.summary && <Text selectable style={styles.muted}>{outcome.result.summary}</Text>}
+        {outcome.result.checks.map(check => <Text key={check.id} selectable style={styles.muted}>
+          검사 {check.id} · {check.command} · 종료 {check.exitCode ?? "?"} · {check.state === "passed" ? "통과" : check.state === "failed" ? "실패" : "기록 없음"}</Text>)}
+        {!!outcome.result.condition && <Text style={styles.muted}>검증 조건: {outcome.result.condition}</Text>}
+        <Text style={styles.muted}>원격 반영은 푸시 승인 화면에서 확인한 뒤 진행합니다.</Text>
+      </View>}
+      {outcome.state === "incomplete" && outcome.incomplete && <View testID="parallel-incomplete" style={styles.box}>
+        <Text style={styles.text}>미완료: 완료로 표시하지 않았습니다.</Text>
+        <Text selectable style={styles.text}>원인: {outcome.incomplete.cause}</Text>
+        <Text style={styles.muted}>시도 {outcome.incomplete.attempts}회</Text>
+        {outcome.incomplete.preserved.map(row => <Text key={row} selectable style={styles.muted}>보존: {row}</Text>)}
+        <Text style={styles.muted}>재개 조건: {outcome.incomplete.resume}</Text>
+      </View>}
+      {outcome.state !== "completed" && outcome.state !== "incomplete" && !!progress && <Text testID="parallel-progress" style={styles.muted}>
+        첫 지시 {progress.received}/{progress.total}
+        {progress.waiting.length ? ` · 선행 대기 ${progress.waiting.join(", ")}` : ""}
+        {progress.repairing.length ? ` · 보완 중 ${progress.repairing.join(", ")}` : ""}
+        {progress.login.length ? ` · 로그인 대기 ${progress.login.join(", ")}` : ""}
+        {` · 수락 ${progress.accepted.length}/${progress.total}`}
+        {progress.integrating ? " · 통합·최종 검사 중" : ""}
+      </Text>}
+      {!!outcome.action && outcome.state !== "incomplete" && <Text testID="parallel-action" style={styles.text}>{outcome.action.reason} → {outcome.action.label}</Text>}
+    </View>}
+    {workflow.branches?.map(b=><View key={b.id} style={styles.box}>
     <Text selectable style={styles.muted}>
-    {b.id} · {b.executor} · {b.reviewPosition===0?"검토 중":labels[b.status] ?? b.status}
-    {b.reviewPosition ? " "+b.reviewPosition+"순위" : ""}{b.worktree ? "\n"+b.worktree : ""}{b.issue ? "\n"+b.issue : ""}
+    {b.id} · {b.executor} · {b.login ? "로그인 대기(" + b.login + ")" : b.reviewPosition===0?"검토 중":labels[b.status] ?? b.status}
+    {b.reviewPosition ? " "+b.reviewPosition+"순위" : ""}{b.repairs ? " · 보완 "+b.repairs+"회" : ""}{b.worktree ? "\n"+b.worktree : ""}{b.issue ? "\n"+b.issue : ""}
     </Text>
-    {b.recovery && option(b.recovery === "lookup" ? "전달 내역 다시 확인" : "배정 다시 확인", false, () => void confirm(b.id))}
+    {b.recovery && option(b.recovery === "lookup" ? "전달 내역 다시 확인" : b.recovery === "retry" ? "다시 시도" : "배정 다시 확인", false, () => void confirm(b.id))}
     {b.agentId && openAgent && (b.recovery || b.status === "needs_input") &&
       option("갈래 대화 열기", false, () => openAgent(b.agentId!))}
   </View>)}
