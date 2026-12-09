@@ -1190,7 +1190,8 @@ export class WorkflowEngine {
       const state = run.branches[id], child = db.workflows.find(row => row.id === state.childId);
       const launch = state.launch;
       return { id, dependsOn, status: state.status, received: !!child && !!launch && !(child.pending?.id === launch.deliveryId && child.pending.stage !== "sent"),
-        repairs: state.repairs ?? 0, login: child?.status === "paused" ? child.transientPause?.auth?.provider ?? null : null, childStatus: child?.status ?? null,
+        repairs: state.repairs ?? 0, login: child?.status === "paused" ? child.transientPause?.auth?.provider ?? null : null,
+        loginCheckAt: child?.status === "paused" && child.transientPause?.auth && !child.transientPause.auth.fingerprint ? child.transientPause.nextCheckAt : null, childStatus: child?.status ?? null,
         tip: state.acceptedSha ?? state.tip, worktree: child?.worktree?.path ?? launch?.path ?? "", ...(state.incomplete ? { incomplete: state.incomplete } : {}) };
     });
     return parallelOutcome({ status: w.status, detail: w.detail, required: p.plan.requiredChecks, branches, verification: w.verification, pushTargets: w.pushTargets,

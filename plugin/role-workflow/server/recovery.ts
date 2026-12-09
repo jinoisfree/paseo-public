@@ -3,7 +3,7 @@ import { capabilities } from "../shared/capabilities";
 import type { Workflow, WorkflowPort } from "./engine";
 import { recordQuotaFailure, usageLimit, quotaDelay, quotaCheckDue, authFailure } from "./quota";
 import { isFinished } from "./archive";
-import { transientFailure, transientDelay, AUTH_POLL_MS } from "./transient";
+import { transientFailure, transientDelay, AUTH_POLL_MS, AUTH_BLIND_RETRY_MS } from "./transient";
 
 /** Legacy sent/sending entries were charged at their durable send boundary. */
 export function pendingCharged(pending: NonNullable<Workflow["pending"]>): boolean {
@@ -182,7 +182,7 @@ export class Recovery {
       attempts,
       checksFailed: 0,
       firstAt: same ? previous.firstAt : this.host.now(),
-      nextCheckAt: this.host.now() + (auth?.fingerprint ? AUTH_POLL_MS : transientDelay(attempts)),
+      nextCheckAt: this.host.now() + (auth?.fingerprint ? AUTH_POLL_MS : auth ? AUTH_BLIND_RETRY_MS : transientDelay(attempts)),
       ...(auth ? { auth } : {}),
     };
     if ((await this.transientBlock(w)) === "permanent") w.transientPause = null;
@@ -198,7 +198,10 @@ export class Recovery {
       return;
     }
     if (record.auth) {
-      const detail = `로그인이 필요합니다(${record.auth.provider}): ${record.failure.slice(0, 160)} · 이 갈래와 이어받을 갈래만 기다립니다. 운영체제의 인증 창에서 로그인하면 사용자 입력 없이 중단한 지점부터 이어갑니다.`;
+      const resume = record.auth.fingerprint
+        ? "운영체제의 인증 창에서 로그인하면 사용자 입력 없이 중단한 지점부터 이어갑니다."
+        : `로그인하면 다음 확인(${new Date(record.nextCheckAt).toISOString()})에 이어갑니다.`;
+      const detail = `로그인이 필요합니다(${record.auth.provider}): ${record.failure.slice(0, 160)} · 이 갈래와 이어받을 갈래만 기다립니다. ${resume}`;
       if (w.detail !== detail) this.host.touch(w, detail);
       return;
     }
@@ -226,19 +229,21 @@ export class Recovery {
       record.auth.fingerprint = now;
     }
     const status = w.status;
+    // A login that cannot be seen is looked for again after a short fixed interval; every other wait keeps its backoff.
+    const delay = (count: number) => record.auth && !record.auth.fingerprint ? AUTH_BLIND_RETRY_MS : transientDelay(count);
     record.lastCheckedAt = this.host.now();
-    record.nextCheckAt = this.host.now() + transientDelay(record.attempts);
+    record.nextCheckAt = this.host.now() + delay(record.attempts);
     try {
       const ready = await this.conversations(w);
       if (ready === "permanent") { this.stopTransient(w, record.failure); return; }
       if (block || ready) {
         record.checksFailed++;
-        record.nextCheckAt = this.host.now() + transientDelay(Math.max(record.attempts, record.checksFailed));
+        record.nextCheckAt = this.host.now() + delay(Math.max(record.attempts, record.checksFailed));
         this.describeTransient(w); return;
       }
       record.checksFailed = 0;
       record.attempts++;
-      record.nextCheckAt = this.host.now() + transientDelay(record.attempts);
+      record.nextCheckAt = this.host.now() + delay(record.attempts);
       const resumed = await this.host.resume(w, "", true);
       if (resumed === "active") return;
       if (resumed === "needs_input" || (await this.transientBlock(w)) === "permanent") {
@@ -247,7 +252,7 @@ export class Recovery {
     } catch {
       // Retain the original instruction across unavailable history and daemon failures.
       record.checksFailed++;
-      record.nextCheckAt = this.host.now() + transientDelay(Math.max(record.attempts, record.checksFailed));
+      record.nextCheckAt = this.host.now() + delay(Math.max(record.attempts, record.checksFailed));
     }
     if (w.status === "active") w.status = status;
     w.transientPause = record;

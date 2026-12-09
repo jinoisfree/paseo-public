@@ -25,6 +25,8 @@ export const transientPauseSchema = z.object({
 });
 /** How often a waiting login is looked at. Reading one credentials file is cheap, so this is short. */
 export const AUTH_POLL_MS = 5_000;
+/** When the login cannot be observed (for example a keychain), the request is repeated at this fixed interval instead of the backoff that reaches an hour. */
+export const AUTH_BLIND_RETRY_MS = 120_000;
 export function transientFailure(text: string, code?: string): boolean {
   if (permanentFailure(text, code)) return false;
   if (usageLimit("codex", text, code) || usageLimit("claude", text, code)) return false;

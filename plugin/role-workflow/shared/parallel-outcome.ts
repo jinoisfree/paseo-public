@@ -55,6 +55,8 @@ export interface OutcomeBranch {
   received: boolean;
   repairs: number;
   login: string | null;
+  /** When the login cannot be observed: the time of the next fixed check (ms), which the card names. */
+  loginCheckAt?: number | null;
   childStatus: string | null;
   tip: string;
   worktree: string;
@@ -120,5 +122,5 @@ export function parallelOutcome(input: OutcomeInput): ParallelOutcome {
   const loggingIn = branches.filter(b => !!b.login);
   return { state: input.stopped || loggingIn.length ? "waiting" : "running", progress, result: null, incomplete: null,
     action: input.stopped ? { reason: input.detail, label: "계획 담당 대화 열기" }
-      : loggingIn.length ? { reason: `갈래 ${loggingIn.map(b => b.id).join(", ")}에 ${loggingIn[0].login} 로그인이 필요합니다`, label: "운영체제 인증 창에서 로그인" } : null };
+      : loggingIn.length ? { reason: `갈래 ${loggingIn.map(b => b.id).join(", ")}에 ${loggingIn[0].login} 로그인이 필요합니다${loggingIn[0].loginCheckAt ? ` · 로그인하면 다음 확인(${new Date(loggingIn[0].loginCheckAt).toISOString()})에 이어갑니다` : ""}`, label: "운영체제 인증 창에서 로그인" } : null };
 }

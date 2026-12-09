@@ -45,16 +45,49 @@ test('AT4-01 a branch that needs a login waits alone; the independent branch fin
   assert.equal(x.received(later.execute.id).length, 1);
 });
 
-test('AT4-02 a login that cannot be observed is retried on the saved schedule instead of never', async t => {
+test('AT4-02 a login that cannot be observed is retried every two minutes, one request per retry in that branch only, and the card says when', async t => {
   const x = await recovering(t);
   x.f.port.authFingerprint = async () => null;
-  const { B } = await x.children();
+  const { A, B } = await x.children();
   await x.fail(B.execute.id, AUTH);
   assert.equal(B.transientPause.auth.fingerprint, null);
-  assert.ok(B.transientPause.nextCheckAt - Date.now() > 30_000, 'not polled every few seconds without a way to see the change');
+  const wait = () => B.transientPause.nextCheckAt - Date.now();
+  assert.ok(wait() > 100_000 && wait() <= 120_000, 'a fixed two-minute interval, not the backoff that reaches an hour: ' + wait());
+  assert.match(B.detail, /로그인하면 다음 확인\(\d{4}-\d\d-\d\dT[\d:.]+Z\)에 이어갑니다/);
+  assert.ok(B.detail.includes(new Date(B.transientPause.nextCheckAt).toISOString()), 'the card shows the time of the next check');
+  const card = (await x.f.engine.list()).workflows[0].outcome;
+  assert.equal(card.state, 'waiting');
+  assert.ok(card.action.reason.includes('로그인하면 다음 확인(' + new Date(B.transientPause.nextCheckAt).toISOString() + ')에 이어갑니다'), 'the result card names the next check: ' + card.action.reason);
+  const others = () => x.f.sent.length - x.received(B.execute.id).length + ':' + x.received(A.execute.id).length;
+  const before = others();
+  await x.f.engine.tick(); await x.f.engine.tick();
+  assert.equal(x.received(B.execute.id).length, 1, 'nothing is repeated before the next check time');
+  // Three retries while the login is still missing: each adds exactly one request to B, the interval never grows, nothing else is touched.
+  for (let round = 1; round <= 3; round++) {
+    B.transientPause.nextCheckAt = Date.now() - 1;
+    await x.f.engine.tick(); await x.f.engine.tick();
+    assert.equal(x.received(B.execute.id).length, 1 + round, 'one request per retry (round ' + round + ')');
+    assert.equal(others(), before, 'no other conversation receives anything');
+    await x.fail(B.execute.id, AUTH);
+    assert.ok(wait() > 100_000 && wait() <= 120_000, 'the interval stays two minutes after repeated failures (round ' + round + '): ' + wait());
+    assert.equal(B.status, 'paused');
+  }
+  assert.equal(x.received(B.execute.id).length, 4, 'one original and three retries in total');
+  // Once the login works the same instruction goes on and the branch continues.
   B.transientPause.nextCheckAt = Date.now() - 1;
   await x.f.engine.tick(); await x.f.engine.tick();
-  assert.equal(x.received(B.execute.id).length, 2);
+  assert.equal(x.received(B.execute.id).length, 5);
+  assert.equal(B.status, 'active');
+});
+
+test('AT4-02b an observable login keeps the quick poll, and the card does not promise a check time', async t => {
+  const x = await recovering(t);
+  x.f.port.authFingerprint = async () => 'login-1';
+  const { B } = await x.children();
+  await x.fail(B.execute.id, AUTH);
+  assert.ok(B.transientPause.nextCheckAt - Date.now() <= 5_000);
+  assert.match(B.detail, /운영체제의 인증 창에서 로그인하면/);
+  assert.ok(!/다음 확인\(/.test(B.detail));
 });
 
 test('AT4-03 permission and policy refusals are not a login to wait for', async t => {
