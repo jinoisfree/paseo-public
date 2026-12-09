@@ -159,6 +159,7 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
       const gate = join(root, "fp-release-" + variant);
       let ctx;
       evidence[variant] = await withOfficialUpdate({
+        tag: "official-parallel-" + variant,
         ...(refused ? { previous: UNDEPLOYED_BUILD, rollback: "refused" } : {}),
         root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath,
         during: async () => {

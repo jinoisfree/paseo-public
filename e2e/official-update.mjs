@@ -18,16 +18,16 @@ const read = file => JSON.parse(readFileSync(file, "utf8"));
  * build is one whose own updater cannot restore a contract-9 family; the scenario then ends after `whileRolledBack`.
  */
 export async function withOfficialUpdate({
-  root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath, previous = PREVIOUS_BUILD, rollback = "succeeded",
+  root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath, previous = PREVIOUS_BUILD, rollback = "succeeded", tag = "official",
   during, whileRolledBack, afterUpgrade,
 }) {
   const code = resolve(pluginDir, "../..");
-  const origin = join(root, "official-origin.git"), operating = join(root, "official-operating");
-  const stateDir = join(home, "role-workflow"), dataDir = join(root, "configured-update-state");
+  const origin = join(root, `${tag}-origin.git`), operating = join(root, `${tag}-operating`);
+  const stateDir = join(home, "role-workflow"), dataDir = join(root, `${tag}-update-state`);
   const stateFile = join(dataDir, "auto-update", "state.json");
-  const pid = join(root, "official.pid"), waiting = join(root, "official-verification-waiting");
-  const fail = join(root, "official-fail-verification"), once = join(root, "official-verification-failed");
-  const app = join(root, "Official.app"), bin = join(app, "Contents", "Resources", "bin");
+  const pid = join(root, `${tag}.pid`), waiting = join(root, `${tag}-verification-waiting`);
+  const fail = join(root, `${tag}-fail-verification`), once = join(root, `${tag}-verification-failed`);
+  const app = join(root, `${tag}.app`), bin = join(app, "Contents", "Resources", "bin");
   const git = async (...args) => {
     const result = await run("git", args);
     assert(result.code === 0, result.stderr);
@@ -44,8 +44,8 @@ export async function withOfficialUpdate({
   writeFileSync(join(app, "Contents", "Info.plist"),
     '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.18.2</string></dict></plist>');
   writeFileSync(join(bin, "paseo"), cliGate(paseo, pid, waiting, fail, once), { mode: 0o700 });
-  writeFileSync(join(bin, "git"), gitGate(gitPath, stateDir, "none", join(root, "official-git-cut"), fail), { mode: 0o700 });
-  writeFileSync(publicConfig, JSON.stringify({ ...read(publicConfig), app, dataDir, logsDir: join(root, "official-updater-logs") }));
+  writeFileSync(join(bin, "git"), gitGate(gitPath, stateDir, "none", join(root, `${tag}-git-cut`), fail), { mode: 0o700 });
+  writeFileSync(publicConfig, JSON.stringify({ ...read(publicConfig), app, dataDir, logsDir: join(root, `${tag}-updater-logs`) }));
   const airport = join(home, "airport");
   await mkdir(airport, { recursive: true });
   writeFileSync(join(airport, "install.json"), JSON.stringify({
@@ -56,13 +56,13 @@ export async function withOfficialUpdate({
   assert(install.code === 0, install.stderr || install.stdout);
   await restart(bin);
   await git("-C", origin, "update-ref", "refs/heads/main", candidate);
-  await mkdir(join(root, "user-home"), { recursive: true });
+  await mkdir(join(root, `${tag}-user-home`), { recursive: true });
   const runUpdater = log => {
-    const child = detached("python3", [join(operating, "scripts", "auto-update.py")], { env: { ...env, HOME: join(root, "user-home") }, log });
+    const child = detached("python3", [join(operating, "scripts", "auto-update.py")], { env: { ...env, HOME: join(root, `${tag}-user-home`) }, log });
     writeFileSync(pid, String(child.pid));
     return child;
   };
-  const first = runUpdater(join(root, "official-updater-first.log"));
+  const first = runUpdater(join(root, `${tag}-updater-first.log`));
   try {
     await waitFor("old updater verification gate after candidate reload", () => existsSync(waiting), 90000);
     assert(read(waiting)[0].status === "running", "candidate was not actually registered");
@@ -88,7 +88,7 @@ export async function withOfficialUpdate({
     assert(registered.code === 0 && JSON.parse(registered.stdout)[0].status === "running", "previous plugin registration not healthy");
     // The daemon stays up: a restart here would also end the conversations whose turns the scenario holds in flight.
     await whileRolledBack({ ...context, held });
-    const next = runUpdater(join(root, "official-updater-second.log"));
+    const next = runUpdater(join(root, `${tag}-updater-second.log`));
     await waitFor("candidate re-upgrade", () => next.exitCode !== null, 110000);
     assert(next.exitCode === 0 && read(stateFile).result === "updated", "candidate was not reinstalled");
     await afterUpgrade({ ...context, held });

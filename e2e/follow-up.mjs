@@ -353,6 +353,7 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       const authority = id => join(home, "role-workflow", "follow-up", `${id}.json`);
       let ctx;
       evidence.officialGeneral = await withOfficialUpdate({
+        tag: "official-general",
         root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath,
         during: async () => {
           ctx = await begin("official", { on: "review", file: gate }, { ...standard,
