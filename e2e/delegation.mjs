@@ -271,7 +271,7 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
     }
     // A4: failures inside the approved work, with every client closed. What the models received, the files and the saved
     // records are read; nothing is done after the one press except what a failure needs from the outside world.
-    const a4 = async (label, { deps, extra = {}, width = 1280 }) => {
+    const a4 = async (label, { deps, extra = () => ({}), width = 1280, hold = false }) => {
       const runDir = join(root, label);
       await mkdir(runDir, { recursive: true });
       const gate = join(runDir, "parallel.release");
@@ -284,7 +284,7 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       cfg.fixture = { repository: ctx.repository, root: runDir, branch: baseBranch, integrated: join(root, ".worktrees", "rw-" + prefix + "-int"), checks: CHECKS,
         children: Object.fromEntries(["A", "B", "C"].map(id => [id, { path: join(root, ".worktrees", `rw-${prefix}-b-${id}`), branch: `role-workflow/${prefix}-b-${id}` }])) };
       writeFileSync(control, JSON.stringify(cfg));
-      writeFileSync(join(runDir, "parallel.start"), "ready");
+      if (!hold) writeFileSync(join(runDir, "parallel.start"), "ready");
       const branchRow = id => ctx.runtime().parent.parallel.execution?.branches[id];
       return { ctx, runDir, gate, cfg, branchRow, prefix, baseBranch, integrated: cfg.fixture.integrated };
     };
@@ -391,6 +391,16 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
     // adds a row when it is released). Traffic is every arrival: events and every conversation except the reviewer's answered rows.
     const traffic = () => rows().filter(row => row.role !== "reviewer").length;
     const remoteRefs = async () => `${await git("-C", work, "for-each-ref")}\n${await git("--git-dir", join(root, "remote.git"), "for-each-ref")}`;
+    /** The saved family has settled: the daemon may still record the delivery receipt of the last request after the model saw it. */
+    const settled = async family => {
+      let stable = sha(family);
+      for (let quiet = 0; quiet < 4;) { await new Promise(done => setTimeout(done, 1500)); const now = sha(family); if (now === stable) quiet++; else { stable = now; quiet = 0; } }
+    };
+    const heldOf = async (ctx, extra) => {
+      const family = join(home, "role-workflow", "parallel-v3", ctx.flow.id + ".json");
+      await settled(family);
+      return { ctx, family, bytes: sha(family), kept: JSON.stringify(ctx.runtime().children.map(c => [c.branchId, c.id, c.execute.id, c.execute.config.provider, c.worktree?.path ?? null]).sort()), rows: traffic(), refs: await remoteRefs(), delegation: JSON.stringify(ctx.runtime().parent.parallel.delegation), mutatingBefore: mutating().join(), ...extra };
+    };
     const heldResplit = async tag => {
       const gate = join(root, `rb-gate-${tag}`);
       const ctx = await begin(`rb-${tag}`, resplit(tag, ["BLOCKED", "APPROVED"], five(), { reviewGates: [null, gate] }), 390);
@@ -400,42 +410,82 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       await waitFile("the re-split version is with the reviewer", () => reviews(ctx.from).length === 2, 240000);
       const second = ctx.runtime().parent.parallel.planVersion;
       assert(second !== first && ctx.runtime().parent.parallel.approval?.planVersion === second && ctx.runtime().children.length === 0, "the held state is not a re-split under verification");
-      const family = join(home, "role-workflow", "parallel-v3", ctx.flow.id + ".json");
-      // The daemon may still record the delivery receipt of the last request after the reviewer saw it: wait until the saved family stops changing.
-      let stable = sha(family);
-      for (let quiet = 0; quiet < 4;) { await new Promise(done => setTimeout(done, 1500)); const now = sha(family); if (now === stable) quiet++; else { stable = now; quiet = 0; } }
-      return { ctx, gate, family, first, second, bytes: sha(family), rows: traffic(), refs: await remoteRefs(), delegation: JSON.stringify(ctx.runtime().parent.parallel.delegation) };
+      return heldOf(ctx, { gate, first, second, release: () => writeFileSync(gate, "go"),
+        expect: { firsts: ["A", "A2", "B", "C", "C2"], reviews: 2, state: "active" } });
     };
-    /** After the return: the recovery wait holds, nothing is sent before the confirmation, then the latest pass starts each ready branch once. */
+    /** The first version is with the reviewer and the answer is held; with cancel the user has already pressed the cancel button. */
+    const heldVerifying = async (tag, cancel) => {
+      const gate = join(root, `rb-gate-${tag}`);
+      const ctx = await begin(`rb-${tag}`, { control: () => ({ resplit: { verdicts: ["APPROVED"], revised: [] }, reviewGates: [gate] }) }, 390);
+      const first = ctx.runtime().parent.parallel.planVersion;
+      await delegate(ctx, { verify: true, special: { C: y }, label: `rb-${tag}` });
+      await waitFile("the first version is with the reviewer", () => reviews(ctx.from).length === 1, 120000);
+      if (cancel) {
+        await ctx.page.getByRole("button", { name: "시작 취소", exact: true }).click();
+        await waitFor("delegation expired", () => ctx.runtime().parent.parallel.delegation?.state === "expired", 60000);
+      }
+      await ctx.page.close();
+      assert(firsts(ctx.from).length === 0 && ctx.runtime().children.length === 0, "a branch was reached before the verification answer");
+      return heldOf(ctx, { gate, first, second: first, release: () => writeFileSync(gate, "go"),
+        expect: cancel ? { firsts: [], reviews: 1, state: "expired" } : { firsts: ["A", "B", "C"], reviews: 1, state: "active" } });
+    };
+    /** Two of three branches have their first instruction and the third waits for the second; the executors are held at the start gate. */
+    const heldPartial = async tag => {
+      const t = await a4(`rb-${tag}`, { deps: { C: ["B"] }, hold: true, width: 390 });
+      const { ctx } = t;
+      await waitFile("A and B received their first instruction", () => firsts(ctx.from).length >= 2 && firsts(ctx.from), 120000);
+      assert(firsts(ctx.from).map(r => r.branch).sort().join() === "A,B", "unexpected first receipts: " + firsts(ctx.from).map(r => r.branch));
+      return heldOf(ctx, { gate: t.gate, first: ctx.runtime().parent.parallel.planVersion, second: ctx.runtime().parent.parallel.planVersion, t,
+        release: () => undefined, expect: { partial: true, state: "active" } });
+    };
+    /** After the return: the recovery wait holds, nothing is sent before the confirmation, then what was not yet processed goes out once. */
     const resumeAfterReturn = async held => {
-      const { ctx } = held;
+      const { ctx, expect } = held;
       const view = async () => (await ctx.view());
       const waiting = await waitFile("recovery wait", async () => (await view())?.parallel?.rollbackRecovery && (await view()), 90000);
-      assert(JSON.parse(JSON.stringify(waiting.parallel.delegation)).generation === 1 && JSON.stringify(ctx.runtime().parent.parallel.delegation.versions.map(v => v.planVersion)) === JSON.stringify([held.second]), "the saved delegation changed");
+      assert(JSON.stringify(ctx.runtime().parent.parallel.delegation) === held.delegation && waiting.parallel.delegation.state === expect.state, "the saved delegation changed");
       const quiet = traffic();
       await new Promise(done => setTimeout(done, 9000));
-      assert(traffic() === quiet && firsts(ctx.from).length === 0, "something was sent before the recovery confirmation");
+      assert(traffic() === quiet && firsts(ctx.from).length === (expect.partial ? 2 : 0), "something was sent before the recovery confirmation");
       const confirmed = await audited("workflow.recover-parallel", { id: ctx.flow.id, action: "confirm" });
       assert(confirmed.ok, "recovery confirmation refused: " + confirmed.detail);
-      writeFileSync(held.gate, "go");
-      // A2 follows A: it starts once, after A is accepted (the fake planner accepts A as soon as A reports).
-      const expectedFirst = ["A", "A2", "B", "C", "C2"];
-      const got = await waitFile("each branch receives its first instruction once its turn comes", () => firsts(ctx.from).length >= expectedFirst.length && firsts(ctx.from), 240000);
+      held.release();
+      let expectedFirst, result = {};
+      if (expect.partial) {
+        // The executors go on from their held requests: B finishes, C follows B exactly once, everything is integrated.
+        const { t } = held;
+        writeFileSync(join(t.runDir, "parallel.start"), "ready");
+        writeFileSync(t.gate, "ready");
+        const done = await waitFile("task finished after the return", () => { const p = ctx.runtime().parent; return p.status === "completed" && p; }, 300000);
+        expectedFirst = ["A", "B", "C"];
+        assert((done.notices ?? []).filter(n => n.kind === "completed").length === 1, "the result was not announced exactly once");
+        result = { completed: done.status };
+      } else if (expect.firsts.length) {
+        // A2 follows A: it starts once, after A is accepted (the fake planner accepts A as soon as A reports).
+        expectedFirst = expect.firsts;
+        await waitFile("each branch receives its first instruction once its turn comes", () => firsts(ctx.from).length >= expectedFirst.length && firsts(ctx.from), 240000);
+      } else {
+        // A cancelled task stays inactive: the late verification answer starts nothing.
+        expectedFirst = [];
+        await new Promise(done => setTimeout(done, 12000));
+      }
       await new Promise(done => setTimeout(done, 8000));
       const all = firsts(ctx.from);
-      assert(all.map(r => r.branch).sort().join() === expectedFirst.join() && new Set(all.map(r => r.deliveryId)).size === all.length, "unprocessed work was not delivered exactly once: " + all.map(r => r.branch));
+      assert(all.map(r => r.branch).sort().join() === [...expectedFirst].sort().join() && new Set(all.map(r => r.deliveryId)).size === all.length, "unprocessed work was not delivered exactly once: " + all.map(r => r.branch));
       assert(all.every(r => r.version === held.second), "a first instruction carried a version that was not the latest pass");
-      assert(reviews(ctx.from).length === 2, "the reviewer received a request again");
+      assert(reviews(ctx.from).length === (expect.reviews ?? 0), "the reviewer received a request again: " + reviews(ctx.from).length);
       const family = JSON.parse(readFileSync(held.family, "utf8"));
-      assert(family.children.map(c => c.branchId).sort().join() === expectedFirst.join(), "unexpected children: " + family.children.map(c => c.branchId));
+      assert(family.children.map(c => c.branchId).sort().join() === [...expectedFirst].sort().join(), "unexpected children: " + family.children.map(c => c.branchId));
+      const keptNow = JSON.stringify(family.children.map(c => [c.branchId, c.id, c.execute.id, c.execute.config.provider, c.worktree?.path ?? null]).sort());
+      for (const row of JSON.parse(held.kept)) assert(JSON.parse(keptNow).some(now => JSON.stringify(now) === JSON.stringify(row)), "a child's id, conversation, model assignment or worktree changed across the round trip: " + row[0]);
+      assert(family.parent.parallel.delegation.state === (expect.partial ? family.parent.parallel.delegation.state : expect.state), "the delegation state changed");
       assert(await remoteRefs() === held.refs, "a remote ref moved before any push approval");
-      assert(!(family.parent.notices ?? []).some(n => n.kind === "completed"), "a result was announced although nothing finished");
-      assert(mutating().join() === "workflow.select-parallel,workflow.recover-parallel", "more than the press and the recovery confirmation: " + mutating());
-      return { children: family.children.map(c => c.branchId), firstReceipts: all.length, models: Object.fromEntries(family.children.map(c => [c.branchId, c.execute.config.provider])) };
+      if (!expect.partial) assert(!(family.parent.notices ?? []).some(n => n.kind === "completed"), "a result was announced although nothing finished");
+      assert(mutating().join() === held.mutatingBefore + ",workflow.recover-parallel", "more than the press, the cancel and the recovery confirmation: " + mutating());
+      return { children: family.children.map(c => c.branchId), firstReceipts: all.length, models: Object.fromEntries(family.children.map(c => [c.branchId, c.execute.config.provider])), ...result };
     };
-    if (cases.includes("rollback-manual")) {
-      // A5, manual switch to the build before the family existed (0eb0456): new build, previous build, new build.
-      const held = await heldResplit("manual");
+    /** New build → previous build (the one before the family existed, 0eb0456) → new build, on a state that is already held. */
+    const manualSwitch = async held => {
       const { ctx } = held;
       const checkout = join(root, "previous-build-delegation");
       await mkdir(checkout, { recursive: true });
@@ -450,14 +500,14 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
         await waitFile("plugin answers", async () => !!(await rpc("workflow.status", {})), 60000);
       };
       try {
-        const backup = join(root, "rb-offline-backup");
+        const backup = join(root, "rb-offline-backup-" + ctx.flow.id.slice(0, 8));
         await mkdir(join(backup, "parallel-v3"), { recursive: true });
         writeFileSync(join(backup, "parallel-v3", ctx.flow.id + ".json"), readFileSync(held.family));
         await mkdir(join(home, "airport"), { recursive: true });
         writeFileSync(join(home, "airport", "install.json"), JSON.stringify({ parallelOfflineRollback: { directory: backup, families: { [ctx.flow.id]: held.bytes } } }));
         await installed(join(checkout, "plugin/role-workflow"));
         // The late verification answer reaches a build that does not know the family: it must change nothing.
-        writeFileSync(held.gate, "go");
+        held.release();
         await new Promise(done => setTimeout(done, 12000));
         assert(traffic() === held.rows, "the previous build caused model traffic");
         const seen = JSON.parse(readFileSync(join(home, "role-workflow", "state.json"), "utf8")).workflows.find(w => w.id === ctx.flow.id);
@@ -465,8 +515,19 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
         for (const folder of ["parallel", "parallel-v2"]) assert((await readdir(join(home, "role-workflow", folder)).catch(() => [])).length === 0, `${folder} holds a copy of the family`);
         assert(sha(held.family) === held.bytes && await remoteRefs() === held.refs, "the family or a remote ref changed under the previous build");
         await installed(pluginDir);
-        evidence.rollbackManual = { previous: UNDEPLOYED_BUILD, workflow: ctx.flow.id, state: "re-split under verification", ...(await resumeAfterReturn(held)) };
-      } finally { writeFileSync(held.gate, "go"); await rm(checkout, { recursive: true, force: true }); }
+        return await resumeAfterReturn(held);
+      } finally { held.release(); await rm(checkout, { recursive: true, force: true }); }
+    };
+    if (cases.includes("rollback-manual")) {
+      // A5, manual switch to the build before the family existed (0eb0456): new build, previous build, new build.
+      const held = await heldResplit("manual");
+      evidence.rollbackManual = { previous: UNDEPLOYED_BUILD, workflow: held.ctx.flow.id, state: "re-split under verification", ...(await manualSwitch(held)) };
+    }
+    for (const [name, state, make] of [["rollback-verifying", "verification in progress", () => heldVerifying("verifying", false)],
+      ["rollback-canceled", "after cancel", () => heldVerifying("canceled", true)], ["rollback-partial", "some children received", () => heldPartial("partial")]]) {
+      if (!cases.includes(name)) continue;
+      const held = await make();
+      evidence[name.replace(/-(\w)/g, (_, c) => c.toUpperCase())] = { previous: UNDEPLOYED_BUILD, workflow: held.ctx.flow.id, state, ...(await manualSwitch(held)) };
     }
     if (cases.includes("rollback-official")) {
       // A5, the official updater's failure path (restores 6c9f15a): the family exists while the candidate is being verified.

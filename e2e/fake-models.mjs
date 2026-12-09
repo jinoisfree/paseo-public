@@ -213,7 +213,7 @@ createServer((req, res) => {
       const toolResult=Array.isArray(lastUser?.content) && lastUser.content.find(b=>b.type==="tool_result");
       const quote=value=>"'"+value.replaceAll("'","'\\''")+"'";
       const waitFile=async(file)=>{
-        const deadline=Date.now()+90000;
+        const deadline=Date.now()+300000;
         while(!existsSync(file) && Date.now()<deadline && !res.destroyed) await new Promise(resolve=>setTimeout(resolve,25));
         if(!existsSync(file)) throw Error("fixture gate timeout");
       };

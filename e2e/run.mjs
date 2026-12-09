@@ -850,7 +850,7 @@ try {
     assert(git.code === 0, git.stderr);
     const evidence = await delegationDaemon({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--delegation-cases") ?? "leave,3to5,3to2,brainstorm-3to5,merge-conflict,cancel,auth,fix,limit,rollback-manual,rollback-official").split(","),
+      cases: (option("--delegation-cases") ?? "leave,3to5,3to2,brainstorm-3to5,merge-conflict,cancel,auth,fix,limit,rollback-manual,rollback-verifying,rollback-canceled,rollback-partial,rollback-official").split(","),
       restart: async () => {
         await client?.close();
         client = null;
