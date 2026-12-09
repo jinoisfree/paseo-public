@@ -43,7 +43,8 @@ export const outcomeSchema = z.object({
     cause: z.string(), attempts: z.number().int(), preserved: z.array(z.string()), resume: z.string(),
   }).nullable(),
   /** The one thing only the user can do, with its reason; null when nothing is waiting on them. */
-  action: z.object({ reason: z.string(), label: z.string() }).nullable(),
+  /** `at` (ms) is the next fixed login check when the login cannot be observed; the screen shows it in the viewer's own time zone. */
+  action: z.object({ reason: z.string(), label: z.string(), at: z.number().optional() }).nullable(),
 });
 export type ParallelOutcome = z.infer<typeof outcomeSchema>;
 
@@ -122,5 +123,5 @@ export function parallelOutcome(input: OutcomeInput): ParallelOutcome {
   const loggingIn = branches.filter(b => !!b.login);
   return { state: input.stopped || loggingIn.length ? "waiting" : "running", progress, result: null, incomplete: null,
     action: input.stopped ? { reason: input.detail, label: "계획 담당 대화 열기" }
-      : loggingIn.length ? { reason: `갈래 ${loggingIn.map(b => b.id).join(", ")}에 ${loggingIn[0].login} 로그인이 필요합니다${loggingIn[0].loginCheckAt ? ` · 로그인하면 다음 확인(${new Date(loggingIn[0].loginCheckAt).toISOString()})에 이어갑니다` : ""}`, label: "운영체제 인증 창에서 로그인" } : null };
+      : loggingIn.length ? { reason: `갈래 ${loggingIn.map(b => b.id).join(", ")}에 ${loggingIn[0].login} 로그인이 필요합니다`, ...(loggingIn[0].loginCheckAt ? { at: loggingIn[0].loginCheckAt } : {}), label: "운영체제 인증 창에서 로그인" } : null };
 }

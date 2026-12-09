@@ -194,6 +194,8 @@ export const branchViewSchema = z.object({
   recovery: z.enum(["lookup", "placement", "retry"]).optional(),
   /** Contract 9: the provider whose login this branch waits for, and the repair rounds spent on failing checks. */
   login: z.string().optional(),
+  /** The next fixed login check (ms) when the login cannot be observed. */
+  loginAt: z.number().optional(),
   repairs: z.number().int().nonnegative().optional(),
 });
 export type BranchView = z.infer<typeof branchViewSchema>;

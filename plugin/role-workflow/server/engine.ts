@@ -2953,7 +2953,7 @@ export class WorkflowEngine {
             reviewPosition:run.reviewing===id?0:position<0?null:position+1,
             issue:b.issue || (child && child.status !== "active" ? child.detail : ""),
             agentId:child?.execute?.workspaceId ? child.execute.id : undefined,recovery,
-            ...(login ? {login} : {}), ...(b.repairs ? {repairs:b.repairs} : {})};
+            ...(login ? {login} : {}), ...(login && !child?.transientPause?.auth?.fingerprint ? {loginAt:child?.transientPause?.nextCheckAt} : {}), ...(b.repairs ? {repairs:b.repairs} : {})};
         })} : {}),
         ...(() => { const outcome = this.outcomeOf(w, db); return outcome ? { outcome } : {}; })(),
         ...(w.contract >= 8 ? { parallel: w.parallel ?? null } : {}),

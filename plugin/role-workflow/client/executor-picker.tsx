@@ -458,6 +458,9 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
 }
 
 /** Loads the live workflow that `find` names and offers the picker while it is open. */
+/** A time of day in the viewer's own time zone; the saved record keeps the millisecond value. */
+const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+
 export function BranchRows({workflow, theme, openAgent, onChanged}: PickerProps) {
   const recover = useRpc(recoverParallel);
   const [message, setMessage] = useState("");
@@ -502,11 +505,11 @@ export function BranchRows({workflow, theme, openAgent, onChanged}: PickerProps)
         {` · 수락 ${progress.accepted.length}/${progress.total}`}
         {progress.integrating ? " · 통합·최종 검사 중" : ""}
       </Text>}
-      {!!outcome.action && outcome.state !== "incomplete" && <Text testID="parallel-action" style={styles.text}>{outcome.action.reason} → {outcome.action.label}</Text>}
+      {!!outcome.action && outcome.state !== "incomplete" && <Text testID="parallel-action" style={styles.text}>{outcome.action.reason}{outcome.action.at ? ` · 로그인하면 다음 확인(${clock(outcome.action.at)})에 이어갑니다` : ""} → {outcome.action.label}</Text>}
     </View>}
     {workflow.branches?.map(b=><View key={b.id} style={styles.box}>
     <Text selectable style={styles.muted}>
-    {b.id} · {b.executor} · {b.login ? "로그인 대기(" + b.login + ")" : b.reviewPosition===0?"검토 중":labels[b.status] ?? b.status}
+    {b.id} · {b.executor} · {b.login ? "로그인 대기(" + b.login + ")" + (b.loginAt ? " · 다음 확인 " + clock(b.loginAt) : "") : b.reviewPosition===0?"검토 중":labels[b.status] ?? b.status}
     {b.reviewPosition ? " "+b.reviewPosition+"순위" : ""}{b.repairs ? " · 보완 "+b.repairs+"회" : ""}{b.worktree ? "\n"+b.worktree : ""}{b.issue ? "\n"+b.issue : ""}
     </Text>
     {b.recovery && option(b.recovery === "lookup" ? "전달 내역 다시 확인" : b.recovery === "retry" ? "다시 시도" : "배정 다시 확인", false, () => void confirm(b.id))}

@@ -200,7 +200,7 @@ export class Recovery {
     if (record.auth) {
       const resume = record.auth.fingerprint
         ? "운영체제의 인증 창에서 로그인하면 사용자 입력 없이 중단한 지점부터 이어갑니다."
-        : `로그인하면 다음 확인(${new Date(record.nextCheckAt).toISOString()})에 이어갑니다.`;
+        : "로그인하면 다음 확인 때 이어갑니다(시각은 카드에 표시).";
       const detail = `로그인이 필요합니다(${record.auth.provider}): ${record.failure.slice(0, 160)} · 이 갈래와 이어받을 갈래만 기다립니다. ${resume}`;
       if (w.detail !== detail) this.host.touch(w, detail);
       return;

@@ -53,11 +53,11 @@ test('AT4-02 a login that cannot be observed is retried every two minutes, one r
   assert.equal(B.transientPause.auth.fingerprint, null);
   const wait = () => B.transientPause.nextCheckAt - Date.now();
   assert.ok(wait() > 100_000 && wait() <= 120_000, 'a fixed two-minute interval, not the backoff that reaches an hour: ' + wait());
-  assert.match(B.detail, /로그인하면 다음 확인\(\d{4}-\d\d-\d\dT[\d:.]+Z\)에 이어갑니다/);
-  assert.ok(B.detail.includes(new Date(B.transientPause.nextCheckAt).toISOString()), 'the card shows the time of the next check');
+  assert.match(B.detail, /로그인하면 다음 확인 때 이어갑니다/);
+  assert.ok(!/\d{4}-\d\d-\d\dT/.test(B.detail), 'the stored text carries no UTC time; the screen shows the time in its own zone');
   const card = (await x.f.engine.list()).workflows[0].outcome;
   assert.equal(card.state, 'waiting');
-  assert.ok(card.action.reason.includes('로그인하면 다음 확인(' + new Date(B.transientPause.nextCheckAt).toISOString() + ')에 이어갑니다'), 'the result card names the next check: ' + card.action.reason);
+  assert.equal(card.action.at, B.transientPause.nextCheckAt, 'the result card carries the next check as the saved millisecond value');
   const others = () => x.f.sent.length - x.received(B.execute.id).length + ':' + x.received(A.execute.id).length;
   const before = others();
   await x.f.engine.tick(); await x.f.engine.tick();
@@ -87,7 +87,7 @@ test('AT4-02b an observable login keeps the quick poll, and the card does not pr
   await x.fail(B.execute.id, AUTH);
   assert.ok(B.transientPause.nextCheckAt - Date.now() <= 5_000);
   assert.match(B.detail, /운영체제의 인증 창에서 로그인하면/);
-  assert.ok(!/다음 확인\(/.test(B.detail));
+  assert.ok(!/다음 확인 때/.test(B.detail));
 });
 
 test('AT4-03 permission and policy refusals are not a login to wait for', async t => {
