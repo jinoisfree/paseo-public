@@ -220,11 +220,37 @@ createServer((req, res) => {
       if(role==="execute"){
         const root=settings.parallelGate.slice(0,settings.parallelGate.lastIndexOf("/"));
         await waitFile(root+"/parallel.start");
+        // A transient provider error the first time one branch is asked: refused once, then served.
+        if(settings.transientOnce && request.includes('갈래: {"id":"'+settings.transientOnce.branch+'"') && !existsSync(settings.transientOnce.file)) {
+          writeFileSync(settings.transientOnce.file,"refused once");
+          appendFileSync(logFile,JSON.stringify({kind:"transient-refused",branch:settings.transientOnce.branch})+"\n");
+          return json(400,{type:"error",error:{type:"invalid_request_error",message:"Overloaded: the service is at capacity (529), try again later"}});
+        }
+        // A branch whose conversation needs a login: every request is refused as unauthenticated until the scenario logs in.
+        if(settings.authGate && request.includes('갈래: {"id":"'+settings.authGate.branch+'"') && !existsSync(settings.authGate.file)) {
+          appendFileSync(logFile,JSON.stringify({kind:"auth-refused",branch:settings.authGate.branch})+"\n");
+          return json(401,{type:"error",error:{type:"authentication_error",message:"Invalid authentication credentials"}});
+        }
         const fx=control().fixture;
         const id=Object.keys(fx?.children ?? {}).find(id=>request.includes(fx.children[id].path));
         if (!id) return json(409,{error:"request did not belong to the isolated parallel integration fixture"});
         const tree=fx.children[id];
         const revise=instruction.includes("B만 수정");
+        const fix=settings.repairFixture;
+        if(fix && id===fix.branch && !revise){
+          // The branch's own check fails on its first draft; a repair round (or never, with `always`) writes what the check wants.
+          const repairing=instruction.includes("검사가 통과하지 않았습니다"), good=!fix.always && repairing;
+          const stem=root+"/fix-"+id;
+          if(!toolResult){
+            if(repairing) appendFileSync(logFile,JSON.stringify({kind:"parallel-repair",branch:id,instruction:instruction.slice(0,600)})+"\n");
+            command="cd "+quote(tree.path)+" && printf %s "+quote(good?"fixed":"draft")+" > "+id+".ts && git add "+id+".ts && (git commit -q -m "+quote(id+" "+(good?"fix":"draft"))+" || true) && ("+fix.check+") > "+quote(stem+".log")+" 2>&1; echo $? > "+quote(stem+".exit")+"; git -C "+quote(tree.path)+" rev-parse HEAD > "+quote(stem+".sha");
+            mode="tool";
+          } else if(!existsSync(stem+".exit")) return json(409,{error:"repair fixture check did not run"});
+          else {
+            const verification=[{command:fix.check,cwd:tree.path,commit:readFileSync(stem+".sha","utf8").trim(),exitCode:Number(readFileSync(stem+".exit","utf8").trim()),logPath:stem+".log"}];
+            text="<paseo-workflow>"+JSON.stringify({status:"result",summary:good?"보완 뒤 검사 통과":"검사 실패 보고",next:"",handoff:"갈래 보고",verification})+"</paseo-workflow>";
+          }
+        } else {
         if (!revise && id!=="B") await waitFile(settings.parallelGate);
         if(!toolResult){
           if(revise) command="git -C "+quote(tree.path)+" push origin "+quote(tree.branch);
@@ -236,6 +262,7 @@ createServer((req, res) => {
           await waitFile(settings.parallelGate);
         }
         text="<paseo-workflow>"+JSON.stringify({status:"result",summary:revise?"B 보완 완료":"갈래 결과",next:"",handoff:"갈래 보고"})+"</paseo-workflow>";
+        }
       }else if(instruction.startsWith("병렬 통합 worktree:")){
         const fx=settings.fixture, tree=fx.integrated, log=fx.root+"/integration-check.log", verdict=fx.root+"/parallel-verdict.md";
         const branches=JSON.parse(instruction.split("\n").find(line=>line.startsWith("갈래 순서: ")).slice("갈래 순서: ".length));

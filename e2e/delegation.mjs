@@ -46,7 +46,7 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       status: "plan", summary: "병렬 계획 " + tag, next: "갈래별 실행", requiredBaseCommit: base, branches,
       recommendedBranches: branches.length, requirements: settings.requirements ?? REQUIREMENTS, requiredChecks: settings.checks ?? CHECKS, ...extra,
     });
-    const v1 = plan(["A", "B", "C"].map(id => ({ ...unit(id), files: settings.dirs === false ? [id + ".ts"] : [`src/${id.toLowerCase()}`] })));
+    const v1 = plan(["A", "B", "C"].map(id => ({ ...unit(id), dependsOn: settings.deps?.[id] ?? [], files: settings.dirs === false ? [id + ".ts"] : [`src/${id.toLowerCase()}`] })));
     writeFileSync(control, JSON.stringify({ mode: "role", scenario: "deleg-" + tag, parallelClicks: v1, ...(settings.designed ? { designPlans: designPlansOf(base) } : {}), ...(settings.control?.(plan, base, repository) ?? {}) }));
     const from = rows().length;
     const planner = await runAgent(settings.designed ? "브레인스토밍" : "병렬 위임 시험 " + tag, "claude", repository);
@@ -102,6 +102,7 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
   const firsts = (from) => rows().slice(from).filter(row => row.kind === "parallel-first");
   const reviews = (from) => rows().slice(from).filter(row => row.kind === "parallel-review" && !row.stale);
   const mutating = () => calls.filter(method => !READS.has(method));
+  const waitFile = (message, check, timeout) => waitFor(message, check, timeout);
   const modelOf = (ctx, branch) => ctx.runtime().parent.parallel.approval.selections[branch].model;
 
   try {
@@ -263,6 +264,122 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       await page.close();
       evidence.mergeConflict = { workflow: ctx.flow.id, affected: refused.delegation.versions.at(-1).affected, reasons: refused.delegation.versions.at(-1).reasons };
       await rpc("workflow.control", { id: ctx.flow.id, action: "pause" });
+    }
+    // A4: failures inside the approved work, with every client closed. What the models received, the files and the saved
+    // records are read; nothing is done after the one press except what a failure needs from the outside world.
+    const a4 = async (label, { deps, extra = {}, width = 1280 }) => {
+      const runDir = join(root, label);
+      await mkdir(runDir, { recursive: true });
+      const gate = join(runDir, "parallel.release");
+      const ctx = await begin(label, { dirs: false, deps, control: () => ({ parallelGate: gate, noRevision: true, ...extra(runDir) }) }, width);
+      await delegate(ctx, { verify: false, label });
+      await ctx.page.close();
+      const baseBranch = await git("-C", ctx.repository, "branch", "--show-current");
+      const prefix = ctx.flow.number + "-" + ctx.flow.id.slice(0, 8);
+      const cfg = JSON.parse(readFileSync(control, "utf8"));
+      cfg.fixture = { repository: ctx.repository, root: runDir, branch: baseBranch, integrated: join(root, ".worktrees", "rw-" + prefix + "-int"), checks: CHECKS,
+        children: Object.fromEntries(["A", "B", "C"].map(id => [id, { path: join(root, ".worktrees", `rw-${prefix}-b-${id}`), branch: `role-workflow/${prefix}-b-${id}` }])) };
+      writeFileSync(control, JSON.stringify(cfg));
+      writeFileSync(join(runDir, "parallel.start"), "ready");
+      const branchRow = id => ctx.runtime().parent.parallel.execution?.branches[id];
+      return { ctx, runDir, gate, cfg, branchRow, prefix, baseBranch, integrated: cfg.fixture.integrated };
+    };
+    const outcomeOf = async ctx => (await ctx.view())?.outcome;
+    const claudeLogin = join(root, "claude-config", ".credentials.json");
+    if (cases.includes("auth")) {
+      writeFileSync(claudeLogin, JSON.stringify({ login: 1 }));
+      const loginFile = join(root, "login-ok");
+      const t = await a4("a4-auth", { deps: { C: ["B"] }, extra: () => ({ authGate: { branch: "B", file: loginFile } }) });
+      const { ctx } = t;
+      const rowsOf = kind => rows().slice(ctx.from).filter(row => row.kind === kind);
+      writeFileSync(t.gate, "ready");
+      await waitFile("A accepted while B waits for a login", () => t.branchRow("A")?.status === "accepted", 150000);
+      const kids = () => ctx.runtime().children;
+      const b = await waitFile("B paused for a login", () => kids().find(k => k.branchId === "B" && k.status === "paused" && k.transientPause?.auth), 120000);
+      assert(b.transientPause.auth.provider === "claude" && /로그인이 필요합니다/.test(b.detail), "B does not say it needs a login: " + b.detail);
+      assert(!kids().some(k => k.branchId === "C") && !rowsOf("parallel-first").some(r => r.branch === "C"), "the branch that follows B received something");
+      const refused = rowsOf("auth-refused").length;
+      assert(refused >= 1, "the login refusal was never served");
+      // The reopened screen says who waits for what and shows the one thing to do, reading only.
+      const page = await browser.page(ctx.planner, 390);
+      await page.getByTestId("parallel-progress").waitFor();
+      const waiting = await page.evaluate(() => document.body.innerText);
+      await page.screenshot({ path: join(root, "delegation-a4-auth-waiting.png"), fullPage: true });
+      await page.close();
+      for (const text of ["로그인 대기 B", "선행 대기 C", "첫 지시 2/3", "수락 1/3"]) assert(waiting.includes(text), "the waiting screen does not show: " + text + " in " + waiting.slice(0, 500));
+      assert(waiting.includes("claude 로그인이 필요합니다"), "the screen does not name the one action: " + waiting.slice(0, 500));
+      await new Promise(done => setTimeout(done, 12000));
+      assert(rowsOf("auth-refused").length === refused, "B was sent again while the login was missing");
+      // The login at the operating system's window: the stored credentials change. Nobody chats or clicks.
+      writeFileSync(claudeLogin, JSON.stringify({ login: 2 }));
+      writeFileSync(loginFile, "logged in");
+      const finished = await waitFile("task finished after the login", () => { const p = ctx.runtime().parent; return p.status === "completed" && p; }, 240000);
+      const cRows = rowsOf("parallel-first").filter(r => r.branch === "C");
+      assert(cRows.length === 1, "C received its first instruction " + cRows.length + " times");
+      assert(rows().slice(ctx.from).findIndex(r => r.kind === "parallel-first" && r.branch === "C") > rows().slice(ctx.from).findIndex(r => r.kind === "auth-refused"), "C received before B's login was refused");
+      assert(mutating().join() === "workflow.select-parallel", "the login needed more than the press: " + mutating());
+      assert(["A.ts", "B.ts", "C.ts"].every(file => existsSync(join(t.integrated, file))), "deliverables are missing in the integrated tree");
+      evidence.auth = { workflow: ctx.flow.id, refusedRequests: refused, cFirstReceipts: cRows.length, screen: waiting.slice(0, 400), status: finished.status, notices: (finished.notices ?? []).map(n => n.key) };
+    }
+    if (cases.includes("fix")) {
+      const marker = join(root, "transient-marker");
+      const t = await a4("a4-fix", { extra: () => ({ repairFixture: { branch: "B", check: "grep -q fixed B.ts" }, transientOnce: { branch: "C", file: marker } }) });
+      const { ctx } = t;
+      writeFileSync(t.gate, "ready");
+      const finished = await waitFile("task finished after the repair and the transient error", () => { const p = ctx.runtime().parent; return p.status === "completed" && p.verification?.length && p; }, 360000);
+      const repairs = rows().slice(ctx.from).filter(r => r.kind === "parallel-repair");
+      assert(repairs.length === 1 && repairs[0].branch === "B" && /grep -q fixed B\.ts → 종료 1/.test(repairs[0].instruction), "expected exactly one repair round carrying the failing check: " + JSON.stringify(repairs));
+      assert(rows().slice(ctx.from).filter(r => r.kind === "transient-refused").length === 1, "the transient error was not injected once");
+      assert(await git("-C", t.integrated, "show", "HEAD:B.ts") === "fixed", "the fix is not in the integrated result");
+      for (const [index, check] of CHECKS.entries()) assert(Number(readFileSync(join(t.runDir, `check-${check.id}.exit`), "utf8").trim()) === 0 && finished.verification[index].exitCode === 0, "final check " + check.id + " did not end with 0");
+      assert(t.branchRow("B").repairs === 1, "the branch did not record its repair round");
+      assert(mutating().join() === "workflow.select-parallel", "the repair needed more than the press: " + mutating());
+      const outcome = await outcomeOf(ctx);
+      assert(outcome?.state === "completed" && outcome.result.commit === finished.pushTargets[0].commit, "the outcome is not the verified result");
+      assert((finished.notices ?? []).filter(n => n.kind === "completed").length === 1, "the result was not announced exactly once");
+      evidence.fix = { workflow: ctx.flow.id, repairRounds: repairs.length, instruction: repairs[0].instruction.slice(0, 200), head: finished.pushTargets[0].commit, outcome: outcome.state };
+    }
+    if (cases.includes("limit")) {
+      const current = await rpc("workflow.status", {});
+      const limit = 3;
+      await rpc("workflow.configure", { settings: { ...current.settings, maxCycles: limit }, expectedRevision: current.settingsRevision });
+      try {
+        const t = await a4("a4-limit", { deps: { C: ["B"] }, extra: () => ({ repairFixture: { branch: "B", check: "grep -q fixed B.ts", always: true } }) });
+        const { ctx } = t;
+        writeFileSync(t.gate, "ready");
+        const settled = await waitFile("branch B left unfinished and the task settled", () => { const p = ctx.runtime().parent; return p.parallel.execution.branches.B.status === "failed" && p.status === "needs_input" && p; }, 300000);
+        const repairs = () => rows().slice(ctx.from).filter(r => r.kind === "parallel-repair");
+        const stateB = settled.parallel.execution.branches.B;
+        assert(repairs().length === limit && stateB.repairs === limit, "expected " + limit + " repair rounds (the recorded round limit), saw " + repairs().length);
+        assert(/같은 실패가 지난 시도 뒤에도 반복됩니다/.test(repairs()[1].instruction), "the repeated failure was not investigated differently");
+        assert(t.branchRow("A").status === "accepted" && !ctx.runtime().children.some(k => k.branchId === "C"), "the independent work was not finished or the dependent one started");
+        const inc = stateB.incomplete;
+        assert(inc && inc.attempts === limit && /보완 3회/.test(inc.cause) && /다시 시도/.test(inc.resume) && inc.preserved.some(row => existsSync(row.split(" ")[0])), "the unfinished result lacks cause, attempts, kept paths or the way to continue: " + JSON.stringify(inc));
+        const tip = await git("-C", ctx.runtime().children.find(k => k.branchId === "B").worktree.path, "rev-parse", "HEAD");
+        assert(inc.preserved.some(row => row.includes(tip)), "the kept commit is not the branch tip");
+        const before = rows().length;
+        await new Promise(done => setTimeout(done, 12000));
+        await restart();
+        await waitFile("state after restart", async () => (await ctx.view())?.parallel?.execution, 90000);
+        await new Promise(done => setTimeout(done, 12000));
+        assert(rows().length === before, "something was sent after the task was settled, over ticks and a restart");
+        const outcome = await outcomeOf(ctx);
+        assert(outcome.state === "incomplete" && outcome.incomplete.attempts === limit, "the outcome is not unfinished: " + JSON.stringify(outcome.state));
+        assert(!(ctx.runtime().parent.notices ?? []).some(n => n.kind === "completed"), "an unfinished task was announced as complete");
+        assert(ctx.runtime().parent.status !== "completed" && ctx.runtime().parent.verification?.length === 0, "an unfinished task was marked passed");
+        const page = await browser.page(ctx.planner, 390);
+        await page.getByTestId("parallel-incomplete").waitFor();
+        const shown = await page.evaluate(() => document.body.innerText);
+        await page.screenshot({ path: join(root, "delegation-a4-limit.png"), fullPage: true });
+        await page.close();
+        for (const text of ["미완료: 완료로 표시하지 않았습니다.", "원인:", "시도 3회", "보존:", "재개 조건:", "다시 시도"]) assert(shown.includes(text), "the unfinished screen does not show: " + text);
+        assert(mutating().join() === "workflow.select-parallel", "more than the press was needed: " + mutating());
+        evidence.limit = { workflow: ctx.flow.id, roundLimit: limit, repairRounds: repairs().length, cause: inc.cause, preserved: inc.preserved, resume: inc.resume, screen: shown.slice(0, 500) };
+        await rpc("workflow.control", { id: ctx.flow.id, action: "pause" });
+      } finally {
+        const latest = await rpc("workflow.status", {});
+        await rpc("workflow.configure", { settings: { ...latest.settings, maxCycles: current.settings.maxCycles }, expectedRevision: latest.settingsRevision });
+      }
     }
     if (cases.includes("cancel")) {
       const gateFile = join(root, "review-gate-cancel");

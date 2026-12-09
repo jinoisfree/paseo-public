@@ -845,12 +845,12 @@ try {
     writeFileSync(join(root, "design-plans-evidence.json"), JSON.stringify(evidence, null, 2));
   });
 
-  await step("A2/A3 delegation: one press, re-splits inside the approved scope, cancel, and a closed screen to the final report", async () => {
+  await step("A2/A3/A4 delegation: one press, re-splits inside the approved scope, cancel, failures repaired or reported while a closed screen waits for the final report", async () => {
     const git = await run("/usr/bin/which", ["git"]);
     assert(git.code === 0, git.stderr);
     const evidence = await delegationDaemon({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--delegation-cases") ?? "leave,3to5,3to2,brainstorm-3to5,merge-conflict,cancel").split(","),
+      cases: (option("--delegation-cases") ?? "leave,3to5,3to2,brainstorm-3to5,merge-conflict,cancel,auth,fix,limit").split(","),
       restart: async () => {
         await client?.close();
         client = null;
