@@ -845,12 +845,12 @@ try {
     writeFileSync(join(root, "design-plans-evidence.json"), JSON.stringify(evidence, null, 2));
   });
 
-  await step("A2/A3/A4 delegation: one press, re-splits inside the approved scope, cancel, failures repaired or reported while a closed screen waits for the final report", async () => {
+  /** The delegation cases run against this daemon; the caller names them. */
+  const delegationRun = async (cases, file) => {
     const git = await run("/usr/bin/which", ["git"]);
     assert(git.code === 0, git.stderr);
     const evidence = await delegationDaemon({
-      root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--delegation-cases") ?? "leave,3to5,3to2,brainstorm-3to5,merge-conflict,cancel,auth,fix,limit,rollback-manual,rollback-verifying,rollback-canceled,rollback-partial,rollback-official").split(","),
+      root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(), cases,
       restart: async () => {
         await client?.close();
         client = null;
@@ -865,7 +865,10 @@ try {
       },
       paseo, publicConfig, env, detached,
     });
-    writeFileSync(join(root, "delegation-evidence.json"), JSON.stringify(evidence, null, 2));
+    writeFileSync(join(root, file), JSON.stringify(evidence, null, 2));
+  };
+  await step("A2/A3/A4 delegation: one press, re-splits inside the approved scope, cancel, failures repaired or reported while a closed screen waits for the final report", async () => {
+    await delegationRun((option("--delegation-cases") ?? "leave,3to5,3to2,brainstorm-3to5,merge-conflict,cancel,auth,fix,limit,rollback-manual,rollback-official").split(","), "delegation-evidence.json");
   });
 
   await step("state and plugin survive a daemon restart", async () => {
@@ -1419,6 +1422,11 @@ try {
       for (const child of sent) assert((await liveApi.agents.ref(child.execute.id).refresh()).agent.archivedAt,"active branch tab");
       assert(!(await liveApi.agents.ref(planner).refresh()).agent.archivedAt,"planner was archived");
     } finally { writeFileSync(control, JSON.stringify({mode:"text",text:"2"})); }
+  });
+
+  // Last, so that the families these cases leave behind cannot disturb the scripted conversations of the steps above.
+  await step("A5 delegation states: verification in progress, cancelled and partly received tasks through the previous build and back", async () => {
+    await delegationRun((option("--delegation-states-cases") ?? "rollback-verifying,rollback-canceled,rollback-partial").split(","), "delegation-states-evidence.json");
   });
 
   await step("the plugin logged no errors", async () => {

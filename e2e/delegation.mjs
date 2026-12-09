@@ -530,7 +530,12 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
         assert(sha(held.family) === held.bytes && await remoteRefs() === held.refs, "the family or a remote ref changed under the previous build");
         await installed(pluginDir);
         return await resumeAfterReturn(held);
-      } finally { held.release(); await rm(checkout, { recursive: true, force: true }); }
+      } finally {
+        held.release();
+        await rm(checkout, { recursive: true, force: true });
+        // Leave nothing running that could answer a later scripted scenario.
+        await rpc("workflow.control", { id: ctx.flow.id, action: "pause" }).catch(() => undefined);
+      }
     };
     if (cases.includes("rollback-manual")) {
       // A5, manual switch to the build before the family existed (0eb0456): new build, previous build, new build.
