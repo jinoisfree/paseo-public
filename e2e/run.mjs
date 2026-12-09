@@ -264,7 +264,7 @@ try {
     assert(git.code === 0, git.stderr);
     const evidence = await followUpReview({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain").split(","),
+      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain,noreviewer").split(","),
       restart: async extraPath => {
         await client?.close();
         client = null;

@@ -54,7 +54,7 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
     mode: "role", scenario: `follow-up-${tag}`, followUpLog: true, ...(gate ? { followUpGate: gate } : {}), ...lists,
   });
 
-  async function begin(tag, gate, lists) {
+  async function begin(tag, gate, lists, { review = true } = {}) {
     writeFileSync(control, JSON.stringify(script(gate, tag, lists)));
     const from = rows().length;
     // A folder of its own, so no other scenario's executor makes the host add a placement notice.
@@ -67,8 +67,10 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
     const candidate = providers.find(p => p.provider === "claude"), model = candidate?.models.find(m => !m.reason);
     assert(model, "no eligible reviewer");
     const thinking = model.thinkingOptions?.find(o => o.isDefault)?.id ?? model.thinkingOptions?.[0]?.id ?? "";
-    assert((await rpc("workflow.select-plan-review", { id: flow.id, holdId: flow.heldApproval.id, enabled: true, provider: "claude", model: model.id, thinking })).ok, "review choice");
-    flow = await waitFor("first review passed", async () => main().find(w => w.id === flow.id && w.planReview?.stage === "passed"), 120000);
+    if (review) {
+      assert((await rpc("workflow.select-plan-review", { id: flow.id, holdId: flow.heldApproval.id, enabled: true, provider: "claude", model: model.id, thinking })).ok, "review choice");
+      flow = await waitFor("first review passed", async () => main().find(w => w.id === flow.id && w.planReview?.stage === "passed"), 120000);
+    } else assert((await rpc("workflow.select-plan-review", { id: flow.id, holdId: flow.heldApproval.id, enabled: false })).ok, "review declined");
     assert((await rpc("workflow.select-executor", { id: flow.id, holdId: flow.heldApproval.id, provider: "claude", model: model.id, thinking })).ok, "executor choice");
     flow = await waitFor("placement or dispatch", async () => main().find(w => w.id === flow.id && (w.placement?.stage === "choice" || w.execute?.workspaceId)), 60000);
     if (flow.placement) await rpc("workflow.select-placement", { id: flow.id, placement: "worktree" });
@@ -322,6 +324,23 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       assert(sentToReviewer(ctx.from).length === 0, "a review started for a plan without a request");
       assert(!(await view(ctx.flow.id)), "a follow-up generation was created");
       evidence.plain = { executor: 1, reviewer: 0 };
+    }
+
+    if (cases.includes("noreviewer")) {
+      // AT6-08 (no reviewer: the first plan was started without verification): nothing is delivered, one reason and action are shown.
+      const d = await newDoc("noreviewer", "검토자 없음 시험 문서");
+      const ctx = await begin("noreviewer", null, { ...standard,
+        plan: [standard.plan[0], block({ status: "note" }), submission("N 지시", "within", [d]), block({ status: "input", next: "끝" })] }, { review: false });
+      const waiting = await waitFor("a reason and action are shown", async () => {
+        const v = await view(ctx.flow.id);
+        return v?.stage === "blocked" && v.reason && v.action && v;
+      }, 180000);
+      assert(waiting.round === 0, `a round was used: ${waiting.round}`);
+      assert(sentToReviewer(ctx.from).length === 0, "something reached a reviewer");
+      assert(sentToExecutor(ctx.from, "N 지시").length === 0, "the plan reached the executor");
+      await quietFor(6000, ctx.from, "no reviewer");
+      await act(ctx.flow.id, "cancel");
+      evidence.noreviewer = { receipts: { reviewer: 0, executor: 0 }, round: waiting.round, reason: waiting.reason };
     }
 
     if (cases.includes("official-general")) {
