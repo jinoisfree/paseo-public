@@ -17,7 +17,7 @@ const control = () => {
     const settings = JSON.parse(readFileSync(controlFile, "utf8"));
     if (settings.scenario !== scenario) {
       scenario = settings.scenario;
-      turns.plan = turns.execute = turns.reviewer = turns.followReview = turns.resplit = turns.revised = 0;
+      turns.plan = turns.execute = turns.reviewer = turns.followReview = turns.resplit = turns.revised = turns.designed = 0;
     }
     return settings;
   } catch {
@@ -180,7 +180,9 @@ createServer((req, res) => {
             findings:verdict==="BLOCKED"?[{id:"F1",severity:"차단",text:"갈래를 다시 나누세요",evidence:"계획 3절"}]:[]}});
         }
       } else if (role === "plan") {
-        if (last.includes("직전 요청의 갈래별 계획을 작성하세요")) text = block(settings.parallelClicks);
+        // A brainstorm ends with the two finished plans on its first request; every later request is answered as usual.
+        if (settings.designPlans && !turns.designed++) text = block({status:"note",designPlans:settings.designPlans});
+        else if (last.includes("직전 요청의 갈래별 계획을 작성하세요")) text = block(settings.parallelClicks);
         else if (settings.basisPlan && (last.includes("인계서의 개발 기준을 확인하세요") || last.includes("이전 병렬 작업")))
           text = block(settings.basisPlan);
         else if (settings.parallelFollowUp && last.includes("후속 계획 검증 결과를"))

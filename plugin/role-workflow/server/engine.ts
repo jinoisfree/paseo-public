@@ -3101,6 +3101,9 @@ export class WorkflowEngine {
         resumed: false,
         answers: true,
       };
+      // The goal is the planner's own opening request. A brainstorm ends without an admitted planner turn, so it is read here;
+      // otherwise the first reviewer answer would carry its instruction in as the goal of the whole task and of every branch.
+      if (!w.goal && w.plan?.id === agentId && w.brainstorm && goal.trim()) w.goal = goal.slice(0, 32000);
       await this.designPlansTurn(w, agentId, text, failed, userText(request), messageIds);
       if (w.contract >= 8 && w.mode === "undecided" && w.plan?.id === agentId) {
         const label = userText(request || goal).trim();
@@ -3287,7 +3290,7 @@ export class WorkflowEngine {
     if (w.status === "paused" && w.pending?.retry && w.pending.stage === "queued" &&
         w.pending.role === role && failed === null && this.sideDecision(w, role, text))
       w.status = "active";
-    if (!w.goal) w.goal = goal.slice(0, 32000);
+    if (!w.goal && role === "plan") w.goal = goal.slice(0, 32000);
     w.inbox = { ...turn, resumed, answers };
     await this.save();
     await this.advance(w);

@@ -52,7 +52,9 @@ export function checkResplit(d: Delegation, plan: Plan): ResplitCheck {
     else if (now.command !== check.command) reasons.push(`승인한 검사 ${check.id}의 명령이 바뀌었습니다`);
   }
   const approvedRequirements = d.requirements.map(r => r.id);
-  if (approvedRequirements.length) {
+  // Without approved requirements nothing says what a re-split must keep, so it cannot be approved by the host.
+  if (!approvedRequirements.length) reasons.push("승인한 계획에 요구(requirements)가 없어 재분할이 요구를 보존하는지 판정할 수 없습니다");
+  else {
     const named = (plan.requirements ?? []).map(r => r.id);
     const added = named.filter(id => !approvedRequirements.includes(id));
     if (added.length) reasons.push(`승인하지 않은 요구가 늘었습니다: ${added.join(", ")}`);

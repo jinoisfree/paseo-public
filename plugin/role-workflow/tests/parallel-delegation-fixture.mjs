@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRepoProbe } from '../server/git.ts';
 import { fixture, block, choice } from './brainstorm-fixture.mjs';
+import { example } from './design-plans-fixture.mjs';
 
 export { choice, block };
 /** A second assignment, so that "individual exception" and "units that cannot be merged" can be told apart. */
@@ -26,7 +27,7 @@ export const planOf = (base, branches, extra = {}) => ({
  * A contract 9 parallel parent whose first plan (three units) is held for approval. Nothing is started; the
  * assignments, the review policy and the replies of the fake conversations are driven by the tests.
  */
-export async function delegated(t, { Engine, contract = 9 } = {}) {
+export async function delegated(t, { Engine, contract = 9, brainstormed = false, firstExtra = {} } = {}) {
   const f = await fixture(t, { contract, mode: 'undecided', probe: createRepoProbe(), ...(Engine ? { Engine } : {}) });
   const repository = path.join(f.dir, 'repository');
   await mkdir(repository);
@@ -45,7 +46,15 @@ export async function delegated(t, { Engine, contract = 9 } = {}) {
   ];
   f.port.reviewerModes = async () => ({ enabled: true, modes: ['auto'] });
   const base = git(repository, ['rev-parse', 'HEAD']);
-  await f.say('병렬개발', 'plan', planOf(base, ['A', 'B', 'C'].map(id => unit(id))));
+  if (brainstormed) {
+    // The main flow: the planner finished both plans in the brainstorm, and the user chose the parallel one.
+    await f.say('브레인스토밍');
+    const plans = example();
+    plans.requirements.requiredBaseCommit = base;
+    await f.say('', 'note', { designPlans: plans });
+    const chosen = await f.engine.selectMode(f.id, 'parallel');
+    if (!chosen.ok) throw new Error(chosen.detail);
+  } else await f.say('병렬개발', 'plan', planOf(base, ['A', 'B', 'C'].map(id => unit(id)), firstExtra));
   const parent = await f.live();
   const clicks = [];
   const start = async ({ selections, common = false, review = { enabled: true, ...choice } } = {}) => {

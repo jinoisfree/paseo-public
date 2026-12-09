@@ -7,6 +7,19 @@ import { parallelBrowser } from "./parallel-browser.mjs";
 const READS = new Set(["workflow.status", "workflow.models", "workflow.review-options", "workflow.repositories", "workflow.progress", "workflow.review-pins"]);
 const REQUIREMENTS = ["REQ1", "REQ2", "REQ3"].map(id => ({ id, text: "요구 " + id }));
 const CHECKS = [{ id: "diff", command: "git diff --check" }, { id: "files", command: "test -f A.ts && test -f B.ts && test -f C.ts" }];
+// The brainstorm case: the planner finished both plans (AC1~AC3, checks C1/C2) and the user chose the parallel one.
+const DESIGN_REQUIREMENTS = [["AC1", "목록 명령이 문서 이름을 정렬해 보여 준다"], ["AC2", "이름 바꾸기 명령이 대상이 없으면 오류로 끝난다"], ["AC3", "사용 안내가 두 명령의 예시를 담는다"]].map(([id, text]) => ({ id, text }));
+const DESIGN_CHECKS = [{ id: "C1", command: "git diff --check" }, { id: "C2", command: "test -f A.ts && test -f B.ts && test -f C.ts" }];
+const designPlansOf = base => ({
+  requirements: { goal: "문서 정리 도구에 목록 보기와 이름 바꾸기, 사용 안내를 더한다", scope: ["tools/docs 아래 명령"], exclusions: [], base: "이 저장소의 main 기준",
+    requiredBaseCommit: base, acceptance: DESIGN_REQUIREMENTS, checks: DESIGN_CHECKS },
+  general: { steps: DESIGN_REQUIREMENTS.map((r, i) => ({ title: "단계 " + (i + 1), targets: ["src/" + "abc"[i]], deliverable: "결과 " + (i + 1), covers: [r.id], checks: ["C1", "C2"] })) },
+  parallel: {
+    countReason: "세 폴더가 서로 다른 파일을 쓰므로 세 갈래가 맞다",
+    branches: DESIGN_REQUIREMENTS.map((r, i) => ({ id: "ABC"[i], title: "갈래 " + "ABC"[i], files: ["src/" + "abc"[i]], dependsOn: [], difficulty: "보통", deliverable: "결과 " + (i + 1), covers: [r.id], checks: ["C1"] })),
+    integration: { order: ["A", "B", "C"], checks: ["C1", "C2"] },
+  },
+});
 const unit = (id, extra = {}) => ({ id, title: id, files: [`src/${id.toLowerCase()}`], dependsOn: [], difficulty: "보통", covers: ["REQ" + (1 + "ABC".indexOf(id))], ...extra });
 
 /**
@@ -31,14 +44,15 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
     const base = await git("-C", repository, "rev-parse", "HEAD");
     const plan = (branches, extra = {}) => ({
       status: "plan", summary: "병렬 계획 " + tag, next: "갈래별 실행", requiredBaseCommit: base, branches,
-      recommendedBranches: branches.length, requirements: REQUIREMENTS, requiredChecks: settings.checks ?? CHECKS, ...extra,
+      recommendedBranches: branches.length, requirements: settings.requirements ?? REQUIREMENTS, requiredChecks: settings.checks ?? CHECKS, ...extra,
     });
     const v1 = plan(["A", "B", "C"].map(id => ({ ...unit(id), files: settings.dirs === false ? [id + ".ts"] : [`src/${id.toLowerCase()}`] })));
-    writeFileSync(control, JSON.stringify({ mode: "role", scenario: "deleg-" + tag, parallelClicks: v1, ...(settings.control?.(plan, base, repository) ?? {}) }));
+    writeFileSync(control, JSON.stringify({ mode: "role", scenario: "deleg-" + tag, parallelClicks: v1, ...(settings.designed ? { designPlans: designPlansOf(base) } : {}), ...(settings.control?.(plan, base, repository) ?? {}) }));
     const from = rows().length;
-    const planner = await runAgent("병렬 위임 시험 " + tag, "claude", repository);
+    const planner = await runAgent(settings.designed ? "브레인스토밍" : "병렬 위임 시험 " + tag, "claude", repository);
     const page = await browser.page(planner, width);
-    await page.getByRole("button", { name: "병렬개발", exact: true }).click();
+    // Either the planner's two finished plans are chosen on the card, or the parallel mode is picked and the plan requested.
+    await page.getByRole("button", { name: settings.designed ? "병렬개발로 진행 · 3갈래" : "병렬개발", exact: true }).click();
     const view = async () => (await rpc("workflow.status", {})).workflows.find(w => w.planAgentId === planner);
     const flow = await waitFor("held parallel plan " + tag, async () => { const w = await view(); return w?.heldApproval && w; }, 90000);
     const runtime = () => JSON.parse(readFileSync(join(home, "role-workflow", "parallel-v3", flow.id + ".json"), "utf8"));
@@ -70,11 +84,19 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
     await page.screenshot({ path: join(root, `delegation-${label}-before.png`), fullPage: true });
     calls.length = 0;
     await page.getByRole("button", { name: start, exact: true }).click();
-    // With verification on the screen stays on the delegation notice; without it the start is immediate and the rows replace the card.
-    if (verify) await page.getByText("맡겼습니다. 이 화면을 닫고 자리를 떠도 됩니다.", { exact: true }).waitFor();
-    await page.screenshot({ path: join(root, `delegation-${label}-saved.png`), fullPage: true });
+    // The saved delegation (the family file) is the evidence of the press. What the screen shows next depends on how fast the
+    // reviewer answers: the delegation notice, or already the reason why a re-split was not carried over. Either is accepted.
     const saved = await waitFor("the delegation saved with the press", () => ctx.runtime().parent.parallel.delegation, 30000);
     assert(saved?.state === "active" && saved.generation === 1, "the delegation was not saved with the press");
+    // The notice or the refusal reason is on screen until the start happens; once branches run, the rows replace the card.
+    if (verify) {
+      const notice = page.getByText("맡겼습니다. 이 화면을 닫고 자리를 떠도 됩니다.", { exact: true });
+      const refusal = page.getByText("다시 나눈 계획은 승인한 범위를 벗어나 자동으로 시작하지 않았습니다.", { exact: true });
+      await waitFor("the delegation notice or the refusal reason on screen", async () =>
+        await notice.isVisible() || await refusal.isVisible() || !!ctx.runtime().parent.parallel.execution, 30000)
+        .catch(async error => { await page.screenshot({ path: join(root, `delegation-${label}-no-notice.png`), fullPage: true }); throw new Error(error.message + " / screen: " + (await page.evaluate(() => document.body.innerText)).slice(0, 800)); });
+    }
+    await page.screenshot({ path: join(root, `delegation-${label}-saved.png`), fullPage: true });
     return { start, saved };
   };
   const firsts = (from) => rows().slice(from).filter(row => row.kind === "parallel-first");
@@ -141,13 +163,13 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
     }
     // A3 scenarios.
     const resplit = (tag, verdicts, revised, extra = {}) => ({ control: (plan, base) => ({ resplit: { verdicts, revised: revised(plan, base) }, ...extra }) });
-    const five = plan => [plan([
-      { ...unit("A"), files: ["src/a/one"], from: ["A"], covers: ["REQ1"] },
-      { ...unit("A2"), files: ["src/a/two"], from: ["A"], dependsOn: ["A"], covers: ["REQ1"] },
-      { ...unit("B"), from: ["B"] },
-      { ...unit("C"), files: ["src/c/one"], from: ["C"], covers: ["REQ3"] },
-      { ...unit("C2"), files: ["src/c/two"], from: ["C"], covers: ["REQ3"] },
-    ])];
+    const five = (prefix = "REQ") => plan => { const c = n => [prefix + n]; return [plan([
+      { ...unit("A"), files: ["src/a/one"], from: ["A"], covers: c(1) },
+      { ...unit("A2"), files: ["src/a/two"], from: ["A"], dependsOn: ["A"], covers: c(1) },
+      { ...unit("B"), from: ["B"], covers: c(2) },
+      { ...unit("C"), files: ["src/c/one"], from: ["C"], covers: c(3) },
+      { ...unit("C2"), files: ["src/c/two"], from: ["C"], covers: c(3) },
+    ])]; };
     const two = plan => [plan([
       { id: "AB", title: "AB", files: ["src/a", "src/b"], dependsOn: [], difficulty: "보통", from: ["A", "B"], covers: ["REQ1", "REQ2"] },
       { ...unit("C"), from: ["C"] },
@@ -156,28 +178,44 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       { ...unit("A"), from: ["A"] },
       { id: "BC", title: "BC", files: ["src/b", "src/c"], dependsOn: [], difficulty: "보통", from: ["B", "C"], covers: ["REQ2", "REQ3"] },
     ])];
-    for (const [name, revised, expected, width] of [["3to5", five, ["A", "A2", "B", "C", "C2"], 390], ["3to2", two, ["AB", "C"], 1280]]) {
+    for (const [name, revised, expected, width] of [["3to5", five(), ["A", "A2", "B", "C", "C2"], 390], ["3to2", two, ["AB", "C"], 1280], ["brainstorm-3to5", five("AC"), ["A", "A2", "B", "C", "C2"], 1280]]) {
       if (!cases.includes(name)) continue;
       const acceptGate = join(root, `accept-${name}`);
-      const ctx = await begin(name, resplit(name, ["BLOCKED", "APPROVED"], revised, { acceptGate }), width);
+      // brainstorm-3to5: the parallel plan comes from the planner's finished plans (acceptance criteria AC1~AC3), not from a plan request.
+      const designed = name.startsWith("brainstorm");
+      const ctx = await begin(name, { ...resplit(name, ["BLOCKED", "APPROVED"], revised, { acceptGate }), ...(designed ? { designed: true, requirements: DESIGN_REQUIREMENTS, checks: DESIGN_CHECKS } : {}) }, width);
       const first = ctx.runtime().parent.parallel.planVersion;
+      if (designed) {
+        const adopted = ctx.runtime().parent.parallel.plan;
+        assert(JSON.stringify(adopted.requirements.map(r => r.id)) === '["AC1","AC2","AC3"]' && adopted.branches.every((b, i) => b.covers?.join() === "AC" + (i + 1)), "the brainstorm's acceptance criteria did not reach the parallel plan");
+      }
       const { saved } = await delegate(ctx, { verify: true, special: { C: y }, label: name });
       await ctx.page.close();
       await waitFor("the revised plan", () => rows().slice(ctx.from).some(row => row.kind === "parallel-revision"), 120000);
       const second = await waitFor("new version carried over", () => { const p = ctx.runtime().parent.parallel; return p.planVersion !== first && p.approval?.planVersion === p.planVersion && p; }, 120000);
       assert(second.plan.branches.map(b => b.id).join() === expected.join(), "the revised plan is not the scripted one");
+      // The carried-over approval is saved before the fake reviewer has read the new request, so wait for it.
+      await waitFor("the reviewer received the new version", () => reviews(ctx.from).length >= 2, 60000);
       assert(reviews(ctx.from).length === 2 && reviews(ctx.from).map(r => r.planHash).join() === [first, second.planVersion].join(), "the reviewer did not receive both versions once each");
       assert(firsts(ctx.from).length === 0 || reviews(ctx.from).length === 2, "something was sent before the new version was verified");
       const table = ctx.runtime().parent.parallel.delegation.versions;
       assert(table.length === 1 && table[0].outcome === "accepted" && table[0].planVersion === second.planVersion, "the correspondence table is missing");
+      if (designed) {
+        const kept = ctx.runtime().parent.parallel.delegation;
+        assert(kept.requirements.map(r => r.id).join() === "AC1,AC2,AC3" && kept.units.map(u => u.covers.join()).join() === "AC1,AC2,AC3", "the delegation did not keep the acceptance criteria");
+        const carried = new Set(second.plan.branches.flatMap(b => b.covers ?? []));
+        assert(["AC1", "AC2", "AC3"].every(id => carried.has(id)), "the re-split lost an acceptance criterion");
+        assert(table[0].branches.flatMap(b => b.covers).sort().join() === "AC1,AC1,AC2,AC3,AC3", "the correspondence table lost an acceptance criterion");
+      }
       const expectedFirst = expected.filter(id => id !== "A2");
       const got = await waitFor("first deliveries of the ready branches", () => firsts(ctx.from).length >= expectedFirst.length && firsts(ctx.from), 120000);
       assert(got.map(row => row.branch).sort().join() === expectedFirst.slice().sort().join(), "unexpected first receipts: " + got.map(r => r.branch));
       assert(got.every(row => row.version === second.planVersion), "a first instruction carried the old version");
-      const want = id => name === "3to5" ? (id.startsWith("C") ? y.id : x.id) : (id === "C" ? y.id : x.id);
+      const five5 = name.endsWith("3to5");
+      const want = id => five5 ? (id.startsWith("C") ? y.id : x.id) : (id === "C" ? y.id : x.id);
       for (const row of got) assert(second.approval.selections[row.branch].model === want(row.branch), "the assignment of " + row.branch + " was not inherited");
       assert(Object.keys(ctx.runtime().parent.parallel.approval.selections).sort().join() === expected.slice().sort().join(), "stale branches remained in the assignment");
-      if (name === "3to5") {
+      if (five5) {
         writeFileSync(acceptGate, "accept");
         const all = await waitFor("dependent first receipt", () => firsts(ctx.from).some(row => row.branch === "A2") && firsts(ctx.from), 120000);
         assert(all.length === 5, "dependent sent twice or missing: " + all.map(r => r.branch));
@@ -191,7 +229,7 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       await restart();
       await waitFor("state after restart", async () => (await ctx.view())?.parallel?.execution, 90000);
       await new Promise(done => setTimeout(done, 6000));
-      assert(firsts(ctx.from).length === (name === "3to5" ? 5 : counts), "a duplicate or old pass delivered again");
+      assert(firsts(ctx.from).length === (five5 ? 5 : counts), "a duplicate or old pass delivered again");
       assert(new Set(firsts(ctx.from).map(r => r.deliveryId)).size === firsts(ctx.from).length, "a delivery id repeated");
       evidence[name] = { workflow: ctx.flow.id, versions: [first, second.planVersion], branches: expected, mutating: mutating(), table: table[0].branches, generation: saved.generation };
       writeFileSync(acceptGate, "end");

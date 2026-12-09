@@ -259,3 +259,64 @@ test('resplit check: the pure rules', () => {
   assert.equal(checkResplit({ ...approved, common: false, selections: { A: choice, B: other, C: choice } }, fewer).ok, false);
   assert.deepEqual(checkResplit({ ...approved, common: false, selections: { A: choice, B: other, C: choice } }, fewer).affected, ['A']);
 });
+
+const brainstormSplit = (covers = ['AC1', 'AC2', 'AC3']) => [
+  { id: 'A', title: 'a1', files: ['tools/docs/list.ts'], dependsOn: [], difficulty: '낮음', from: ['A'], covers: covers.includes('AC1') ? ['AC1'] : [] },
+  { id: 'D', title: 'a2', files: ['tools/docs/list.test.ts'], dependsOn: [], difficulty: '낮음', from: ['A'], covers: [] },
+  { id: 'B', title: 'b', files: ['tools/docs/rename.ts', 'tools/docs/rename.test.ts'], dependsOn: [], difficulty: '보통', from: ['B'], covers: covers.includes('AC2') ? ['AC2'] : [] },
+  { id: 'C', title: 'c', files: ['docs/usage.md'], dependsOn: ['B'], difficulty: '낮음', from: ['C'], covers: covers.includes('AC3') ? ['AC3'] : [] },
+];
+const designChecks = [{ id: 'C1', command: 'npm test' }, { id: 'C2', command: 'npm run typecheck' }];
+const designRequirements = [
+  { id: 'AC1', text: '목록 명령이 문서 이름을 정렬해 보여 준다' },
+  { id: 'AC2', text: '이름 바꾸기 명령이 대상이 없으면 오류로 끝난다' },
+  { id: 'AC3', text: '사용 안내가 두 명령의 예시를 담는다' },
+];
+
+test('AT3-13 a parallel plan chosen from the brainstorm delegates every acceptance criterion, and a re-split must keep them', async t => {
+  const x = await delegated(t, { brainstormed: true });
+  const stored = (await x.f.live()).parallel.plan;
+  assert.deepEqual(stored.requirements, designRequirements);
+  assert.deepEqual(stored.branches.map(b => [b.id, b.covers]), [['A', ['AC1']], ['B', ['AC2']], ['C', ['AC3']]]);
+  assert.equal((await x.start({ common: true })).ok, true);
+  const d = (await x.f.live()).parallel.delegation;
+  assert.deepEqual(d.requirements, designRequirements);
+  assert.deepEqual(d.units.map(u => [u.id, u.covers]), [['A', ['AC1']], ['B', ['AC2']], ['C', ['AC3']]]);
+  // A re-split that drops AC3 is not approved: no approval, nothing started, the reason names the criterion.
+  const extra = { requirements: designRequirements, requiredChecks: designChecks };
+  let w = await blockedThenPlan(x, brainstormSplit(['AC1', 'AC2']), extra);
+  assert.equal(w.parallel.approval, undefined);
+  assert.equal((await x.table()).at(-1).outcome, 'refused');
+  assert.deepEqual((await x.table()).at(-1).reasons, ['승인한 요구가 갈래에 없습니다: AC3']);
+  assert.equal(Object.keys(await x.children()).length, 0);
+  assert.equal(x.f.sent.filter(row => row.id !== 'A' && row.id !== (w.reviewer?.id)).length, 0);
+});
+
+test('AT3-13b the same split keeping every acceptance criterion is carried over without another click', async t => {
+  const x = await delegated(t, { brainstormed: true });
+  assert.equal((await x.start({ common: true })).ok, true);
+  const w = await blockedThenPlan(x, brainstormSplit(), { requirements: designRequirements, requiredChecks: designChecks });
+  const row = (await x.table()).at(-1);
+  assert.equal(row.outcome, 'accepted', row.reasons.join(' '));
+  assert.equal(w.parallel.approval.planVersion, w.parallel.planVersion);
+  // The task's goal is the planner's opening request, never the reviewer's instruction that answered first.
+  assert.ok(w.goal && !/읽기 전용 계획 검증|planHash/.test(w.goal), 'goal: ' + w.goal.slice(0, 80));
+  assert.deepEqual(row.branches.map(b => [b.id, b.from, b.covers]), [['A', ['A'], ['AC1']], ['D', ['A'], []], ['B', ['B'], ['AC2']], ['C', ['C'], ['AC3']]]);
+  assert.equal(x.clicks.length, 1);
+});
+
+test('AT3-14 a delegation without approved requirements never approves a re-split by itself', async t => {
+  const x = await delegated(t, { firstExtra: { requirements: undefined } });
+  assert.equal((await x.start({ common: true })).ok, true);
+  const d = (await x.f.live()).parallel.delegation;
+  assert.deepEqual(d.requirements, []);
+  const kept = ['A', 'B', 'C'].map(id => unit(id, { from: [id] }));
+  const w = await blockedThenPlan(x, kept, { requirements: undefined });
+  assert.equal(w.parallel.approval, undefined);
+  assert.equal((await x.table()).at(-1).outcome, 'refused');
+  assert.match((await x.table()).at(-1).reasons.join(' '), /요구\(requirements\)가 없어/);
+  assert.equal(Object.keys(await x.children()).length, 0);
+  assert.equal(x.clicks.length, 1);
+  assert.equal(x.received(await x.reviewer()).length, 1, 'the new version was not sent to the reviewer');
+  assert.equal(checkResplit(d, { ...planOf(x.base, kept), requirements: undefined }).ok, false);
+});

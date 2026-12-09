@@ -120,7 +120,9 @@ export function parallelPlanOf(plans: DesignPlans) {
   if (!p) return null;
   return {
     ...(plans.requirements.requiredBaseCommit ? { requiredBaseCommit: plans.requirements.requiredBaseCommit } : {}),
-    branches: p.branches.map(({ id, title, files, dependsOn, difficulty }) => ({ id, title, files, dependsOn, difficulty })),
+    // The acceptance criteria are the requirements the delegation keeps; each branch names the ones it carries.
+    requirements: plans.requirements.acceptance.map(({ id, text }) => ({ id, text })),
+    branches: p.branches.map(({ id, title, files, dependsOn, difficulty, covers }) => ({ id, title, files, dependsOn, difficulty, covers })),
     recommendedBranches: p.branches.length,
     requiredChecks: plans.requirements.checks,
   };
