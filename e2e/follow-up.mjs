@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { withOfficialUpdate } from "./official-update.mjs";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -12,7 +13,7 @@ const block = payload => `<paseo-workflow>${JSON.stringify({ summary: payload.st
  * the fake model really received. The three rollback cases swap the plugin to the previous build
  * while one follow-up request is held in flight, then bring the new build back and release it.
  */
-export async function followUpReview({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases }) {
+export async function followUpReview({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases, restart, paseo, publicConfig, env, detached }) {
   const rows = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
   const stateFile = join(home, "role-workflow", "state.json");
   const main = () => JSON.parse(readFileSync(stateFile, "utf8")).workflows;
@@ -34,26 +35,27 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
   };
 
   // The script a planner follows: first plan, record, review of the result, two follow-up versions, record.
-  const script = (gate, tag) => ({
-    mode: "role", scenario: `follow-up-${tag}`, followUpLog: true, ...(gate ? { followUpGate: gate } : {}),
+  const submission = (next, scope = "within", documents = [doc]) => block({ status: "plan", next, followUpReview: { documents, scope } });
+  const verdictBlock = (verdict, scope = "within") => block({ status: "result", planReview: { planHash: "__PLAN_HASH__", verdict, scope,
+    findings: verdict === "BLOCKED" ? [{ id: "F1", severity: "차단", text: "시험 보완", evidence: "문서 1절" }] : [] } });
+  const standard = {
     plan: [
       block({ status: "plan", next: "docs/changes/follow-up/handoff.md 구현" }),
       block({ status: "note" }),
-      block({ status: "plan", next: "B 지시", followUpReview: { documents: [doc], scope: "within" } }),
-      block({ status: "plan", next: "C 지시", followUpReview: { documents: [doc], scope: "within" } }),
+      submission("B 지시"),
+      submission("C 지시"),
       block({ status: "note" }),
       block({ status: "input", next: "끝" }),
     ],
-    reviewer: [
-      block({ status: "result", planReview: { planHash: "__PLAN_HASH__", verdict: "APPROVED", scope: "within", findings: [] } }),
-      block({ status: "result", planReview: { planHash: "__PLAN_HASH__", verdict: "BLOCKED", scope: "within", findings: [{ id: "F1", severity: "차단", text: "시험 보완", evidence: "문서 1절" }] } }),
-      block({ status: "result", planReview: { planHash: "__PLAN_HASH__", verdict: "APPROVED", scope: "within", findings: [] } }),
-    ],
+    reviewer: [verdictBlock("APPROVED"), verdictBlock("BLOCKED"), verdictBlock("APPROVED")],
     execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "input", next: "후속 구현 완료" })],
+  };
+  const script = (gate, tag, lists = standard) => ({
+    mode: "role", scenario: `follow-up-${tag}`, followUpLog: true, ...(gate ? { followUpGate: gate } : {}), ...lists,
   });
 
-  async function begin(tag, gate) {
-    writeFileSync(control, JSON.stringify(script(gate, tag)));
+  async function begin(tag, gate, lists) {
+    writeFileSync(control, JSON.stringify(script(gate, tag, lists)));
     const from = rows().length;
     // A folder of its own, so no other scenario's executor makes the host add a placement notice.
     const repository = join(root, `follow-up-${tag}`);
@@ -135,6 +137,198 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       writeFileSync(gate, "go");
       evidence[stage] = await finishAndCount(ctx, stage);
       writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
+    }
+
+    // ---- Cases that the engine-level tests also cover, repeated here against the real daemon and the fake models' receipts.
+    const status = async id => (await rpc("workflow.status", {})).workflows.find(w => w.id === id);
+    const view = async id => (await status(id))?.followUp ?? null;
+    const newDoc = async (tag, text) => {
+      const file = join(work, "docs", `follow-up-${tag}.md`);
+      writeFileSync(file, text);
+      return file;
+    };
+    const sentToReviewer = (from, text) => requests(from, "reviewer", "후속 계획을 읽기 전용으로 검증하세요").filter(row => !text || row.request.includes(text));
+    const sentToExecutor = (from, text) => rows().slice(from).filter(row => row.role === "execute" && row.request && (!text || row.request.includes(text)));
+    const copiesIn = request => [...request.matchAll(/^고정 사본: (.+)$/gm)].map(match => match[1]);
+    const act = (id, action) => rpc("workflow.follow-up-action", { id, action });
+    const quietFor = async (ms, from, label) => {
+      const before = rows().length;
+      await new Promise(done => setTimeout(done, ms));
+      assert(rows().length === before, `${label}: model traffic during a quiet period`);
+    };
+
+    if (cases.includes("cancel")) {
+      // AT6-05 (reviewing): the user cancels while the reviewer holds the request; a late APPROVED and a restart change nothing.
+      const d = await newDoc("cancel", "취소 시험 문서");
+      const gate = join(root, "follow-up-release-cancel");
+      const ctx = await begin("cancel", { on: "review", file: gate }, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], submission("B 지시", "within", [d]), block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED")] });
+      await waitFor("review request in flight", async () => sentToReviewer(ctx.from, "B 지시").length === 1);
+      const mark = rows().length;
+      const canceled = await act(ctx.flow.id, "cancel");
+      assert(canceled.ok, `cancel refused: ${canceled.detail}`);
+      writeFileSync(gate, "go");
+      await new Promise(done => setTimeout(done, 6000));
+      await restart();
+      await rpc("workflow.status", {});
+      await new Promise(done => setTimeout(done, 8000));
+      const after = await view(ctx.flow.id);
+      assert(after?.stage === "canceled", `a cancelled generation came back: ${JSON.stringify(after)}`);
+      assert(rows().slice(mark).filter(row => row.request).length === 0, "requests were sent after the cancellation");
+      assert(sentToReviewer(ctx.from, "B 지시").length === 1 && sentToExecutor(ctx.from, "B 지시").length === 0, "cancel: reviewer or executor received more");
+      evidence.cancel = { receipts: { reviewer: 1, executor: 0 }, stage: after.stage };
+    }
+
+    if (cases.includes("limit")) {
+      // AT6-06: every version is BLOCKED; the sixth never reaches the reviewer, the executor gets nothing, a person decides.
+      const d = await newDoc("limit", "횟수 시험 문서");
+      const versions = [1, 2, 3, 4, 5, 6].map(n => submission(`B${n} 지시`, "within", [d]));
+      const ctx = await begin("limit", null, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], ...versions, block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), ...[1, 2, 3, 4, 5].map(() => verdictBlock("BLOCKED"))] });
+      const waiting = await waitFor("limit wait", async () => (await view(ctx.flow.id))?.stage === "limit" && (await view(ctx.flow.id)), 240000);
+      assert(waiting.round === 5 && waiting.maxRounds === 5, `rounds ${waiting.round}/${waiting.maxRounds}`);
+      assert(sentToReviewer(ctx.from).length === 5, `reviewer receipts ${sentToReviewer(ctx.from).length}`);
+      assert(sentToReviewer(ctx.from, "B6 지시").length === 0, "the sixth version reached the reviewer");
+      assert(sentToExecutor(ctx.from, "고정 사본").length === 0, "the executor received a follow-up version");
+      assert(waiting.reason && waiting.action, "the limit shows no reason and action");
+      assert((await status(ctx.flow.id)).status === "needs_input", "the job is not waiting for a person");
+      await quietFor(6000, ctx.from, "limit");
+      assert((await view(ctx.flow.id)).round === 5, "a new version reset the round count");
+      await act(ctx.flow.id, "cancel");
+      evidence.limit = { receipts: { reviewer: 5, executor: 0 }, round: waiting.round, stage: waiting.stage };
+    }
+
+    if (cases.includes("scope")) {
+      // AT6-11 (planner declares the plan outside the delegation): nothing reaches the executor until the user approves.
+      const d = await newDoc("scope", "범위 시험 문서");
+      const ctx = await begin("scope", null, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], submission("S 지시", "outside", [d]), block({ status: "note" }), block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED")] });
+      const waiting = await waitFor("scope wait", async () => (await view(ctx.flow.id))?.stage === "scope" && (await view(ctx.flow.id)), 120000);
+      assert(waiting.reason && waiting.action, "scope wait shows no reason and action");
+      assert(sentToExecutor(ctx.from, "고정 사본").length === 0, "the executor received the plan before the user decided");
+      await restart();
+      await rpc("workflow.status", {});
+      await quietFor(8000, ctx.from, "scope restart");
+      assert((await view(ctx.flow.id)).stage === "scope", "the scope wait did not survive the restart");
+      assert(sentToExecutor(ctx.from, "고정 사본").length === 0, "the executor received the plan after a restart");
+      const approved = await act(ctx.flow.id, "approve");
+      assert(approved.ok, `approve refused: ${approved.detail}`);
+      await waitFor("delivered after approval", async () => (await view(ctx.flow.id))?.stage === "delivered", 60000);
+      await waitFor("executor receipt", async () => sentToExecutor(ctx.from, "S 지시").length >= 1, 60000);
+      await quietFor(5000, ctx.from, "after approval");
+      assert(sentToExecutor(ctx.from, "S 지시").length === 1, `executor receipts ${sentToExecutor(ctx.from, "S 지시").length}`);
+      assert(sentToReviewer(ctx.from).length === 1, "the approval caused another review");
+      evidence.scope = { receipts: { reviewer: 1, executor: 1 } };
+    }
+
+    if (cases.includes("replace")) {
+      // AT6-12 (b): the document changes after the reviewer received d1 and before the pass reaches the executor.
+      const D1 = "고정본 시험 d1 원문", D2 = "고정본 시험 d2 원문";
+      const d = await newDoc("replace", D1);
+      const gate = join(root, "follow-up-release-replace");
+      const ctx = await begin("replace", { on: "record", file: gate }, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], submission("D1 지시", "within", [d]), block({ status: "note" }),
+          submission("D2 지시", "within", [d]), block({ status: "note" }), block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED"), verdictBlock("APPROVED")] });
+      await waitFor("recording request in flight", async () => requests(ctx.from, "plan", "후속 계획 검증 결과를").length >= 1);
+      const first = sentToReviewer(ctx.from, "D1 지시");
+      assert(first.length === 1 && first[0].request.includes(D1), "the reviewer did not receive d1");
+      assert(copiesIn(first[0].request).every(file => readFileSync(file, "utf8") === D1), "the reviewer's fixed copy is not d1");
+      writeFileSync(d, D2);
+      writeFileSync(gate, "go");
+      await waitFor("resubmission and second review", async () => sentToReviewer(ctx.from, "D2 지시").length === 1, 120000);
+      assert(sentToExecutor(ctx.from, "D1 지시").length === 0, "the executor received the replaced version");
+      const second = sentToReviewer(ctx.from, "D2 지시")[0];
+      assert(second.request.includes(D2) && copiesIn(second.request).every(file => readFileSync(file, "utf8") === D2), "the second review did not read d2 bytes");
+      await waitFor("executor receives d2", async () => sentToExecutor(ctx.from, "D2 지시").length === 1, 120000);
+      const delivered = sentToExecutor(ctx.from, "D2 지시")[0];
+      assert(delivered.request.includes(D2) && !delivered.request.includes(D1), "the executor input is not d2 only");
+      assert(copiesIn(delivered.request).every(file => readFileSync(file, "utf8") === D2), "the executor's fixed copy is not d2");
+      assert((await view(ctx.flow.id)).round === 2, "the round after resubmission is not 2");
+      evidence.replace = { receipts: { reviewer: 2, executor: 1 }, round: 2 };
+    }
+
+    if (cases.includes("delivered")) {
+      // AT6-13 (a): a delivered generation, the executor still running, then new build, previous build, new build.
+      const d = await newDoc("delivered", "전달 뒤 왕복 문서");
+      const gate = join(root, "follow-up-release-delivered");
+      const ctx = await begin("delivered", { on: "execute", file: gate }, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], submission("B 지시", "within", [d]), block({ status: "note" }),
+          submission("N 지시", "within", [d]), block({ status: "note" }), block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED"), verdictBlock("APPROVED")],
+        execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "result", summary: "B 완료" }), block({ status: "result", summary: "N 완료" })] });
+      await waitFor("executor holds the delivered plan", async () => sentToExecutor(ctx.from, "B 지시").length === 1, 120000);
+      const delivered = await waitFor("delivered generation", async () => (await view(ctx.flow.id))?.stage === "delivered" && (await view(ctx.flow.id)));
+      const record = () => main().find(w => w.id === ctx.flow.id);
+      const authority = join(home, "role-workflow", "follow-up", `${ctx.flow.id}.json`);
+      const before = { status: record().status, pending: record().pending && { id: record().pending.id, role: record().pending.role, stage: record().pending.stage },
+        executor: sentToExecutor(ctx.from).length, reviewer: sentToReviewer(ctx.from).length, planner: requests(ctx.from, "plan").length,
+        bytes: sha(authority), generation: delivered.generation, rows: rows().length };
+      assert(before.pending?.role === "execute" && before.pending.stage === "sent", `the executor is not running: ${JSON.stringify(before.pending)}`);
+      await installed(previousPlugin);
+      await new Promise(done => setTimeout(done, 9000));
+      assert(rows().length === before.rows, "the previous build caused model traffic");
+      assert(sha(authority) === before.bytes, "the authority file changed under the previous build");
+      await installed(pluginDir);
+      const back = await view(ctx.flow.id);
+      assert(back?.stage === "delivered" && back.generation === before.generation, `the closed generation did not come back: ${JSON.stringify(back)}`);
+      await new Promise(done => setTimeout(done, 5000));
+      const now = record();
+      assert(now.status === before.status && now.pending?.id === before.pending.id && now.pending.stage === before.pending.stage, "status or pending changed across the round trip");
+      assert(sentToExecutor(ctx.from).length === before.executor && sentToReviewer(ctx.from).length === before.reviewer &&
+        requests(ctx.from, "plan").length === before.planner, "a conversation received something across the round trip");
+      writeFileSync(gate, "go");
+      await waitFor("second generation delivered", async () => {
+        const next = await view(ctx.flow.id);
+        return next?.generation === before.generation + 1 && next.stage === "delivered";
+      }, 180000);
+      await waitFor("executor receives N", async () => sentToExecutor(ctx.from, "N 지시").length === 1, 60000);
+      assert(sentToExecutor(ctx.from, "B 지시").length === 1, "the first delivery was repeated");
+      assert(sentToReviewer(ctx.from).length === before.reviewer + 1, "the second generation did not go through the reviewer once");
+      evidence.delivered = { generation: [before.generation, before.generation + 1], receipts: { executor: sentToExecutor(ctx.from).length, reviewer: sentToReviewer(ctx.from).length } };
+    }
+
+    if (cases.includes("official-general")) {
+      // AT6-10a, official automatic-update failure path: the review request is in flight when the candidate fails verification.
+      const d = await newDoc("official", "공식 복귀 시험 문서");
+      const gate = join(root, "follow-up-release-official");
+      const authority = id => join(home, "role-workflow", "follow-up", `${id}.json`);
+      let ctx;
+      evidence.officialGeneral = await withOfficialUpdate({
+        root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath,
+        during: async () => {
+          ctx = await begin("official", { on: "review", file: gate }, { ...standard,
+            plan: [standard.plan[0], standard.plan[1], submission("B 지시", "within", [d]), submission("C 지시", "within", [d]), block({ status: "note" }), block({ status: "input", next: "끝" })] });
+          await waitFor("review request in flight", async () => sentToReviewer(ctx.from, "B 지시").length === 1, 180000);
+          const found = await waitFor("authority file", async () => existsSync(authority(ctx.flow.id)) && authority(ctx.flow.id));
+          return { bytes: sha(found), rows: rows().length, id: ctx.flow.id };
+        },
+        whileRolledBack: async ({ held }) => {
+          await new Promise(done => setTimeout(done, 9000));
+          assert(rows().length === held.rows, "the previous build caused model traffic");
+          assert(sha(authority(held.id)) === held.bytes, "the authority file changed under the previous build");
+          const seen = await status(held.id);
+          assert(seen?.status === "needs_input" && !seen.followUp, `the previous build did not see a safe wait: ${JSON.stringify(seen && { s: seen.status, f: seen.followUp })}`);
+        },
+        afterUpgrade: async ({ held }) => {
+          const resumed = await waitFor("generation restored", async () => {
+            const v = await view(held.id);
+            return v && v.stage !== "stopped" && v;
+          }, 60000);
+          assert(resumed.stage === "reviewing" && resumed.generation === 1 && resumed.round === 1, `restored as ${JSON.stringify(resumed)}`);
+          assert(!/후속 계획 검토가 멈췄습니다/.test((await status(held.id)).detail), "a cannot-resume wait appeared");
+          await quietFor(5000, ctx.from, "re-upgrade");
+          assert(sentToReviewer(ctx.from, "B 지시").length === 1, "the held review was delivered again after the upgrade");
+          writeFileSync(gate, "go");
+          await waitFor("delivered", async () => (await view(held.id))?.stage === "delivered", 240000);
+          await waitFor("executor C", async () => sentToExecutor(ctx.from, "C 지시").length === 1, 60000);
+          assert(sentToReviewer(ctx.from, "B 지시").length === 1 && sentToReviewer(ctx.from, "C 지시").length === 1, "reviewer receipts differ from the uninterrupted flow");
+          assert(sentToExecutor(ctx.from, "B 지시").length === 0, "the executor received the blocked version");
+        },
+      });
     }
   } finally {
     writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));

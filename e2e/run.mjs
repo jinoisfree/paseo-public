@@ -20,6 +20,7 @@ import { parallelBrowser } from "./parallel-browser.mjs";
 import { parallelRollout } from "./parallel-rollout.mjs";
 import { parallelReviewRestart } from "./parallel-review-restart.mjs";
 import { followUpReview } from "./follow-up.mjs";
+import { parallelFollowUp } from "./follow-up-parallel.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, "../plugin/role-workflow");
@@ -263,9 +264,25 @@ try {
     assert(git.code === 0, git.stderr);
     const evidence = await followUpReview({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording").split(","),
+      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording,cancel,limit,scope,replace,delivered").split(","),
+      restart: async extraPath => {
+        await client?.close();
+        client = null;
+        await stop(daemon);
+        await startDaemon(extraPath);
+      },
+      paseo, publicConfig, env, detached,
     });
     writeFileSync(join(root, "follow-up-evidence.json"), JSON.stringify(evidence, null, 2));
+  });
+  await step("follow-up review of a parallel parent in the isolated daemon", async () => {
+    const git = await run("/usr/bin/which", ["git"]);
+    assert(git.code === 0, git.stderr);
+    const evidence = await parallelFollowUp({
+      root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
+      cases: (option("--follow-up-parallel-cases") ?? "roundtrip,manual").split(","),
+    });
+    writeFileSync(join(root, "follow-up-parallel-evidence.json"), JSON.stringify(evidence, null, 2));
   });
   await step("parallel review checkpoint recovery across four review and three branch daemon restarts", async () => {
     await parallelReviewRestart({

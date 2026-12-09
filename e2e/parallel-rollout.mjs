@@ -8,7 +8,7 @@ const read = file => JSON.parse(readFileSync(file, "utf8"));
 
 // The CLI gate delays only the old updater's direct verification call. The candidate
 // setup subprocess and rollback use the actual CLI and their normal registration checks.
-const cliGate = (paseo, pid, waiting, fail, once) => `#!/usr/bin/env python3
+export const cliGate = (paseo, pid, waiting, fail, once) => `#!/usr/bin/env python3
 import os, pathlib, subprocess, sys, time
 binary = ${JSON.stringify(paseo)}
 args = sys.argv[1:]
@@ -27,7 +27,7 @@ os.execv(binary, [binary, *args])
 `;
 
 // Interrupt a real read or a not-yet-executed worktree add at the cut we want to observe.
-const gitGate = (git, workflowDir, cut, waiting, fail) => `#!/usr/bin/env python3
+export const gitGate = (git, workflowDir, cut, waiting, fail) => `#!/usr/bin/env python3
 import json, os, pathlib, sys, time
 binary = ${JSON.stringify(git)}
 args = sys.argv[1:]

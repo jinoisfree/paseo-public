@@ -10,14 +10,14 @@ import { createServer } from "node:http";
 import { appendFileSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 
 const [port, controlFile, logFile] = process.argv.slice(2);
-const turns = { plan: 0, execute: 0, reviewer: 0 };
+const turns = { plan: 0, execute: 0, reviewer: 0, followReview: 0 };
 let scenario;
 const control = () => {
   try {
     const settings = JSON.parse(readFileSync(controlFile, "utf8"));
     if (settings.scenario !== scenario) {
       scenario = settings.scenario;
-      turns.plan = turns.execute = turns.reviewer = 0;
+      turns.plan = turns.execute = turns.reviewer = turns.followReview = 0;
     }
     return settings;
   } catch {
@@ -73,7 +73,8 @@ async function responses(parsed, res) {
   if (settings.followUpGate && tools.length) {
     const full = textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content);
     const kind = /후속 계획을 읽기 전용으로 검증하세요/.test(full) ? "review"
-      : /후속 계획 검증 결과를/.test(full) ? (full.includes('"verdict":"BLOCKED"') ? "revise" : "record") : "";
+      : /후속 계획 검증 결과를/.test(full) ? (full.includes('"verdict":"BLOCKED"') ? "revise" : "record")
+        : /검토를 통과한 후속 계획 고정 사본/.test(full) ? "execute" : "";
     if (kind && kind === settings.followUpGate.on) {
       const deadline = Date.now() + 170000;
       while (!existsSync(settings.followUpGate.file) && Date.now() < deadline && !res.destroyed)
@@ -161,18 +162,25 @@ createServer((req, res) => {
         while (gate && !existsSync(gate) && !res.destroyed && Date.now() < deadline)
           await new Promise(resolve => setTimeout(resolve,25));
       };
-      if (role === "reviewer" && /planHash: [a-f0-9]{64}/.test(last)) {
+      if (settings.parallelFollowUp && role === "reviewer" && last.includes("후속 계획을 읽기 전용으로 검증하세요")) {
+        // Follow-up reviews of a parallel parent: the verdicts come from the scenario, in order.
+        const list = settings.parallelFollowUp.verdicts, verdict = list[Math.min(turns.followReview++, list.length - 1)];
+        text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict,scope:"within",
+          findings:verdict==="BLOCKED"?[{id:"F1",severity:"차단",text:"시험 보완",evidence:"문서 1절"}]:[]}});
+      } else if (role === "reviewer" && /planHash: [a-f0-9]{64}/.test(last)) {
         appendFileSync(logFile, JSON.stringify({kind:"parallel-review",last}) + "\n");
         text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}});
       } else if (role === "plan") {
         if (last.includes("직전 요청의 갈래별 계획을 작성하세요")) text = block(settings.parallelClicks);
         else if (settings.basisPlan && (last.includes("인계서의 개발 기준을 확인하세요") || last.includes("이전 병렬 작업")))
           text = block(settings.basisPlan);
+        else if (settings.parallelFollowUp && last.includes("후속 계획 검증 결과를"))
+          text = last.includes('"verdict":"BLOCKED"') ? block(settings.parallelFollowUp.revise) : block({status:"note"});
         else if (last.includes("계획 검증 결과를")) {
           appendFileSync(logFile, JSON.stringify({kind:"parallel-recording",last}) + "\n");
           await waitClick(settings.recordingGate);
           text = block({status:"note"});
-        } else if (last.includes("갈래 A 검토.")) text = block({status:"complete",branch:"A"});
+        } else if (last.includes("갈래 A 검토.")) text = block(settings.parallelFollowUp ? settings.parallelFollowUp.submit : {status:"complete",branch:"A"});
         else text = block({status:"note"});
       } else {
         const branch = /갈래: \{"id":"([A-E])"/.exec(last)?.[1];
@@ -258,7 +266,8 @@ createServer((req, res) => {
     // Hold one kind of follow-up request in flight until the scenario releases it by creating a file.
     if (settings.followUpGate && (parsed.tools ?? []).length) {
       const kind = /후속 계획을 읽기 전용으로 검증하세요/.test(last) ? "review"
-        : /후속 계획 검증 결과를/.test(last) ? (last.includes('"verdict":"BLOCKED"') ? "revise" : "record") : "";
+        : /후속 계획 검증 결과를/.test(last) ? (last.includes('"verdict":"BLOCKED"') ? "revise" : "record")
+          : /검토를 통과한 후속 계획 고정 사본/.test(last) ? "execute" : "";
       if (kind && kind === settings.followUpGate.on) {
         const deadline = Date.now() + 170000;
         while (!existsSync(settings.followUpGate.file) && Date.now() < deadline && !res.destroyed)
