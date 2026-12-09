@@ -206,6 +206,9 @@ test('AT3-08 a pass for a replaced version arriving late, or after a restart, se
   assert.equal(Object.keys(await x.children()).length, 0);
   assert.equal(x.f.sent.length, sentBefore);
   assert.equal((await x.f.live()).parallel.approval.planVersion, second);
+  // The review of the current version is undisturbed by the old pass.
+  assert.equal((await x.f.live()).status, 'active');
+  assert.equal((await x.f.live()).pending.role, 'reviewer');
   await x.finish(await x.reviewer(), 'result', x.verdict(second, false));
   await x.finish('A', 'note');
   const kids = await x.children();
