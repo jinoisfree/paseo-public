@@ -76,11 +76,13 @@ export async function withOfficialUpdate({
     const outcome = read(stateFile);
     if (rollback === "refused") {
       assert(outcome.rollback === "failed" && outcome.afterCommit === previous, "the old updater did not refuse the rollback: " + JSON.stringify(outcome));
-      const refused = (await run("/usr/bin/grep", ["-rl", "Missing parallel family", outcome.logDirectory])).stdout.trim();
-      assert(refused, "the rollback failed for another reason than the missing parallel family");
+      // The updater's log keeps only the exit code; the same refresh, run again by hand, names the reason without changing anything.
+      const probe = await run("python3", [join(operating, "scripts", "setup.py"), "refresh"], { cwd: operating, env: { ...env, HOME: join(root, `${tag}-user-home`) } });
+      const refused = /Missing parallel family; update refused/.test(probe.stderr + probe.stdout);
+      assert(probe.code !== 0 && refused, "the rollback failed for another reason than the missing parallel family: " + (probe.stderr || probe.stdout).slice(-300));
       assert(await git("-C", operating, "rev-parse", "HEAD") === previous, "previous checkout was not restored");
       await whileRolledBack({ ...context, held });
-      return { previous, candidate, rollback: outcome.rollback, refusedBy: refused };
+      return { previous, candidate, rollback: outcome.rollback, refusedBy: "Missing parallel family; update refused" };
     }
     assert(outcome.rollback === "succeeded" && outcome.afterCommit === previous, "official rollback failed: " + JSON.stringify(outcome));
     assert(await git("-C", operating, "rev-parse", "HEAD") === previous, "previous checkout was not restored");
