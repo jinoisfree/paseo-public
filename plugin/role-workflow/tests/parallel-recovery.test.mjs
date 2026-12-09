@@ -67,13 +67,24 @@ test('AT4-03 permission and policy refusals are not a login to wait for', async 
   assert.ok(!/로그인이 필요합니다/.test(B.detail));
 });
 
-test('AT4-04 contract 8 keeps an authentication failure as a plain stop', async t => {
-  const { fixture } = await import('./brainstorm-fixture.mjs');
+test('AT4-04 contract 8 keeps its behaviour: an authentication failure is a plain stop and failing checks go to review as before', async t => {
   const { authFailure } = await import('../server/quota.ts');
   assert.equal(authFailure(AUTH), true);
   assert.equal(authFailure('403 Forbidden'), false);
   assert.equal(authFailure('overloaded_error 529'), false);
-  assert.ok(fixture);
+  const x = await recovering(t, { contract: 8 });
+  x.f.port.authFingerprint = async () => 'login-1';
+  const { A, B } = await x.children();
+  await x.fail(B.execute.id, AUTH);
+  assert.equal(B.transientPause, null);
+  assert.equal(B.status, 'paused');
+  assert.ok(!/로그인이 필요합니다/.test(B.detail));
+  await x.report('A', 1, 'broken');
+  assert.equal(x.received(A.execute.id).length, 1, 'no repair round is sent for contract 8');
+  assert.equal(x.parent.parallel.execution.branches.A.status, 'review');
+  assert.equal(x.parent.parallel.execution.branches.A.repairs, undefined);
+  assert.equal((await x.f.engine.list()).workflows[0].outcome, undefined);
+  assert.equal(x.parent.notices, undefined, 'no notification ledger is written for contract 8');
 });
 
 test('AT4-05 failing checks are sent back to the same executor and, once fixed, the task goes on to its result without anyone nudging it', async t => {
@@ -176,6 +187,17 @@ test('AT4-07 the result is one judgement: a finished task is announced once and 
   await x.f.restart();
   await x.f.engine.tick();
   assert.equal(x.f.notices.filter(e => e.kind === 'completed').length, 1, 'no repeat after more ticks and a restart');
+  // Even if the status marker were lost, the ledger keeps the same result from being announced a second time.
+  const live = await x.f.live();
+  live.notifiedStatus = 'active';
+  await x.f.engine.configure({ ...(await x.f.engine.settings()) });
+  await x.f.engine.tick();
+  assert.equal(x.f.notices.filter(e => e.kind === 'completed').length, 1, 'the ledger stops a repeat of the same result');
+  // A required check that later turns out failing takes the approval away with the same judgement, whatever else says completed.
+  live.verification[0].state = 'failed';
+  live.verification[0].exitCode = 1;
+  assert.equal((await x.f.engine.list()).workflows[0].outcome.state, 'incomplete');
+  await assert.rejects(x.f.engine.prepareManagedPush(x.parent.id), /완료 판정이 통과하지 않아/);
   // Branches never announced a result of their own.
   assert.equal(x.f.notices.filter(e => /갈래 [A-C]/.test(e.title)).length, 0);
 });

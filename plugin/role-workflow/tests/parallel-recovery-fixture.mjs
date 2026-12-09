@@ -11,8 +11,8 @@ const CHECKS = [{ id: 'unit', command: 'npm test' }];
  * (or the shape the test passes). Nothing is automated except what the engine itself does; the tests play the models by
  * ending turns and by changing what the fake port reports.
  */
-export async function recovering(t, { shape = { A: [], B: [], C: ['B'] }, settings = {}, requirements = true } = {}) {
-  const f = await fixture(t, { contract: 9, mode: 'undecided', probe: createRepoProbe() });
+export async function recovering(t, { shape = { A: [], B: [], C: ['B'] }, settings = {}, requirements = true, contract = 9 } = {}) {
+  const f = await fixture(t, { contract, mode: 'undecided', probe: createRepoProbe() });
   await f.engine.configure({ ...(await f.engine.settings()), autoResumeTransient: true, ...settings });
   const repository = path.join(f.dir, 'repository');
   await mkdir(repository);
