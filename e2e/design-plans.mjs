@@ -32,7 +32,7 @@ const note = extra => `<paseo-workflow>${JSON.stringify({ status: "note", summar
  * wide and a narrow width, and each choice reaches its plan without another plan request. Receipts are what the fake
  * planner model really received.
  */
-export async function designPlansDaemon({ root, control, modelLog, pluginDir, rpc, waitFor, runAgent, agentFile, assert }) {
+export async function designPlansDaemon({ root, control, modelLog, pluginDir, rpc, waitFor, runAgent, agentFile, restart, assert }) {
   const rows = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
   const plannerRequests = from => rows().slice(from).filter(row => row.role === "plan" && row.request);
   const viewOf = async id => (await rpc("workflow.status", {})).workflows.find(w => w.id === id) ?? null;
@@ -114,6 +114,25 @@ export async function designPlansDaemon({ root, control, modelLog, pluginDir, rp
       assert(plannerRequests(from).length === 1 && after.mode === "undecided" && !after.parallel && !after.executeAgentId, "ending the discussion sent or started something");
       await page.close();
       evidence.discuss = { workflow: flow.id, plannerRequests: 1 };
+    }
+    // A daemon restart between the plans and the choice: the stored plans and the screen are still there.
+    {
+      const { planner, flow, from } = await start("restart", [note({ designPlans: plans() }), note({})]);
+      await restart();
+      const kept = await waitFor("plans after restart", async () => { const v = await viewOf(flow.id); return v?.designPlans?.plans && v; }, 90000);
+      assert(kept.designPlans.version === flow.designPlans.version && kept.mode === "undecided", "the stored plans changed across the restart");
+      await new Promise(done => setTimeout(done, 3000));
+      assert(plannerRequests(from).length === 1, "the restart sent something to the planner");
+      const page = await browser.page(planner, 390);
+      await checkScreen(page, 390, "restart");
+      await page.getByRole("button", { name: "병렬개발로 진행 · 3갈래", exact: true }).click();
+      const chosen = await waitFor("parallel plan adopted after restart", async () => { const v = await viewOf(flow.id); return v?.heldApproval && v.parallel?.plan && v; }, 60000);
+      assert(chosen.parallel.plan.branches.length === 3 && !chosen.parallel.firstPlanRequest, "the choice after the restart did not carry the fixed branches");
+      await new Promise(done => setTimeout(done, 3000));
+      assert(plannerRequests(from).length === 1, "a plan request followed the choice after the restart");
+      await page.close();
+      evidence.restart = { workflow: flow.id, version: kept.designPlans.version, plannerRequests: 1 };
+      await rpc("workflow.control", { id: flow.id, action: "pause" });
     }
     // An incomplete plan: one repair request, then only the reason and the paths that need no finished plan.
     {
