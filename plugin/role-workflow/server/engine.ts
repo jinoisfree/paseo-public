@@ -5965,13 +5965,6 @@ export class WorkflowEngine {
         inbox.answers && d.status === "note" && !(role === "plan" && w.planReview.stage === "revising")
           ? "전달한 지시에는 note로 답할 수 없습니다. 담당 역할의 작업 결과를 확인하세요." : null);
       if (!invalid) {
-        // A verdict for a version the delegation already replaced says nothing about the current one: it is dropped
-        // without disturbing the review that is under way.
-        if (role === "reviewer" && d.planReview && w.parallel?.delegation && d.planReview.planHash !== w.heldApproval?.decisionHash &&
-            w.parallel.delegation.versions.some(row => row.planVersion === d.planReview!.planHash)) {
-          this.seen(w, inbox.key); w.inbox = null;
-          return null;
-        }
         if (role === "reviewer" && d.planReview && w.reviewSelection.enabled &&
             (d.planReview.planHash !== w.heldApproval?.decisionHash || inbox.reviewerViolation)) {
           w.status = "needs_input"; w.asker = "reviewer";
