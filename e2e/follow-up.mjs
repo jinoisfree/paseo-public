@@ -291,6 +291,39 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       evidence.delivered = { generation: [before.generation, before.generation + 1], receipts: { executor: sentToExecutor(ctx.from).length, reviewer: sentToReviewer(ctx.from).length } };
     }
 
+    if (cases.includes("format")) {
+      // AT6-14 (status block): the planner keeps answering the recording request without a readable block.
+      const d = await newDoc("format", "형식 시험 문서");
+      const ctx = await begin("format", null, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], submission("F 지시", "within", [d]), "상태 블록 없이 말만 합니다.", "이번에도 블록이 없습니다.", "또 없습니다."],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED")] });
+      const waiting = await waitFor("a person has to decide", async () => {
+        const v = await status(ctx.flow.id);
+        return v?.status === "needs_input" && /상태 블록/.test(v.followUp?.reason ?? "") && v;
+      }, 180000);
+      const asked = requests(ctx.from, "plan", "후속 계획 검증 결과를");
+      assert(asked.length === 2, `the recording request was sent ${asked.length} times (one request and one repeat expected)`);
+      await quietFor(8000, ctx.from, "format wait");
+      assert(requests(ctx.from, "plan", "후속 계획 검증 결과를").length === 2, "the planner was asked again while a person has to decide");
+      assert(sentToExecutor(ctx.from, "F 지시").length === 0, "the executor received the plan");
+      assert(waiting.followUp.action, "no action is shown");
+      await act(ctx.flow.id, "cancel");
+      evidence.format = { plannerRequests: 2, executor: 0 };
+    }
+
+    if (cases.includes("plain")) {
+      // AT6-09 (b): a plain, in-scope revision without a review request reaches the executor once and starts no review.
+      const ctx = await begin("plain", null, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], block({ status: "plan", next: "P 지시: 범위 안의 보완" }), block({ status: "input", next: "끝" })],
+        execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "input", next: "보완 완료" })] });
+      await waitFor("the revision reaches the executor", async () => sentToExecutor(ctx.from, "P 지시").length >= 1, 180000);
+      await quietFor(6000, ctx.from, "plain");
+      assert(sentToExecutor(ctx.from, "P 지시").length === 1, `executor receipts ${sentToExecutor(ctx.from, "P 지시").length}`);
+      assert(sentToReviewer(ctx.from).length === 0, "a review started for a plan without a request");
+      assert(!(await view(ctx.flow.id)), "a follow-up generation was created");
+      evidence.plain = { executor: 1, reviewer: 0 };
+    }
+
     if (cases.includes("official-general")) {
       // AT6-10a, official automatic-update failure path: the review request is in flight when the candidate fails verification.
       const d = await newDoc("official", "공식 복귀 시험 문서");

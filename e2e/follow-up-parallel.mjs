@@ -117,7 +117,7 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
         await new Promise(done => setTimeout(done, 9000));
         assert(rows().length === before, "the previous build caused model traffic");
         const seen = (await rpc("workflow.status", {})).workflows.find(w => w.id === ctx.flow.id);
-        assert(seen && /갈래 기록 없음/.test(seen.detail) && seen.status === "needs_input", `previous build saw ${JSON.stringify(seen && { s: seen.status, d: seen.detail })}`);
+        assert(seen && (variant !== "official" || /갈래 기록 없음/.test(seen.detail)) && seen.status === "needs_input", `previous build saw ${JSON.stringify(seen && { s: seen.status, d: seen.detail })}`);
         for (const folder of ["parallel", "parallel-v2"]) {
           const files = await readdir(join(home, "role-workflow", folder)).catch(() => []);
           assert(files.length === 0, `${folder} holds a copy of the family`);
@@ -148,15 +148,16 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
       }
     }
 
-    if (cases.includes("official")) {
+    for (const variant of ["official", "official-6c9f15a"]) if (cases.includes(variant)) {
       // AT6-10b, official automatic-update failure path: the family is created while the candidate is being verified,
       // the review request is in flight when verification fails, and the previous build is restored by the updater.
-      const gate = join(root, "fp-release-official");
+      const gate = join(root, "fp-release-" + variant);
       let ctx;
-      evidence.official = await withOfficialUpdate({
+      evidence[variant] = await withOfficialUpdate({
+        ...(variant === "official" ? {} : { previous: "6c9f15a38e49597f5883dc71d034e6e15dcda602" }),
         root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath,
         during: async () => {
-          ctx = await launchFamily({ root, work, control, modelLog, rpc, waitFor, runAgent, run, assert, gitPath, browser, tag: "official", gate: { on: "review", file: gate } });
+          ctx = await launchFamily({ root, work, control, modelLog, rpc, waitFor, runAgent, run, assert, gitPath, browser, tag: variant, gate: { on: "review", file: gate } });
           await waitFor("review request in flight", async () => reviewerRows(ctx.from, "A 보완 B").length === 1, 180000);
           const family = join(home, "role-workflow", "parallel-v3", ctx.flow.id + ".json");
           const record = JSON.parse(readFileSync(family, "utf8"));
@@ -168,7 +169,7 @@ export async function parallelFollowUp({ root, home, work, control, modelLog, pl
           assert(rows().length === held.rows, "the previous build caused model traffic");
           assert(sha(held.family) === held.bytes, "the isolated family file changed under the previous build");
           const seen = await viewOf(held.id);
-          assert(seen && /갈래 기록 없음/.test(seen.detail) && seen.status === "needs_input", `previous build saw ${JSON.stringify(seen && { s: seen.status, d: seen.detail })}`);
+          assert(seen && (variant !== "official" || /갈래 기록 없음/.test(seen.detail)) && seen.status === "needs_input", `previous build saw ${JSON.stringify(seen && { s: seen.status, d: seen.detail })}`);
           for (const folder of ["parallel", "parallel-v2"]) {
             const files = await readdir(join(home, "role-workflow", folder)).catch(() => []);
             assert(files.length === 0, `${folder} holds a copy of the family`);

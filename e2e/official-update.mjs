@@ -15,7 +15,7 @@ const read = file => JSON.parse(readFileSync(file, "utf8"));
  * `afterUpgrade` (a second, successful update installed the candidate again).
  */
 export async function withOfficialUpdate({
-  root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath,
+  root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, restart, waitFor, assert, gitPath, previous = PREVIOUS_BUILD,
   during, whileRolledBack, afterUpgrade,
 }) {
   const code = resolve(pluginDir, "../..");
@@ -31,10 +31,10 @@ export async function withOfficialUpdate({
     return result.stdout.trim();
   };
   const candidate = await git("-C", code, "rev-parse", "HEAD");
-  assert(candidate !== PREVIOUS_BUILD, "commit the candidate before testing the official updater");
-  await git("-C", code, "merge-base", "--is-ancestor", PREVIOUS_BUILD, candidate);
+  assert(candidate !== previous, "commit the candidate before testing the official updater");
+  await git("-C", code, "merge-base", "--is-ancestor", previous, candidate);
   await git("clone", "--bare", code, origin);
-  await git("-C", origin, "update-ref", "refs/heads/main", PREVIOUS_BUILD);
+  await git("-C", origin, "update-ref", "refs/heads/main", previous);
   await git("clone", "--branch", "main", origin, operating);
   await symlink(join(code, "node_modules"), join(operating, "node_modules"));
   await mkdir(bin, { recursive: true });
@@ -71,8 +71,8 @@ export async function withOfficialUpdate({
     await waitFor("official reset and rollback result", () => first.exitCode !== null, 110000);
     assert(first.exitCode === 1, "first updater should report failed verification");
     const outcome = read(stateFile);
-    assert(outcome.rollback === "succeeded" && outcome.afterCommit === PREVIOUS_BUILD, "official rollback failed: " + JSON.stringify(outcome));
-    assert(await git("-C", operating, "rev-parse", "HEAD") === PREVIOUS_BUILD, "previous checkout was not restored");
+    assert(outcome.rollback === "succeeded" && outcome.afterCommit === previous, "official rollback failed: " + JSON.stringify(outcome));
+    assert(await git("-C", operating, "rev-parse", "HEAD") === previous, "previous checkout was not restored");
     const registered = await cli("plugin", "ls", "role-workflow", "--json");
     assert(registered.code === 0 && JSON.parse(registered.stdout)[0].status === "running", "previous plugin registration not healthy");
     // The daemon stays up: a restart here would also end the conversations whose turns the scenario holds in flight.
@@ -81,7 +81,7 @@ export async function withOfficialUpdate({
     await waitFor("candidate re-upgrade", () => next.exitCode !== null, 110000);
     assert(next.exitCode === 0 && read(stateFile).result === "updated", "candidate was not reinstalled");
     await afterUpgrade({ ...context, held });
-    return { previous: PREVIOUS_BUILD, candidate, rollback: outcome.rollback };
+    return { previous: previous, candidate, rollback: outcome.rollback };
   } finally {
     writeFileSync(fail, "clean up any pending test gate");
   }
