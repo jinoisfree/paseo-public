@@ -290,10 +290,12 @@ test("fresh ask-mode general choice retains contract7 without role separation",a
  assert.equal(result.state.mode,"general");assert.equal(result.state.contract,9);assert.equal(result.state.execute,null);
 });
 
-for (const provider of ["claude", "codex"]) test(`C7-LIVE AC-1: fresh ${provider} creation injects the plan review question`, async t => {
+// Contract 9 ends a brainstorm with the two finished plans, so the end screen asks no verification question (A1);
+// the choice is made on the settings screen. Contracts 7 and 8 keep asking, which parallel-mode.test.mjs covers.
+for (const provider of ["claude", "codex"]) test(`C7-LIVE AC-1: fresh ${provider} creation ends a brainstorm with plans, not with the plan review question`, async t => {
  const f=await freshUser(t), result=await f.enroll(provider);
- assert.match(result.prompt,/계획 검증을 켤까요\?/);
- assert.match(result.prompt,/header: 계획검증/);
+ assert.doesNotMatch(result.prompt,/계획 검증을 켤까요\?/);
+ assert.match(result.prompt,/designPlans/);
  assert.equal(result.state.contract,9);
 });
 

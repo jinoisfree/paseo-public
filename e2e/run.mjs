@@ -21,6 +21,7 @@ import { parallelRollout } from "./parallel-rollout.mjs";
 import { parallelReviewRestart } from "./parallel-review-restart.mjs";
 import { followUpReview } from "./follow-up.mjs";
 import { parallelFollowUp } from "./follow-up-parallel.mjs";
+import { designPlansDaemon } from "./design-plans.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, "../plugin/role-workflow");
@@ -31,6 +32,7 @@ const keep = argv.includes("--keep");
 const rolloutCut = option("--parallel-rollout");
 const reviewRestart = argv.includes("--parallel-review-restart");
 const followUpOnly = argv.includes("--follow-up");
+const designOnly = argv.includes("--design-plans");
 
 const root = await mkdtemp(join(tmpdir(), "rw-e2e-"));
 const home = join(root, "home");
@@ -201,6 +203,7 @@ async function step(name, fn) {
   if (reviewRestart && !/plugin installs|parallel review checkpoint/.test(name)) return;
   if (!reviewRestart && /parallel review checkpoint/.test(name)) return;
   if (followUpOnly && !/plugin installs|follow-up review/.test(name)) return;
+  if (designOnly && !/plugin installs|design plans/.test(name)) return;
   if (!followUpOnly && /follow-up review/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|airport C26|contract 8 parallel|the plugin logged/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
@@ -824,6 +827,11 @@ try {
       const direct = await waitFor("brainstorm to general", async () => state().workflows.find(w => w.plan?.id === general && w.mode === "general"));
       assert(!direct.execute && direct.plan.id === general, "general mode created a second conversation");
     } finally { writeFileSync(control, JSON.stringify({ mode: "text", text: "2" })); }
+  });
+
+  await step("A1 design plans: a brainstorm ends with two finished plans and each choice reaches its plan", async () => {
+    const evidence = await designPlansDaemon({ root, control, modelLog, pluginDir, rpc, waitFor, runAgent, agentFile, assert });
+    writeFileSync(join(root, "design-plans-evidence.json"), JSON.stringify(evidence, null, 2));
   });
 
   await step("state and plugin survive a daemon restart", async () => {

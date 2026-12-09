@@ -8,7 +8,7 @@ export const parallelUpdateReceiptSchema = z.object({
   logDirectory: z.string(), stateFile: z.string(),
 });
 export const branchIdSchema = z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/);
-const fileSchema = z.string().min(1).refine(path =>
+export const fileSchema = z.string().min(1).refine(path =>
   !path.includes("\\") && path.split("/").every(part => part && part !== "." && part !== ".."),
   "저장소 기준 파일 경로가 필요합니다");
 const branchSchema = z.object({

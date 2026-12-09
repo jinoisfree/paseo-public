@@ -1,6 +1,7 @@
 import { branchViewSchema, parallelChoiceSchema, parallelStateSchema } from "./parallel-plan";
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
 import { followUpViewSchema } from "./follow-up";
+import { designPlansViewSchema } from "./design-plans";
 import { executorSelectionSchema } from "./executor-selection";
 import { planConflictSchema } from "./plan-disposition";
 import { generalAgentSchema } from "./general-agent";
@@ -101,6 +102,7 @@ export const workflowViewSchema = z.object({
   reviewSelection: reviewSelectionSchema.optional(),
   planReview: planReviewSchema.optional(),
   followUp: followUpViewSchema.nullable().default(null),
+  designPlans: designPlansViewSchema.nullable().default(null),
   implementationReserved: z.boolean().default(false),
   reservedPlacement: z.enum(["worktree", "wait"]).nullable().default(null),
   reviewerAgentId: z.string().nullable().default(null),
@@ -192,7 +194,7 @@ export const setRepositories = defineRpc({
 export const selectMode = defineRpc({
   name: "workflow.select-mode",
   input: z.object({
-    id: z.string(), mode: z.enum(["brainstorm", "general", "federated", "parallel"]),
+    id: z.string(), mode: z.enum(["brainstorm", "general", "federated", "parallel", "single", "discuss"]),
     recovery: z.enum(["retry", "check"]).optional(),
   }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),

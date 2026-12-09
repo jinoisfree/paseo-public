@@ -32,6 +32,8 @@ export const decisionSchema = z
     verdict: verdictSchema.optional(),
     planReview: planReviewVerdictSchema.optional(),
     followUpReview: followUpRequestSchema.optional(),
+    /** Brainstorm end (contract 9): the two finished execution plans; the host validates and stores them. */
+    designPlans: z.record(z.string(), z.json()).optional(),
     constraints: z
       .array(z.object({ id: z.string().min(1).max(120), text: z.string().max(1000) }))
       .max(10)

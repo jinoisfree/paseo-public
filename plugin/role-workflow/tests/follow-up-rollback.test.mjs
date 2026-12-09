@@ -1,28 +1,20 @@
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile, stat } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { previousBuild } from './previous-build.mjs';
 import { WorkflowEngine } from '../server/engine.ts';
 import { ParallelUpdate } from '../server/parallel-update.ts';
 import { world, answerMain, answerFollow, document, verdict, received, containing, sha256 } from './follow-up-fixture.mjs';
 
-const root = fileURLToPath(new URL('../../../', import.meta.url));
 const BASE = '0eb04562fe2de0bd6b9ff8fda7edd737a24b6378';
-let scratch, Previous;
+let previous, Previous;
 before(async () => {
-  scratch = await mkdtemp(path.join(tmpdir(), 'follow-up-previous-'));
-  // A plain extraction keeps the repository's worktree list untouched even when the run is interrupted.
-  await mkdir(path.join(scratch, 'previous'));
-  execFileSync('/bin/sh', ['-c', 'git -C "$0" archive "$2" | tar -x -C "$1"', root, path.join(scratch, 'previous'), BASE], { stdio: 'pipe' });
-  await symlink(path.join(root, 'node_modules'), path.join(scratch, 'previous/node_modules'));
-  ({ WorkflowEngine: Previous } = await import(pathToFileURL(path.join(scratch, 'previous/plugin/role-workflow/server/engine.ts')).href));
+  previous = await previousBuild(BASE);
+  Previous = previous.WorkflowEngine;
 });
-after(async () => {
-  await rm(scratch, { recursive: true, force: true });
-});
+after(() => previous.dispose());
 
 const RECEIPT = { previousCommit: '1'.repeat(40), targetCommit: '2'.repeat(40) };
 /** An install home whose update round started and never reported success: the family must wait for recovery. */
