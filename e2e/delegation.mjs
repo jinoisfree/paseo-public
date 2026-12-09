@@ -401,6 +401,9 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       const second = ctx.runtime().parent.parallel.planVersion;
       assert(second !== first && ctx.runtime().parent.parallel.approval?.planVersion === second && ctx.runtime().children.length === 0, "the held state is not a re-split under verification");
       const family = join(home, "role-workflow", "parallel-v3", ctx.flow.id + ".json");
+      // The daemon may still record the delivery receipt of the last request after the reviewer saw it: wait until the saved family stops changing.
+      let stable = sha(family);
+      for (let quiet = 0; quiet < 4;) { await new Promise(done => setTimeout(done, 1500)); const now = sha(family); if (now === stable) quiet++; else { stable = now; quiet = 0; } }
       return { ctx, gate, family, first, second, bytes: sha(family), rows: traffic(), refs: await remoteRefs(), delegation: JSON.stringify(ctx.runtime().parent.parallel.delegation) };
     };
     /** After the return: the recovery wait holds, nothing is sent before the confirmation, then the latest pass starts each ready branch once. */
