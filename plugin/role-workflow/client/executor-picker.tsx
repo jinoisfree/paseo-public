@@ -343,7 +343,7 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
     }).catch(error => { if (live) setMessage(String(error)); });
     return () => { live = false; };
   }, [readModels]);
-  const requestRecovery = async (action: "basis" | "replan" | "revise" | "candidates" | "follow" | "confirm",
+  const requestRecovery = async (action: "basis" | "replan" | "revise" | "candidates" | "follow" | "confirm" | "cancel",
     folder?: string, head?: string) => {
     setBusy(true);
     try {
@@ -438,8 +438,19 @@ function ParallelPicker({workflow, theme, onChanged, openAgent}: PickerProps) {
       ? option("계획 다시 나누기",false,()=>void submit(),"resize",!validCount)
       : option(review.enabled ? "검증 후 자동 시작" : "병렬 구현 시작",false,()=>void submit(true),"start",
         !workflow.heldApproval || !!issue || !reviewComplete || plan.branches.some(b=>!choices[b.id]?.model)))}
-    {!!parallel.approval && <Text style={styles.muted}>{workflow.detail}</Text>}
+    {!parallel.approval && !!parallel.delegation && parallel.delegation.state === "active" && parallel.delegation.versions.at(-1)?.outcome === "refused" && <View testID="parallel-refused" style={styles.box}>
+      <Text style={styles.text}>다시 나눈 계획은 승인한 범위를 벗어나 자동으로 시작하지 않았습니다.</Text>
+      {parallel.delegation.versions.at(-1)!.reasons.map(reason => <Text key={reason} style={styles.muted}>{reason}</Text>)}
+      {parallel.delegation.versions.at(-1)!.affected.length > 0 && <Text style={styles.text}>다시 고를 배정: {parallel.delegation.versions.at(-1)!.affected.join(", ")}</Text>}
+    </View>}
     </>}
+    {(!!parallel.approval || !!parallel.execution) && !!parallel.delegation && <View testID="parallel-delegated" style={styles.box}>
+      <Text style={styles.text}>맡겼습니다. 이 화면을 닫고 자리를 떠도 됩니다.</Text>
+      <Text style={styles.muted}>{workflow.detail}</Text>
+      {parallel.delegation?.state === "active" && !parallel.execution && <Text style={styles.muted}>
+        검증이 갈래를 {MIN_BRANCHES}~{MAX_BRANCHES}개 안에서 다시 나누라고 해도 같은 모델·추론·검증 설정으로 이어서 진행합니다. Git 기준 변경, 요구 확대, 모델 교체, 검증 해제는 다시 묻습니다.</Text>}
+      {!parallel.execution && option("시작 취소",false,()=>void requestRecovery("cancel"),"cancel")}
+    </View>}
     {!!message && <Text style={styles.text}>{message}</Text>}
   </View>;
 }

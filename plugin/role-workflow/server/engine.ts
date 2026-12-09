@@ -6,6 +6,7 @@ import { integrationLocation, integrationProblem } from "./parallel-integration"
 import { removeBranchWorktree, git } from "./git";
 import { preserveEvidence } from "./worktree-cleanup";
 import { branchIdSchema, parallelPlanSchema, parallelStateSchema, parallelChoiceSchema } from "../shared/parallel-plan";
+import { checkResplit, delegationOf } from "../shared/parallel-delegation";
 import { addBranchWorktree, branchLocation, plannerSnapshot, plannerViolation, parallelRefs, commitViolation, registeredWorktrees } from "./parallel-git";
 import { canonicalDecision, decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
@@ -1560,6 +1561,73 @@ export class WorkflowEngine {
       throw error;
     }
   }
+  /**
+   * A new plan version arrived before the first delivery while a delegation is active. Inside the approved scope the
+   * host carries the approval over (same assignment, same review policy) and has the new version verified; outside it
+   * nothing is reserved and only the choices that cannot be kept are asked of the user. The correspondence table of
+   * each version is saved either way.
+   */
+  private async carryDelegation(w: Workflow) {
+    const p = w.parallel!, delegation = p.delegation;
+    if (!delegation || delegation.state !== "active" || p.execution || !p.plan || !p.planVersion || w.contract < 9) return;
+    const version = p.planVersion, check = checkResplit(delegation, p.plan);
+    const refuse = async (reasons: string[], affected = check.affected) => {
+      delegation.versions = [...delegation.versions.filter(row => row.planVersion !== version),
+        { planVersion: version, outcome: "refused" as const, reasons, affected, branches: check.branches }].slice(-20);
+      delete p.approval;
+      w.status = "needs_input";
+      w.asker = "plan";
+      this.touch(w, `재분할한 계획을 자동으로 승인하지 않았습니다: ${reasons.join("; ")}. 영향받는 선택만 확인하세요.`);
+      await this.save();
+    };
+    p.selections = Object.fromEntries(check.branches.filter(row => row.selection).map(row => [row.id, row.selection!]));
+    if (!check.ok) return refuse(check.reasons);
+    const candidate = await this.parallelBasis(w);
+    if (!candidate || canonicalDecision(candidate) !== canonicalDecision(delegation.candidate)) {
+      p.selections = {};
+      return refuse(["Git 기준 또는 현재 폴더 상태가 승인했을 때와 다릅니다"]);
+    }
+    const hold = w.heldApproval;
+    if (!hold || w.inbox?.key !== hold.inboxKey) return;
+    p.commonChoice = delegation.common ? Object.values(delegation.selections)[0] : null;
+    p.approval = {
+      holdId: hold.id, inboxKey: hold.inboxKey, planVersion: version, requiredBaseCommit: delegation.requiredBaseCommit,
+      candidate, selections: structuredClone(p.selections), common: delegation.common, review: structuredClone(delegation.review),
+    };
+    try {
+      await this.planReviewGate.choose(w, delegation.review.enabled ? delegation.review : { enabled: false });
+    } catch (error) {
+      p.selections = {};
+      p.commonChoice = null;
+      return refuse([String(error instanceof Error ? error.message : error)]);
+    }
+    delegation.versions = [...delegation.versions.filter(row => row.planVersion !== version),
+      { planVersion: version, outcome: "accepted" as const, reasons: [], affected: [], branches: check.branches }].slice(-20);
+    this.touch(w, delegation.review.enabled
+      ? `승인한 범위 안에서 ${p.plan.branches.length}갈래로 다시 나눴습니다. 새 버전을 검증합니다.`
+      : `승인한 범위 안에서 ${p.plan.branches.length}갈래로 다시 나눴습니다.`);
+    await this.save();
+    if (!delegation.review.enabled) await this.startReservedParallel(w);
+  }
+  /** The user withdrew the start before anything was delivered: the delegation generation ends with it. */
+  private async cancelParallelStart(w: Workflow) {
+    const p = w.parallel!;
+    if (p.execution) return { ok: false, detail: "이미 시작한 작업은 갈래별로 처리하세요." };
+    if (!p.approval && p.delegation?.state !== "active") return { ok: false, detail: "취소할 시작 예약이 없습니다." };
+    if (p.delegation) { p.delegation.state = "expired"; p.delegation.reason = "사용자가 시작을 취소했습니다"; }
+    delete p.approval;
+    p.selections = {};
+    p.commonChoice = null;
+    if (w.pending?.stage === "queued") w.pending = null;
+    w.reviewSelection = reviewSelectionSchema.parse({});
+    w.planReview.stage = "waiting_choice";
+    w.planReview.verdict = null;
+    // An answer still in flight is read when it arrives and ignored then; the card returns with it.
+    if (!w.pending || w.pending.stage === "queued") this.planReviewGate.restore(w);
+    this.touch(w, "병렬 시작을 취소했습니다. 이전 검증 결과로는 시작하지 않습니다.");
+    await this.save();
+    return { ok: true, detail: w.detail };
+  }
   private async parallelBasis(w: Workflow) {
     const parallel = w.parallel!;
     const required = parallel.plan?.requiredBaseCommit;
@@ -2083,6 +2151,9 @@ export class WorkflowEngine {
         };
         draft.parallel!.selections = draft.parallel!.approval.selections;
         draft.parallel!.commonChoice = choice.common ? choice.selections[branches[0].id] : null;
+        // The same press delegates the re-split inside this scope; a new plan version drops the reservation, not this.
+        if (draft.contract >= 9)
+          draft.parallel!.delegation = delegationOf(draft.parallel!.plan!, draft.parallel!.approval, (draft.parallel!.delegation?.generation ?? 0) + 1);
         if (choice.review.enabled) draft.reviewPlan = draft.inbox;
         const saved = draft.reviewSelection;
         const reusePassed = choice.review.enabled && draft.planReview.stage === "passed" &&
@@ -2152,6 +2223,7 @@ export class WorkflowEngine {
         await this.save();
         return { ok: true, detail: w.detail };
       }
+      if (input.action === "cancel" && !p.rollbackRecovery) return this.cancelParallelStart(w);
       if (!hold || input.holdId !== hold.id || p.rollbackRecovery)
         return { ok: false, detail: "현재 병렬 계획을 다시 확인하세요." };
       if (input.action === "confirm") return this.confirmParallelProgress(w, input.branchId);
@@ -3190,6 +3262,13 @@ export class WorkflowEngine {
     if (!mine && w.pending?.role === role && w.pending.stage === "sent" && failed === null &&
         this.sideDecision(w, role, text))
       mine = await this.received(w, turn, w.pending.id);
+    // A review answer that comes after the user withdrew the start is no news about the held plan.
+    if (role === "reviewer" && w.inbox && failed === null && !mine && w.parallel?.enabled && w.parallel.delegation?.state === "expired" &&
+        !w.parallel.approval && !w.parallel.execution) {
+      this.seen(w, key);
+      await this.save();
+      return;
+    }
     const answers = w.inbox ? this.supersedes(w, role, agentId, text, failed, mine) : mine;
     if (answers === null) {
       // A result nobody has read yet outranks what the user says on the side meanwhile.
@@ -5865,6 +5944,13 @@ export class WorkflowEngine {
     try {
       const parallel = capabilities(w).parallel && !!w.parallel?.enabled;
       const d = parseDecision(inbox.text, parallel);
+      // After the user withdrew the start, an answer to the earlier review request has nothing left to start.
+      if (role === "reviewer" && parallel && d.planReview && w.parallel!.delegation?.state === "expired" && !w.parallel!.approval && !w.parallel!.execution) {
+        this.seen(w, inbox.key); w.inbox = null;
+        if (w.pending?.role === "reviewer") w.pending = null;
+        this.planReviewGate.restore(w);
+        return null;
+      }
       if (parallel && !w.parallel?.execution && role === "plan" && d.status === "plan") {
         if (d.branch) throw new DecisionError("갈래 실행 전에는 보완 plan을 전달할 수 없습니다.");
         const plan = parallelPlanSchema.safeParse(d);
@@ -5879,6 +5965,13 @@ export class WorkflowEngine {
         inbox.answers && d.status === "note" && !(role === "plan" && w.planReview.stage === "revising")
           ? "전달한 지시에는 note로 답할 수 없습니다. 담당 역할의 작업 결과를 확인하세요." : null);
       if (!invalid) {
+        // A verdict for a version the delegation already replaced says nothing about the current one: it is dropped
+        // without disturbing the review that is under way.
+        if (role === "reviewer" && d.planReview && w.parallel?.delegation && d.planReview.planHash !== w.heldApproval?.decisionHash &&
+            w.parallel.delegation.versions.some(row => row.planVersion === d.planReview!.planHash)) {
+          this.seen(w, inbox.key); w.inbox = null;
+          return null;
+        }
         if (role === "reviewer" && d.planReview && w.reviewSelection.enabled &&
             (d.planReview.planHash !== w.heldApproval?.decisionHash || inbox.reviewerViolation)) {
           w.status = "needs_input"; w.asker = "reviewer";
@@ -6129,6 +6222,7 @@ export class WorkflowEngine {
       w.status = "needs_input";
       this.touch(w, "갈래별 담당 선택 대기");
       await this.save();
+      await this.carryDelegation(w);
       return;
     }
     if (await this.planReviewGate.hold(w, inbox, d)) return;

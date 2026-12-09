@@ -17,7 +17,7 @@ const control = () => {
     const settings = JSON.parse(readFileSync(controlFile, "utf8"));
     if (settings.scenario !== scenario) {
       scenario = settings.scenario;
-      turns.plan = turns.execute = turns.reviewer = turns.followReview = 0;
+      turns.plan = turns.execute = turns.reviewer = turns.followReview = turns.resplit = turns.revised = 0;
     }
     return settings;
   } catch {
@@ -168,22 +168,35 @@ createServer((req, res) => {
         text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict,scope:"within",
           findings:verdict==="BLOCKED"?[{id:"F1",severity:"차단",text:"시험 보완",evidence:"문서 1절"}]:[]}});
       } else if (role === "reviewer" && /planHash: [a-f0-9]{64}/.test(last)) {
-        appendFileSync(logFile, JSON.stringify({kind:"parallel-review",last}) + "\n");
-        text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}});
+        const hash = /planHash: ([a-f0-9]{64})/.exec(last)[1];
+        appendFileSync(logFile, JSON.stringify({kind:"parallel-review",last,planHash:hash,stale:last.includes("[stale-pass]")}) + "\n");
+        // A message the scenario sends by hand to replay an old pass: it is answered APPROVED for the hash it names.
+        if (last.includes("[stale-pass]")) text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}});
+        else {
+          const gate = settings.reviewGates?.[turns.resplit];
+          if (gate) await waitClick(gate);
+          const verdicts = settings.resplit?.verdicts ?? ["APPROVED"], verdict = verdicts[Math.min(turns.resplit++, verdicts.length - 1)];
+          text = block({status:"result",planReview:{planHash:"__PLAN_HASH__",verdict,
+            findings:verdict==="BLOCKED"?[{id:"F1",severity:"차단",text:"갈래를 다시 나누세요",evidence:"계획 3절"}]:[]}});
+        }
       } else if (role === "plan") {
         if (last.includes("직전 요청의 갈래별 계획을 작성하세요")) text = block(settings.parallelClicks);
         else if (settings.basisPlan && (last.includes("인계서의 개발 기준을 확인하세요") || last.includes("이전 병렬 작업")))
           text = block(settings.basisPlan);
         else if (settings.parallelFollowUp && last.includes("후속 계획 검증 결과를"))
           text = last.includes('"verdict":"BLOCKED"') ? block(settings.parallelFollowUp.revise) : block({status:"note"});
-        else if (last.includes("계획 검증 결과를")) {
+        else if (settings.resplit && last.includes("계획 검증 결과를") && last.includes('"verdict":"BLOCKED"')) {
+          const revised = settings.resplit.revised, one = revised[Math.min(turns.revised++, revised.length - 1)];
+          appendFileSync(logFile, JSON.stringify({kind:"parallel-revision",branches:one.branches.map(b => b.id)}) + "\n");
+          text = block(one);
+        } else if (last.includes("계획 검증 결과를")) {
           appendFileSync(logFile, JSON.stringify({kind:"parallel-recording",last}) + "\n");
           await waitClick(settings.recordingGate);
           text = block({status:"note"});
         } else if (last.includes("갈래 A 검토.")) text = block(settings.parallelFollowUp ? settings.parallelFollowUp.submit : {status:"complete",branch:"A"});
         else text = block({status:"note"});
       } else {
-        const branch = /갈래: \{"id":"([A-E])"/.exec(last)?.[1];
+        const branch = /갈래: \{"id":"([A-Z][A-Z0-9]*)"/.exec(last)?.[1];
         const deliveryId = /전달 ID: ([^\n]+)/.exec(last)?.[1];
         if (branch && deliveryId) appendFileSync(logFile, JSON.stringify({
           kind:"parallel-first",branch,deliveryId,model:parsed.model,version:/planVersion: ([a-f0-9]{64})/.exec(last)?.[1],
@@ -226,19 +239,27 @@ createServer((req, res) => {
         const branches=JSON.parse(instruction.split("\n").find(line=>line.startsWith("갈래 순서: ")).slice("갈래 순서: ".length));
         if(!toolResult){
           mode="tool";
-          command=["cd "+quote(tree),...branches.map(b=>"git merge --no-ff --no-edit "+quote(b.acceptedSha)),
-            "git diff --check > "+quote(log),"git rev-parse HEAD > "+quote(fx.root+"/parallel.sha"),"echo 완료 > "+quote(verdict)].join(" && ");
+          const merged=["cd "+quote(tree),...branches.map(b=>"git merge --no-ff --no-edit "+quote(b.acceptedSha))].join(" && ");
+          // With a check list every required check really runs in the integrated tree, its exit code written beside its log.
+          command=fx.checks
+            ? merged+" && git rev-parse HEAD > "+quote(fx.root+"/parallel.sha")+"; "+fx.checks.map(c=>
+                "(cd "+quote(tree)+" && "+c.command+") > "+quote(fx.root+"/check-"+c.id+".log")+" 2>&1; echo $? > "+quote(fx.root+"/check-"+c.id+".exit")).join("; ")+"; echo 완료 > "+quote(verdict)
+            : [merged,"git diff --check > "+quote(log),"git rev-parse HEAD > "+quote(fx.root+"/parallel.sha"),"echo 완료 > "+quote(verdict)].join(" && ");
         } else {
           const commit=existsSync(fx.root+"/parallel.sha")?readFileSync(fx.root+"/parallel.sha","utf8").trim():"missing";
+          const verification=fx.checks
+            ? fx.checks.map(c=>({command:c.command,cwd:tree,logPath:fx.root+"/check-"+c.id+".log",
+                exitCode:existsSync(fx.root+"/check-"+c.id+".exit")?Number(readFileSync(fx.root+"/check-"+c.id+".exit","utf8").trim()):-1,commit}))
+            : [{command:"git diff --check",cwd:tree,logPath:log,exitCode:0,commit}];
           text="<paseo-workflow>"+JSON.stringify({status:"complete",summary:"통합 검증 완료",next:"",handoff:"승인 대기",
             verdict:{path:verdict,judgement:"완료",condition:"단일 모델"},
             pushTargets:[{repository:fx.repository,branch:fx.branch,remote:"origin",commit}],
-            verification:[{command:"git diff --check",cwd:tree,logPath:log,exitCode:0,commit}]})+"</paseo-workflow>";
+            verification})+"</paseo-workflow>";
         }
       }else{
         const branch=/^갈래 ([ABC]) 검토\./.exec(instruction)?.[1];
         if(branch){
-          const revise=branch==="B" && !instruction.includes("B 보완 완료");
+          const revise=!settings.noRevision && branch==="B" && !instruction.includes("B 보완 완료");
           text="<paseo-workflow>"+JSON.stringify({status:revise?"plan":"complete",branch,summary:"갈래 검토",next:revise?"B만 수정":"",handoff:"갈래 검토 완료"})+"</paseo-workflow>";
         }
       }

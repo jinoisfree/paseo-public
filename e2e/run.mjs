@@ -22,6 +22,7 @@ import { parallelReviewRestart } from "./parallel-review-restart.mjs";
 import { followUpReview } from "./follow-up.mjs";
 import { parallelFollowUp } from "./follow-up-parallel.mjs";
 import { designPlansDaemon } from "./design-plans.mjs";
+import { delegationDaemon } from "./delegation.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, "../plugin/role-workflow");
@@ -33,6 +34,7 @@ const rolloutCut = option("--parallel-rollout");
 const reviewRestart = argv.includes("--parallel-review-restart");
 const followUpOnly = argv.includes("--follow-up");
 const designOnly = argv.includes("--design-plans");
+const delegationOnly = argv.includes("--delegation");
 
 const root = await mkdtemp(join(tmpdir(), "rw-e2e-"));
 const home = join(root, "home");
@@ -204,6 +206,7 @@ async function step(name, fn) {
   if (!reviewRestart && /parallel review checkpoint/.test(name)) return;
   if (followUpOnly && !/plugin installs|follow-up review/.test(name)) return;
   if (designOnly && !/plugin installs|design plans/.test(name)) return;
+  if (delegationOnly && !/plugin installs|delegation/.test(name)) return;
   if (!followUpOnly && /follow-up review/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|airport C26|contract 8 parallel|the plugin logged/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
@@ -840,6 +843,22 @@ try {
       },
     });
     writeFileSync(join(root, "design-plans-evidence.json"), JSON.stringify(evidence, null, 2));
+  });
+
+  await step("A2/A3 delegation: one press, re-splits inside the approved scope, cancel, and a closed screen to the final report", async () => {
+    const git = await run("/usr/bin/which", ["git"]);
+    assert(git.code === 0, git.stderr);
+    const evidence = await delegationDaemon({
+      root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
+      cases: (option("--delegation-cases") ?? "leave,3to5,3to2,merge-conflict,cancel").split(","),
+      restart: async () => {
+        await client?.close();
+        client = null;
+        await stop(daemon);
+        await startDaemon();
+      },
+    });
+    writeFileSync(join(root, "delegation-evidence.json"), JSON.stringify(evidence, null, 2));
   });
 
   await step("state and plugin survive a daemon restart", async () => {

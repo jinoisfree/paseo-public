@@ -45,6 +45,7 @@ export const parallelDecisionSchema = decisionSchema.extend({
   branches: parallelPlanSchema.shape.branches.optional(),
   recommendedBranches: parallelPlanSchema.shape.recommendedBranches.optional(),
   requiredChecks: parallelPlanSchema.shape.requiredChecks.optional(),
+  requirements: parallelPlanSchema.shape.requirements,
   branch: branchIdSchema.optional(),
   mergeFrom: z.array(z.union([z.literal("int"), branchIdSchema])).optional(),
 });

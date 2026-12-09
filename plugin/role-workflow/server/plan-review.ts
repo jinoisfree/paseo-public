@@ -203,6 +203,10 @@ export class PlanReviewGate {
   async receive(w: Workflow, role: Role, d: Decision): Promise<boolean> {
     if (!capabilities(w).planReview) return false;
     const review = w.planReview;
+    // After the user withdrew the start, an answer to the earlier request has nothing left to start.
+    if (role === "reviewer" && w.parallel?.enabled && !w.parallel.approval && !w.parallel.execution && w.parallel.delegation?.state === "expired") {
+      this.restore(w); return true;
+    }
     if (role === "reviewer") {
       if (!w.reviewSelection.enabled || review.stage === "done") { review.stage = "off"; this.restore(w); return true; }
       if (d.status === "input") return false;

@@ -11,17 +11,25 @@ export const branchIdSchema = z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/);
 export const fileSchema = z.string().min(1).refine(path =>
   !path.includes("\\") && path.split("/").every(part => part && part !== "." && part !== ".."),
   "저장소 기준 파일 경로가 필요합니다");
+/** A requirement or acceptance criterion the plan keeps track of, such as REQ1 or AC3. */
+export const requirementIdSchema = z.string().regex(/^(?:REQ|AC)[0-9A-Za-z_.-]{1,30}$/);
 const branchSchema = z.object({
   id: branchIdSchema,
   title: z.string().trim().min(1),
   files: z.array(fileSchema).min(1),
   dependsOn: z.array(branchIdSchema).max(1),
   difficulty: z.string().trim().min(1),
+  /** Requirements and criteria this branch carries; read when a plan is split differently under a delegation. */
+  covers: z.array(requirementIdSchema).max(40).optional(),
+  /** Work units of the approved plan this branch continues (a re-split names its predecessors). */
+  from: z.array(branchIdSchema).max(12).optional(),
 }).strict();
 export const parallelPlanSchema = z.object({
   requiredBaseCommit: requiredBaseCommitSchema.optional(),
   branches: z.array(branchSchema).min(MIN_BRANCHES).max(MAX_BRANCHES),
   recommendedBranches: z.number().int().min(MIN_BRANCHES).max(MAX_BRANCHES),
+  /** The requirements and criteria the whole plan answers for; the approved set a re-split must keep. */
+  requirements: z.array(z.object({ id: requirementIdSchema, text: z.string().trim().min(1).max(1000) }).strict()).max(60).optional(),
   requiredChecks: z.array(z.object({
     id: z.string().trim().min(1),
     command: z.string().trim().min(1),
@@ -67,7 +75,7 @@ export const parallelReviewChoiceSchema = z.discriminatedUnion("enabled", [
   z.object({ enabled: z.literal(false) }),
   branchChoiceSchema.extend({ enabled: z.literal(true) }),
 ]);
-const parallelCandidateSchema = z.object({ root: z.string(), common: z.string(), head: z.string(), branch: z.string() });
+export const parallelCandidateSchema = z.object({ root: z.string(), common: z.string(), head: z.string(), branch: z.string() });
 const parallelApprovalSchema = z.object({
   holdId: z.number().int().positive(),
   inboxKey: z.string(),
@@ -78,6 +86,43 @@ const parallelApprovalSchema = z.object({
   common: z.boolean(),
   review: parallelReviewChoiceSchema,
 });
+
+/**
+ * What the user approved with the one start press, kept apart from the start reservation: a new plan version
+ * discards the reservation but not this. It names the scope inside which the host may re-split before the first
+ * delivery (2 to 6 branches), and each accepted or refused version leaves its correspondence table here.
+ */
+export const delegationSchema = z.object({
+  generation: z.number().int().positive(),
+  state: z.enum(["active", "expired"]),
+  reason: z.string().default(""),
+  approvedVersion: z.string(),
+  requiredBaseCommit: requiredBaseCommitSchema,
+  candidate: parallelCandidateSchema,
+  /** The approved work units: ids, owned paths, requirements, prerequisites. */
+  units: z.array(z.object({
+    id: branchIdSchema, title: z.string(), files: z.array(z.string()), dependsOn: z.array(branchIdSchema), covers: z.array(z.string()),
+  }).strict()),
+  requirements: z.array(z.object({ id: requirementIdSchema, text: z.string() }).strict()),
+  checks: z.array(z.object({ id: z.string(), command: z.string() }).strict()),
+  /** Assignment per approved unit; `common` records that one assignment applies to every unit. */
+  selections: z.record(branchIdSchema, branchChoiceSchema),
+  common: z.boolean(),
+  review: parallelReviewChoiceSchema,
+  versions: z.array(z.object({
+    planVersion: z.string(),
+    outcome: z.enum(["accepted", "refused"]),
+    reasons: z.array(z.string()),
+    /** New branches whose assignment cannot be kept; only these are asked of the user. */
+    affected: z.array(branchIdSchema),
+    branches: z.array(z.object({
+      id: branchIdSchema, from: z.array(branchIdSchema), covers: z.array(z.string()), files: z.array(z.string()),
+      selection: branchChoiceSchema.nullable(),
+    }).strict()),
+  }).strict()).max(20),
+}).strict();
+export type Delegation = z.infer<typeof delegationSchema>;
+
 export const parallelStateSchema = z.object({
   enabled: z.literal(true),
   /** 2 keeps the family in parallel-v2; 3 (contract 9) keeps it in a vault no earlier build reads. */
@@ -86,6 +131,7 @@ export const parallelStateSchema = z.object({
   rollbackRecovery: z.boolean().optional(),
   acknowledgedOfflineBackup: z.string().optional(),
   approval: parallelApprovalSchema.optional(),
+  delegation: delegationSchema.optional(),
   basisIssue: z.enum(["missing", "invalid", "excluded", "changed"]).optional(),
   displayCandidate: parallelCandidateSchema.optional(),
   firstPlanRequest: z.object({
