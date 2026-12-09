@@ -190,6 +190,8 @@
         "handoffs": "lockers",
         "parallel": "lockers",
         "parallel-v2": "lockers",
+    "parallel-v3": "lockers",
+    "follow-up": "lockers",
         "pushes": "lockers",
         "evidence": "lockers",
         "artifacts": "lockers",

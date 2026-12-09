@@ -504,19 +504,23 @@ class Airport:
         if daemon_running(self.home):
             raise RuntimeError('Paseo 데몬을 중지한 뒤 병렬개발 롤백 기록을 보존하세요.')
         busy_workflows(self.home)
-        directory = self.directory/'role-workflow/parallel-v2'
         families = {}
         folder = backup_folder(self.home, 'parallel-rollback')
-        for file in sorted(directory.glob('*.json')):
-            if not re.fullmatch(r'[a-zA-Z0-9_-]+', file.stem):
-                raise ValueError('병렬 작업 가족 ID 형식이 올바르지 않습니다.')
-            raw = file.read_bytes()
-            family = json.loads(raw)
-            if family.get('parent', {}).get('id') != file.stem:
-                raise ValueError('병렬 작업 파일의 부모 ID가 다릅니다.')
-            families[file.stem] = hashlib.sha256(raw).hexdigest()
-            if not dry_run:
-                atomic_bytes(folder/'parallel-v2'/file.name, raw)
+        # Contract 9 families live in their own vault; each is saved beside the layout it came from.
+        for vault in ('parallel-v2', 'parallel-v3'):
+            directory = self.directory/'role-workflow'/vault
+            for file in sorted(directory.glob('*.json')):
+                if not re.fullmatch(r'[a-zA-Z0-9_-]+', file.stem):
+                    raise ValueError('병렬 작업 가족 ID 형식이 올바르지 않습니다.')
+                if file.stem in families:
+                    raise ValueError('같은 병렬 작업 가족이 두 사물함에 있습니다.')
+                raw = file.read_bytes()
+                family = json.loads(raw)
+                if family.get('parent', {}).get('id') != file.stem:
+                    raise ValueError('병렬 작업 파일의 부모 ID가 다릅니다.')
+                families[file.stem] = hashlib.sha256(raw).hexdigest()
+                if not dry_run:
+                    atomic_bytes(folder/vault/file.name, raw)
         marker = {'directory': str(folder), 'families': families}
         if families and not dry_run:
             atomic_json(folder/'manifest.json', marker)

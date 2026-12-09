@@ -28,7 +28,7 @@ import {
   configure,
   forgetProject,
   control,
-  selectExecutor, selectParallel, recoverParallel,
+  selectExecutor, selectParallel, recoverParallel, followUpAction,
   cancelImplementationReservation,
   selectPlanReview,
   reviewOptions,
@@ -433,6 +433,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(reviewOptions, async (input, context) => { attach(context.paseo); return engine.reviewOptions(input.id); });
   server.handle(selectPlanReview, async (input, context) => { attach(context.paseo); return engine.selectPlanReview(input.id, input); });
   server.handle(selectParallel, async (input, context) => { attach(context.paseo); return engine.selectParallel(input); });
+  server.handle(followUpAction, async (input, context) => { attach(context.paseo); return engine.followUpAction(input); });
   server.handle(recoverParallel, async (input, context) => { attach(context.paseo); return engine.recoverParallel(input); });
   server.handle(selectExecutor, async (input, context) => {
     attach(context.paseo);

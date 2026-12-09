@@ -2,6 +2,7 @@ import { reviewProgress } from "../shared/plan-review";
 import { selectionStageLabel } from "../shared/executor-selection";
 import { picksExecutor } from "../shared/executor-picker";
 import { BranchRows, ExecutorPicker } from "./executor-picker";
+import { FollowUpCard } from "./follow-up-card";
 import { generalAgentLabel } from "../shared/general-agent";
 import { capabilities } from "../shared/capabilities";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -779,6 +780,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
             {w.reviewerAgentId && button("계획 검증 대화", () => navigation?.openAgent({agentId:w.reviewerAgentId!}))}
             {w.mode === "federated" && (w.contract ?? 1) >= 7 && w.planReview && <Text selectable style={s.muted}>{reviewProgress(w.planReview, { selection: w.reviewSelection, hasPlan: !!w.heldApproval })}</Text>}
             {!!w.planReview?.error && <Text style={s.error}>{w.planReview.error}</Text>}
+            {w.followUp && <FollowUpCard id={w.id} view={w.followUp} onChanged={() => void load()} />}
             {w.executeAgentId &&
               button(
                 `실행${w.executeGeneration > 1 ? w.executeGeneration : ""} 열기 · ${w.executeUsage === null ? "사용량 미제공" : Math.round(w.executeUsage * 100) + "%"}`,

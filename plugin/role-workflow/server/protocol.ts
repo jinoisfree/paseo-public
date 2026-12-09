@@ -56,6 +56,8 @@ export function automationBlock(gated = false, contract = 0): string {
     : AUTOMATION_INSTRUCTIONS;
   if (contract >= 8) instructions = instructions.replace("</paseo-automation-v1>",
     "병렬개발을 고른 경우 첫 plan 블록에 requiredBaseCommit(개발 기준 Git 커밋 전체 40자리 SHA), branches([{id,title,files,dependsOn,difficulty}]), recommendedBranches, requiredChecks([{id,command}])를 적는다. handoff.md의 개발 기준도 requiredBaseCommit에서 작성한다. 갈래는 2~6개, ID는 대문자로 시작하는 대문자·숫자 1~8자이며 파일은 겹치지 않는다. 갈래마다 선행은 최대 하나다. handoff.md 9번은 이 계획을 설명한다.\n</paseo-automation-v1>");
+  if (contract >= 9) instructions = instructions.replace("</paseo-automation-v1>",
+    "구현 전달 뒤 수정 계획을 독립 검토받으려면 plan 블록에 followUpReview({documents:[검토할 문서 경로], scope:\"within\"|\"outside\"})를 넣는다. scope는 그 계획이 사용자가 이미 승인한 구현 담당·저장소·Git 기준·갈래 안이면 within이다. 호스트가 계획과 문서를 고정 사본으로 저장해 같은 reviewer에게 보내며, 통과 전에는 구현 담당에게 전달하지 않는다. 검증 결과가 오면 plan-review.md에 지적별 처분을 기록하고 BLOCKED면 보완본을 followUpReview와 함께 plan으로, APPROVED면 note로 통과를 기록한다. 검증 요청 없는 승인 범위 안 보완 plan은 기존처럼 바로 전달된다.\n</paseo-automation-v1>");
   return gated
     ? instructions.replace(AUTOMATION_OPEN, `${AUTOMATION_OPEN}\n${FEDERATED_ONLY}`)
     : instructions;
@@ -379,5 +381,5 @@ export function decorateTitle(
 
 /** Only the reviewer receives the plan-review extension to the shared decision protocol. */
 export function planReviewProtocol() {
-  return '판정은 응답 맨 끝의 paseo-workflow JSON에서 status=result와 planReview를 쓴다. planReview={planHash:"전달받은 64자리 해시",verdict:"APPROVED"|"BLOCKED",findings:[{id,severity:"차단"|"권고",text,evidence}]}이다. BLOCKED는 차단 지적 1개 이상, APPROVED는 차단 지적 0개다. findings는 최대30개, text·evidence는 각각2000자 이하다. summary·handoff·checks도 기존 상태 블록 계약을 따른다. 사용자 정보가 필요하면 input만 허용한다.';
+  return '판정은 응답 맨 끝의 paseo-workflow JSON에서 status=result와 planReview를 쓴다. planReview={planHash:"전달받은 64자리 해시",verdict:"APPROVED"|"BLOCKED",findings:[{id,severity:"차단"|"권고",text,evidence}]}이다. BLOCKED는 차단 지적 1개 이상, APPROVED는 차단 지적 0개다. 후속 계획 검토에서는 planReview에 scope:"within"|"outside"를 함께 적어 그 계획이 사용자가 이미 승인한 구현 담당·저장소·Git 기준·갈래 구성 안인지 판정한다. findings는 최대30개, text·evidence는 각각2000자 이하다. summary·handoff·checks도 기존 상태 블록 계약을 따른다. 사용자 정보가 필요하면 input만 허용한다.';
 }

@@ -268,10 +268,10 @@ test("the selected replacement conversation receives general rules without askin
 });
 
 for (const provider of ["claude", "codex"])
-  test(`fresh ${provider} federation enrollment uses contract 8 and exactly one verdict instruction`, async (t) => {
+  test(`fresh ${provider} federation enrollment uses contract 9 and exactly one verdict instruction`, async (t) => {
     const f = await freshUser(t);
     const result = await f.enroll(provider);
-    assert.equal(result.state.contract, 8);
+    assert.equal(result.state.contract, 9);
     assert.equal(result.state.mode, "federated");
     assert.equal(result.state.completeRepairs, 0);
     assert.equal(
@@ -280,21 +280,21 @@ for (const provider of ["claude", "codex"])
     );
   });
 
-test("fresh saved general enrollment uses contract8 standalone behavior",async t=>{
+test("fresh saved general enrollment uses contract9 standalone behavior",async t=>{
  const f=await freshUser(t,{general:true});const result=await f.enroll("claude");
- assert.equal(result.state.contract,8);assert.equal(result.state.mode,"general");assert.equal(result.state.execute,null);
+ assert.equal(result.state.contract,9);assert.equal(result.state.mode,"general");assert.equal(result.state.execute,null);
  assert.doesNotMatch(result.prompt,/<paseo-automation-v1>/);
 });
 test("fresh ask-mode general choice retains contract7 without role separation",async t=>{
  const f=await freshUser(t);const result=await f.enroll("codex","일반개발");
- assert.equal(result.state.mode,"general");assert.equal(result.state.contract,8);assert.equal(result.state.execute,null);
+ assert.equal(result.state.mode,"general");assert.equal(result.state.contract,9);assert.equal(result.state.execute,null);
 });
 
 for (const provider of ["claude", "codex"]) test(`C7-LIVE AC-1: fresh ${provider} creation injects the plan review question`, async t => {
  const f=await freshUser(t), result=await f.enroll(provider);
  assert.match(result.prompt,/계획 검증을 켤까요\?/);
  assert.match(result.prompt,/header: 계획검증/);
- assert.equal(result.state.contract,8);
+ assert.equal(result.state.contract,9);
 });
 
 // N-1: verify the real creation hook, separately from explicit-version engine fixtures.
@@ -302,7 +302,7 @@ test("N-1: new federation and general registrations receive contract7 with uncha
  const {capabilities}=await import('../shared/capabilities.ts');
  for(const general of [false,true]){
   const f=await freshUser(t,{general});const result=await f.enroll('claude');
-  assert.equal(result.state.contract,8);assert.equal(result.state.execute,null);
+  assert.equal(result.state.contract,9);assert.equal(result.state.execute,null);
   assert.equal(capabilities(result.state).planReview,!general);
   assert.equal(capabilities(result.state).standalone,general);
   if(general)assert.doesNotMatch(result.prompt,/<paseo-automation-v1>/);

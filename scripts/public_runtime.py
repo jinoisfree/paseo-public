@@ -123,6 +123,27 @@ def busy_workflows(home):
         for member in (parent, *children):
             inspect(member, number, family=True)
 
+    def inspect_follow_up(w, number):
+        """A running follow-up review shows only a safe wait in the main file; its real state sits beside it."""
+        marker = re.search(r'\[후속검토:(\d+)\]', str(w.get('detail', '')))
+        if w.get('followUp') is not None or not marker or not isinstance(w.get('id'), str):
+            return
+        if not re.fullmatch(r'[a-zA-Z0-9_-]+', w['id']):
+            raise ValueError('Invalid follow-up owner; update refused')
+        record = file.parent/'follow-up'/f"{w['id']}.json"
+        if not record.exists():
+            return
+        data = json.loads(record.read_text())
+        runtime = data.get('runtime') if isinstance(data, dict) else None
+        if not isinstance(runtime, dict) or data.get('id') != w['id']:
+            raise ValueError('Invalid follow-up state; update refused')
+        pending = runtime.get('pending') or {}
+        follow = runtime.get('followUp') or {}
+        if (pending.get('stage') == 'sending' or (follow.get('pending') or {}).get('stage') == 'sending' or
+                any((w.get(role) or {}).get('compaction') for role in ('plan', 'execute', 'reviewer'))):
+            if number not in blocked:
+                blocked.append(number)
+
     for w in workflows:
         if not isinstance(w, dict):
             raise ValueError('Invalid workflow; update refused')
@@ -131,16 +152,23 @@ def busy_workflows(home):
         plan = w.get('plan')
         if not (isinstance(family_id, str) and isinstance(plan, dict) and plan.get('id') == f'rollback-guard:{family_id}:plan'):
             inspect(w, number)
+            inspect_follow_up(w, number)
             continue
         if not re.fullmatch(r'[a-zA-Z0-9_-]+', family_id) or family_id in families:
             raise ValueError('Invalid parallel guard; update refused')
         families.add(family_id)
         old_file = file.parent/'parallel'/f'{family_id}.json'
         new_file = file.parent/'parallel-v2'/f'{family_id}.json'
+        isolated_file = file.parent/'parallel-v3'/f'{family_id}.json'
         old = [inline[family_id]] if family_id in inline else []
         if old_file.exists():
             old.append(json.loads(old_file.read_text()))
-        if new_file.exists():
+        if isolated_file.exists():
+            # Contract 9 keeps a family only in its isolated vault; any other copy is a conflict.
+            if old or new_file.exists():
+                raise ValueError('Conflicting parallel formats; update refused')
+            inspect_family(json.loads(isolated_file.read_text()), family_id, number, 3)
+        elif new_file.exists():
             if old:
                 raise ValueError('Conflicting parallel formats; update refused')
             inspect_family(json.loads(new_file.read_text()), family_id, number, 2)

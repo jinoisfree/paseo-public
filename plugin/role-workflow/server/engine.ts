@@ -1,4 +1,5 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
+import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { integrationLocation, integrationProblem } from "./parallel-integration";
 import { removeBranchWorktree, git } from "./git";
@@ -181,6 +182,8 @@ const workflowSchema = z.object({
   reviewPlan: inboxSchema.nullable().default(null),
   reviewSelection: reviewSelectionSchema.default(() => reviewSelectionSchema.parse({})),
   planReview: planReviewSchema.default(() => planReviewSchema.parse({})),
+  /** The newest follow-up plan review (contract 9); its runtime lives beside the main file while it is active. */
+  followUp: followUpSchema.nullable().optional(),
   implementationReserved: z.boolean().default(false),
   reservedPlacement: z.enum(["worktree", "wait"]).nullable().default(null),
   cycles: z.number(),
@@ -320,6 +323,13 @@ const workflowSchema = z.object({
 });
 export type Workflow = z.infer<typeof workflowSchema>;
 
+/** Records stored by earlier contracts keep their exact shape: the key exists only once a review has run. */
+function withoutEmptyFollowUp<T extends { followUp?: unknown }>(w: T): T {
+  if (w.followUp !== null && w.followUp !== undefined) return w;
+  const { followUp: _unused, ...rest } = w;
+  return rest as T;
+}
+
 function describeExecutionStart(w: Workflow) {
   if (w.parallel?.approval && !w.parallel.execution) {
     const executor = [...new Set(Object.values(w.parallel.approval.selections).map(choice => choice.provider + "/" + choice.model))].join(", ");
@@ -407,6 +417,22 @@ function preservesReviewedPush(w: Workflow, roots: string[], targets: PushTarget
 type Pending = NonNullable<Workflow["pending"]>;
 const runtimeSchema = z.object({ parent: workflowSchema, children: z.array(workflowSchema) });
 type ParallelRuntime = z.infer<typeof runtimeSchema>;
+/** Everything a running follow-up review needs, kept where an earlier build neither reads nor writes. */
+const authoritySchema = z.object({
+  format: z.literal(FOLLOW_UP_FORMAT),
+  id: z.string(),
+  generation: z.number().int().positive(),
+  hash: z.string(),
+  marker: z.object({ lastInstruction: z.string(), processedLast: z.string(), executeId: z.string(), turns: z.number(), cycles: z.number() }).strict(),
+  runtime: z.object({
+    status: z.enum(["active", "paused", "needs_input", "completed", "error"]), phase: z.enum(["plan", "execute", "review"]),
+    pending: z.unknown(), inbox: z.unknown(), held: z.unknown(), asker: z.enum(["plan", "execute", "reviewer"]).nullable(),
+    quotaPause: z.unknown(), transientPause: z.unknown(), selectionPlan: z.string(), detail: z.string(), followUp: followUpSchema,
+  }).strict(),
+}).strict();
+type FollowUpAuthority = z.infer<typeof authoritySchema>;
+/** Written into `detail`, a field every build keeps, so a missing authority file is never mistaken for no generation. */
+const FOLLOW_UP_SENTINEL = /\[후속검토:(\d+)\]/;
 const guardId = (id: string, role: Role) => `rollback-guard:${id}:${role}`;
 const databaseSchema = z.object({
   parallelRuntime: z.record(z.string(), runtimeSchema).optional(),
@@ -681,6 +707,15 @@ export class WorkflowEngine {
     touch: (w, detail) => this.touch(w, detail),
     describeExecutionStart,
     startReserved: w => w.parallel?.enabled ? this.startReservedParallel(w) : this.startReservedImplementation(w),
+    prepareMember: (w, role) => this.prepareMember(w, role),
+    save: () => this.save(), seen: (w, key) => this.seen(w, key),
+    vault: () => path.join(path.dirname(this.store.file), "follow-up"),
+    compose: async (w, member, prompt) => (await this.context(w, member)) + "\n이번 지시:\n" + prompt,
+    deliveryReceipt: (pending, history) => this.deliveryReceipt(pending, history),
+    receptive: snapshot => this.receptive(snapshot),
+    scopeProblems: (w, d) => this.followUpScope(w, d),
+    ready: (w, d) => this.followUpReady(w, d),
+    enact: (w, d, inbox, instruction) => this.followUpEnact(w, d, inbox, instruction),
   });
   private readonly archives = new Archives({
     lifecycle: () => this.lifecycle,
@@ -815,11 +850,13 @@ export class WorkflowEngine {
   }
   private readonly savedParallelIds = new Set<string>();
   private readonly savedParallelV2Ids = new Set<string>();
+  private readonly savedParallelV3Ids = new Set<string>();
+  private readonly savedAuthorityIds = new Set<string>();
 
-  private parallelStore(id: string, version: 1 | 2 = 1) {
+  private parallelStore(id: string, version: 1 | 2 | 3 = 1) {
     if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("병렬 작업 ID 오류");
     return new JsonStore<ParallelRuntime | null>(
-      path.join(path.dirname(this.store.file), version === 2 ? "parallel-v2" : "parallel", id + ".json"),
+      path.join(path.dirname(this.store.file), ({ 1: "parallel", 2: "parallel-v2", 3: "parallel-v3" })[version], id + ".json"),
       () => null, value => runtimeSchema.parse(value),
     );
   }
@@ -835,10 +872,13 @@ export class WorkflowEngine {
       const inline = db.parallelRuntime?.[id];
       const legacy = inline ?? await this.parallelStore(id).read();
       const replacement = await this.parallelStore(id, 2).read();
+      const isolated = projected.contract >= 9 ? await this.parallelStore(id, 3).read() : null;
       if (legacy && replacement && (replacement.parent.parallel?.approval || replacement.children.length ||
           replacement.parent.parallel?.successor || replacement.parent.parallel?.firstPlanRequest))
         throw new Error("실행 가능한 구·신 병렬 가족 기록이 겹칩니다. 두 기록을 보존합니다.");
-      const current = legacy ? null : replacement;
+      if (isolated && (legacy || replacement))
+        throw new Error("격리 사물함과 구 병렬 가족 기록이 겹칩니다. 두 기록을 보존합니다.");
+      const current = isolated ?? (legacy ? null : replacement);
       const runtime = legacy ?? current;
       if (!runtime) {
         projected.status = "needs_input";
@@ -851,7 +891,7 @@ export class WorkflowEngine {
       if (runtime.parent.id !== id || runtime.children.some(child => child.parentId !== id))
         throw new Error("병렬 작업 복구 사본의 부모 ID가 다릅니다.");
       if (current) {
-        if (current.parent.parallel?.runtimeVersion !== 2)
+        if (current.parent.parallel?.runtimeVersion !== (isolated ? 3 : 2))
           throw new Error("병렬 작업의 저장 계약을 확인할 수 없습니다.");
         const p = current.parent.parallel;
         if (p.updateReceipt) {
@@ -867,7 +907,7 @@ export class WorkflowEngine {
           p.rollbackRecovery = true;
           this.touch(current.parent, "수동 롤백 백업과 현재 상태를 확인했습니다. 이어가기 전에 복구를 확인하세요.");
         }
-        this.savedParallelV2Ids.add(id);
+        (isolated ? this.savedParallelV3Ids : this.savedParallelV2Ids).add(id);
       } else this.savedParallelIds.add(id);
       const family = [runtime.parent, ...runtime.children];
       if (!inline && !current) for (const member of family) {
@@ -888,6 +928,7 @@ export class WorkflowEngine {
     this.loading ??= this.store
       .read()
       .then(db => this.restoreParallel(db))
+      .then(db => this.restoreFollowUps(db))
       .then(migrate)
       .catch((error: unknown) => {
         this.loading = null;
@@ -898,6 +939,138 @@ export class WorkflowEngine {
       : { settings: this.frozenSettings, source: this.store.file });
     db.settings = this.policyState.settings;
     return db;
+  }
+  private followUpVault() {
+    return path.join(path.dirname(this.store.file), "follow-up");
+  }
+  private authorityStore(id: string) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("작업 ID 오류");
+    return new JsonStore<FollowUpAuthority | null>(path.join(this.followUpVault(), id + ".json"), () => null, value => authoritySchema.parse(value));
+  }
+  /** A general job whose follow-up review is running keeps its runtime in the authority file only. */
+  private followUpRuntime(w: Workflow) {
+    return capabilities(w).followUpReview && !w.parallel?.enabled && !!w.followUp && FOLLOW_UP_ACTIVE.includes(w.followUp.stage);
+  }
+  private followUpAuthority(w: Workflow): FollowUpAuthority {
+    return {
+      format: FOLLOW_UP_FORMAT, id: w.id, generation: w.followUp!.generation, hash: w.followUp!.version?.hash ?? "",
+      marker: { lastInstruction: w.lastInstruction, processedLast: w.processed.at(-1) ?? "", executeId: w.execute?.id ?? "", turns: w.turns, cycles: w.cycles },
+      runtime: { status: w.status, phase: w.phase, pending: w.pending, inbox: w.inbox, held: w.held, asker: w.asker,
+        quotaPause: w.quotaPause, transientPause: w.transientPause, selectionPlan: w.selectionPlan, detail: w.detail, followUp: w.followUp! },
+    };
+  }
+  /** What an earlier build is allowed to see while the review runs: a wait that dispatches nothing. */
+  private followUpSafeWait(w: Workflow) {
+    return { ...w, followUp: null, status: "needs_input" as const, pending: null, inbox: null, held: null, asker: "plan" as const,
+      quotaPause: null, transientPause: null, selectionPlan: "",
+      detail: `후속 계획 검토가 진행 중입니다. 새 버전에서만 이어집니다. [후속검토:${w.followUp!.generation}]` };
+  }
+  /**
+   * Re-reads a running review after a restart or an upgrade. The state is resumed only when the
+   * authority file and the main record agree on everything an earlier build could have changed.
+   */
+  private async restoreFollowUps(db: Database) {
+    for (const w of db.workflows) {
+      if (!capabilities(w).followUpReview || w.parentId || w.parallel?.enabled || w.followUp) continue;
+      const sentinel = FOLLOW_UP_SENTINEL.exec(w.detail)?.[1];
+      let stop = "";
+      let record: FollowUpAuthority | null = null;
+      try {
+        record = await this.authorityStore(w.id).read();
+      } catch (error) {
+        stop = `후속 검토 기록을 읽지 못했습니다(${error instanceof Error ? error.message.slice(0, 120) : "형식 오류"}). 파일은 그대로 보존했습니다.`;
+      }
+      if (!stop && !record) {
+        if (!sentinel) continue;
+        stop = "후속 검토 기록 파일이 없어 이어갈 수 없습니다.";
+      } else if (!stop && record) {
+        if (!FOLLOW_UP_ACTIVE.includes(record.runtime.followUp.stage)) continue;
+        const m = record.marker;
+        if (record.id !== w.id) stop = "후속 검토 기록의 작업 ID가 다릅니다.";
+        else if (record.generation !== record.runtime.followUp.generation || record.hash !== (record.runtime.followUp.version?.hash ?? ""))
+          stop = "후속 검토 기록의 세대 또는 버전 지문이 맞지 않습니다.";
+        else if (w.status !== "needs_input" || w.pending || w.inbox || m.lastInstruction !== w.lastInstruction || m.processedLast !== (w.processed.at(-1) ?? "") ||
+          m.executeId !== (w.execute?.id ?? "") || m.turns !== w.turns || m.cycles !== w.cycles)
+          stop = "이전 버전이 실행되는 동안 작업이 진행되어 후속 검토 기록과 맞지 않습니다.";
+      }
+      if (stop) {
+        const generation = record?.runtime.followUp.generation ?? Number(sentinel ?? 1);
+        w.followUp = followUpSchema.parse({ generation, stage: "stopped", maxRounds: w.planReview.maxRounds, path: w.planReview.path, reason: stop,
+          action: "후속 계획을 새 검토 요청으로 다시 제출하려면 먼저 이 세대를 취소하세요." });
+        w.status = "needs_input"; w.asker = "plan"; w.pending = null; w.inbox = null; w.held = null;
+        w.detail = `후속 계획 검토가 멈췄습니다: ${stop}`;
+        continue;
+      }
+      const runtime = record!.runtime;
+      Object.assign(w, { status: runtime.status, phase: runtime.phase, pending: runtime.pending, inbox: runtime.inbox, held: runtime.held,
+        asker: runtime.asker, quotaPause: runtime.quotaPause, transientPause: runtime.transientPause, selectionPlan: runtime.selectionPlan,
+        detail: runtime.detail, followUp: runtime.followUp });
+      this.savedAuthorityIds.add(w.id);
+    }
+    return db;
+  }
+  /** What a plan asks for, compared with the executor, repositories and Git basis the user already approved. */
+  private async followUpScope(w: Workflow, d: Decision): Promise<string[]> {
+    const reasons: string[] = [];
+    const run = w.parallel?.execution;
+    const branch = run ? d.branch ?? run.reviewing ?? "" : "";
+    const child = run && branch ? (await this.db()).workflows.find(row => row.id === run.branches[branch]?.childId) : null;
+    const executor = (child ?? w).execute;
+    if (d.executorModel && executor && d.executorModel !== executor.config.provider)
+      reasons.push(`구현 모델이 ${executor.config.provider}에서 ${d.executorModel}로 바뀝니다.`);
+    if (d.executorThinking !== undefined && executor && d.executorThinking !== (executor.config.thinkingOptionId ?? ""))
+      reasons.push(`구현 추론이 ${executor.config.thinkingOptionId ?? "기본값"}에서 ${d.executorThinking}로 바뀝니다.`);
+    const same = (a: readonly string[], b: readonly string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+    if (d.repositories && !same(d.repositories, w.repositories)) reasons.push("저장소 집합이 바뀝니다.");
+    if (d.pushTargets && w.pushTargets.length && pushReviewKey(d.pushTargets) !== pushReviewKey(w.pushTargets)) reasons.push("Git 기준(푸시 대상)이 바뀝니다.");
+    const plan = w.parallel?.plan;
+    if (plan && d.requiredBaseCommit && d.requiredBaseCommit !== plan.requiredBaseCommit) reasons.push("Git 기준 커밋이 바뀝니다.");
+    if (plan && d.branches && !same(d.branches.map(row => row.id), plan.branches.map(row => row.id))) reasons.push("갈래 구성이 바뀝니다.");
+    return reasons;
+  }
+  /** Whether the flow the reviewed plan targets can take its instruction now. */
+  private async followUpReady(w: Workflow, d: Decision): Promise<boolean> {
+    const run = w.parallel?.execution;
+    if (run) {
+      const id = d.branch ?? run.reviewing;
+      const state = id ? run.branches[id] : undefined;
+      return !!state && ["review", "accepted"].includes(state.status) && (!run.reviewing || run.reviewing === id);
+    }
+    return w.status === "active" && !w.pending && !w.inbox && !(w.planConflict && w.planConflict.stage !== "resolved");
+  }
+  private async followUpEnact(w: Workflow, d: Decision, inbox: Inbox, instruction: string) {
+    if (w.parallel?.execution) {
+      delete w.parallel.execution.approvedTarget;
+      await this.parallelDecision(w, d);
+      return;
+    }
+    await this.plan(w, d, `${d.summary}\n${d.handoff}\n검증:\n${d.checks.join("\n")}`, inbox, false);
+    // The executor's text carries the fixed copies; the flow still compares against the planner's own instruction.
+    w.lastInstruction = instruction;
+  }
+  followUpAction(input: { id: string; action: "approve" | "reject" | "retry" | "extra" | "cancel" | "reviewer";
+    provider?: "codex" | "claude"; model?: string; thinking?: string }) {
+    return this.serial(async () => {
+      const w = (await this.db()).workflows.find(row => row.id === input.id);
+      if (!w || !capabilities(w).followUpReview) return { ok: false, detail: "후속 계획 검토 대상 작업이 아닙니다." };
+      if (w.parallel?.rollbackRecovery) return { ok: false, detail: w.detail };
+      try {
+        if (input.action === "reviewer") {
+          if (!input.provider || !input.model) return { ok: false, detail: "검증 제품·모델을 선택하세요." };
+          await this.planReviewGate.chooseFollowUpReviewer(w, { provider: input.provider, model: input.model, thinking: input.thinking });
+          const result = await this.planReviewGate.followUpAct(w, "retry");
+          await this.save();
+          return result;
+        }
+        const result = await this.planReviewGate.followUpAct(w, input.action);
+        await this.save();
+        await this.planReviewGate.followUpStep(w);
+        if (w.status === "active") await this.advance(w);
+        return result;
+      } catch (error) {
+        return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+      }
+    });
   }
   private handoffPath(w: Workflow) {
     return path.join(path.dirname(this.store.file), "handoffs", `${w.id}.json`);
@@ -966,15 +1139,22 @@ export class WorkflowEngine {
     for (const w of pickers) w.pickerPosted = true;
     const parallelRuntime: Record<string, ParallelRuntime> = {};
     const parallelV2: Record<string, ParallelRuntime> = {};
+    const parallelV3: Record<string, ParallelRuntime> = {};
+    const authorities: Record<string, FollowUpAuthority> = {};
     const roots = db.workflows.filter(w => !w.parentId);
     const persisted = { ...db, settings: this.frozenSettings, workflows: roots.map(w => {
       if (capabilities(w).parallel && w.parallel?.enabled) {
-        const families = w.parallel.runtimeVersion === 2 ? parallelV2 : parallelRuntime;
-        families[w.id] = { parent: w, children: db.workflows.filter(child => child.parentId === w.id) };
+        // Contract 9 families never touch the folders an earlier build reads.
+        const families = w.contract >= 9 ? parallelV3 : w.parallel.runtimeVersion === 2 ? parallelV2 : parallelRuntime;
+        families[w.id] = { parent: withoutEmptyFollowUp(w), children: db.workflows.filter(child => child.parentId === w.id).map(withoutEmptyFollowUp) };
         const guard = (role: Role) => w[role] && { ...w[role], id: guardId(w.id, role) };
         return { ...w, parallel: undefined, plan: guard("plan"), execute: guard("execute"), reviewer: guard("reviewer"),
           status: "needs_input", pending: null, inbox: null, held: null, asker: "plan", quotaPause: null,
           transientPause: null, selectionPlan: "", detail: "병렬개발 작업은 새 버전에서만 이어집니다" };
+      }
+      if (this.followUpRuntime(w)) {
+        authorities[w.id] = this.followUpAuthority(w);
+        return this.followUpSafeWait(w);
       }
       const reviewerRuntime = w.pending?.role === "reviewer" || w.asker === "reviewer" || w.quotaPause?.role === "reviewer" || w.transientPause?.role === "reviewer" || w.held?.role === "reviewer";
       if (!reviewerRuntime && (!capabilities(w).planReview || !this.firstPlan(w) || w.reviewSelection.enabled === false)) return w;
@@ -985,8 +1165,9 @@ export class WorkflowEngine {
         planReviewRuntime: { status: w.status, pending: w.pending, inbox: w.inbox, held: w.held,
           asker: w.asker, quotaPause: w.quotaPause, transientPause: w.transientPause, selectionPlan: w.selectionPlan } };
     }) };
+    persisted.workflows = persisted.workflows.map(withoutEmptyFollowUp);
     if (Object.keys(parallelRuntime).length) persisted.parallelRuntime = parallelRuntime;
-    const serialized = JSON.stringify([persisted, parallelV2]);
+    const serialized = JSON.stringify([persisted, parallelV2, parallelV3, authorities]);
     if (serialized !== this.savedDatabase) {
       try {
         for (const [id, runtime] of Object.entries(parallelV2)) {
@@ -996,6 +1177,14 @@ export class WorkflowEngine {
             await rm(this.parallelStore(id).file, { force: true });
             this.savedParallelIds.delete(id);
           }
+        }
+        for (const [id, runtime] of Object.entries(parallelV3)) {
+          await this.parallelStore(id, 3).write(runtime);
+          this.savedParallelV3Ids.add(id);
+        }
+        for (const [id, record] of Object.entries(authorities)) {
+          await this.authorityStore(id).write(record);
+          this.savedAuthorityIds.add(id);
         }
         for (const [id, runtime] of Object.entries(parallelRuntime)) {
           await this.parallelStore(id).write(runtime);
@@ -1012,6 +1201,19 @@ export class WorkflowEngine {
           if (!db.workflows.some(w => w.id === id)) {
             await rm(this.parallelStore(id, 2).file, { force: true });
             this.savedParallelV2Ids.delete(id);
+          }
+        }
+        for (const id of this.savedParallelV3Ids) {
+          if (!db.workflows.some(w => w.id === id)) {
+            await rm(this.parallelStore(id, 3).file, { force: true });
+            this.savedParallelV3Ids.delete(id);
+          }
+        }
+        for (const id of this.savedAuthorityIds) {
+          if (!db.workflows.some(w => w.id === id)) {
+            await rm(this.authorityStore(id).file, { force: true });
+            await rm(path.join(this.followUpVault(), id), { recursive: true, force: true });
+            this.savedAuthorityIds.delete(id);
           }
         }
       } catch (error) {
@@ -1447,7 +1649,7 @@ export class WorkflowEngine {
           id,
           parentId: w.id,
           branchId: branch.id,
-          contract: 8,
+          contract: w.contract,
           mode: "federated",
           number: w.number,
           title: w.title,
@@ -1818,7 +2020,7 @@ export class WorkflowEngine {
           else await this.planReviewGate.choose(draft, choice.review);
         } catch (error) { return { ok: false, detail: String(error) }; }
         if (!choice.review.enabled) draft.asker = null;
-        draft.parallel!.runtimeVersion = 2;
+        draft.parallel!.runtimeVersion = draft.contract >= 9 ? 3 : 2;
         await this.bindParallelUpdate(draft);
         if (canonicalDecision(await this.probe?.identity?.(w.cwd)) !== canonicalDecision(candidate)) {
           await this.parallelBasis(w);
@@ -1922,7 +2124,7 @@ export class WorkflowEngine {
       const selected = candidates.find(row => row.identity.root === input.folder &&
         row.identity.head === input.head && row.includes && !row.reason);
       if (!selected) return { ok: false, detail: "선택한 폴더가 이동했거나 다른 작업이 사용 중입니다. 목록을 다시 확인하세요." };
-      if (p.runtimeVersion !== 2 && !await this.convertParallel(w))
+      if (!p.runtimeVersion && !await this.convertParallel(w))
         return { ok: false, detail: "기존 병렬 작업이 안전하게 정지한 뒤 이어가세요." };
       const handoff = await this.parallelHandoff(w);
       const id = randomUUID();
@@ -2025,7 +2227,9 @@ export class WorkflowEngine {
   }
   private async convertParallel(w: Workflow) {
     const p = w.parallel!;
-    if (p.runtimeVersion === 2) return true;
+    if (p.runtimeVersion) return true;
+    // A contract 9 family was never stored where an earlier build reads it.
+    if (w.contract >= 9) { p.runtimeVersion = 3; return true; }
     // The previous revision must not find an instruction it could continue.
     if (p.execution || w.status !== "needs_input" || w.pending || w.held || w.quotaPause || w.transientPause ||
         [w.plan, w.reviewer].some(member => member?.compaction)) return false;
@@ -2047,14 +2251,14 @@ export class WorkflowEngine {
         return null;
       }
       next = workflowSchema.parse({
-        id: link.id, contract: 8, mode: "federated", title: w.title, projectId: w.projectId,
+        id: link.id, contract: w.contract, mode: "federated", title: w.title, projectId: w.projectId,
         cwd: link.candidate.root, goal: w.goal, status: "active", phase: "plan",
         plan: { id: link.agentId, workspaceId: null, generation: 1, usage: null, config: w.plan!.config },
         execute: null, cycles: 0, turns: 0, detail: "후속 병렬 계획 요청을 준비하고 있습니다.",
         updatedAt: new Date().toISOString(), lastPlan: "", lastResult: "", history: [], processed: [],
         inbox: null, pending: null, constraints: w.constraints, progress: "plan",
         parallel: {
-          enabled: true, runtimeVersion: 2,
+          enabled: true, runtimeVersion: w.contract >= 9 ? 3 : 2,
           firstPlanRequest: { id: `role-workflow-mode:${link.id}:parallel`, stage: "waiting", prompt: link.prompt },
           continuation: {sourceId: w.id, required: link.required, candidate: link.candidate},
         },
@@ -2471,6 +2675,7 @@ export class WorkflowEngine {
         implementationReserved: w.implementationReserved,
         reservedPlacement: w.reservedPlacement,
         reviewSelection: w.reviewSelection, planReview: w.planReview, reviewerAgentId: w.reviewer?.id ?? null,
+        ...(w.contract >= 9 ? { followUp: followUpView(w.followUp) } : {}),
         heldPlan: !!w.selectionPlan && w.inbox?.key === w.selectionPlan,
         planConflict: w.planConflict,
         planIssue: w.planIssue ? { key: w.planIssue.response.key, reason: w.planIssue.reason } : null,
@@ -2708,6 +2913,15 @@ export class WorkflowEngine {
         (candidate) => memberRole(candidate, agentId) !== null,
       );
       if (!w || await this.parallelFamilyBlocked(w)) return;
+      if (this.planReviewGate.followUpActive(w) &&
+          await this.planReviewGate.followUpEnded(w, agentId, key, text, failed, messageIds,
+            evidence?.changed || evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "")) {
+        await this.save();
+        await this.planReviewGate.followUpStep(w);
+        if (w.status === "active") await this.advance(w);
+        await this.save();
+        return;
+      }
       if (memberRole(w, agentId) === "reviewer" && w.planReview.stage === "done") return;
       if (w.processed.includes(key) || w.inbox?.key === key || w.planIssue?.response.key === key) return;
       if (capabilities(w).brainstorm && requestsBrainstorm(userText(request || goal))) await this.startBrainstorm(w);
@@ -3972,7 +4186,7 @@ export class WorkflowEngine {
       if (mode === "federated" && !await this.allowMode(w, mode)) { await this.save(); return false; }
       if (label === "병렬개발") {
         w.parallel = {
-          enabled: true, runtimeVersion: 2, planVersion: null, plan: null,
+          enabled: true, runtimeVersion: w.contract >= 9 ? 3 : 2, planVersion: null, plan: null,
           firstPlanRequest: { id: `role-workflow-mode:${w.id}:parallel`, stage: "waiting" },
         };
         if (w.status === "needs_input") w.status = "active";
@@ -4460,6 +4674,7 @@ export class WorkflowEngine {
         await this.launchReadyBranches(w);
         await this.nextBranchReview(w);
       }
+      await this.planReviewGate.followUpStep(w);
       await this.recover(w);
       await this.advance(w);
       this.tickFailures.delete(w.id);
@@ -4932,7 +5147,7 @@ export class WorkflowEngine {
   }
   private async bindParallelUpdate(w: Workflow) {
     const p = w.parallel;
-    if (p?.runtimeVersion !== 2) return;
+    if (!p?.runtimeVersion) return;
     if (p.updateReceipt && await this.parallelUpdate?.updated(p.updateReceipt).catch(() => false)) delete p.updateReceipt;
     if (p.updateReceipt) return;
     p.updateReceipt = await this.parallelUpdate?.applying();
@@ -5348,6 +5563,8 @@ export class WorkflowEngine {
    */
   private async beside(w: Workflow, role: Role, inbox: Inbox, pending: Pending) {
     const d = inbox.failed === null ? this.sideDecision(w, role, inbox.text) : null;
+    // A plan submitted while the executor runs still goes to review; the running instruction stands.
+    if (d?.status === "plan" && role === "plan" && await this.planReviewGate.holdFollowUp(w, inbox, d)) return;
     // The user carried a failed instruction on in its own conversation. That turn answers it,
     // and the queued resend would only repeat the work.
     if (d && pending.retry && pending.stage === "queued" && pending.role === role) {
@@ -5541,6 +5758,8 @@ export class WorkflowEngine {
       await this.parallelResult(w, d, report);
       return;
     }
+    // A later plan from the planner is judged by the follow-up review before any flow can deliver it.
+    if (role === "plan" && d.status === "plan" && await this.planReviewGate.holdFollowUp(w, inbox, d)) return;
     if (w.parallel?.execution && role === "plan" && (d.status === "complete" || d.status === "plan")) {
       if (d.status === "complete" && !d.branch && (!w.parallel.execution.reviewing || d.pushTargets?.length)) {
         await this.complete(w,d,role);

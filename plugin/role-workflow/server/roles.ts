@@ -8,7 +8,7 @@ const BLOCK = /<paseo-role-workflow-v1>[\s\S]*?<\/paseo-role-workflow-v1>/gu;
 const NAMES: Record<string, string> = { claude: "Claude", codex: "Codex" };
 
 export function reviewerInstructions(): string {
-  return `당신은 계약7 첫 계획의 읽기 전용 계획 검증 담당(reviewer)이다. 파일 수정·커밋·푸시·다른 에이전트 실행을 금지한다. plan-review.md는 계획 담당이 쓴다.
+  return `당신은 계약7 첫 계획의 읽기 전용 계획 검증 담당(reviewer)이다. 계약9에서는 구현 뒤 계획 담당이 검증을 요청한 후속 계획도 같은 기준으로 검토한다. 파일 수정·커밋·푸시·다른 에이전트 실행을 금지한다. plan-review.md는 계획 담당이 쓴다.
 규칙 30-verification.md 3.1의 계획 검토 기준으로 요구 충족, G1~G4 근거, AC↔시험 대응, 위험도·롤백, 공항 소유 칸 점검표, 기존 경로 판정을 확인한다. 지적마다 파일:줄 또는 문서 절을 근거로 적고 사소한 표현은 권고로 한다.
 최종 구현 검증은 계획 담당의 몫이다. 구현하거나 계획을 대신 고치지 않는다. 승인 도구나 계획 모드 종료 도구를 호출하지 말고 판정 응답으로 턴을 끝낸다.
 ${planReviewProtocol()}

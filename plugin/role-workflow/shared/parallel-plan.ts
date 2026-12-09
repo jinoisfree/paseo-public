@@ -80,7 +80,8 @@ const parallelApprovalSchema = z.object({
 });
 export const parallelStateSchema = z.object({
   enabled: z.literal(true),
-  runtimeVersion: z.literal(2).optional(),
+  /** 2 keeps the family in parallel-v2; 3 (contract 9) keeps it in a vault no earlier build reads. */
+  runtimeVersion: z.union([z.literal(2), z.literal(3)]).optional(),
   updateReceipt: parallelUpdateReceiptSchema.optional(),
   rollbackRecovery: z.boolean().optional(),
   acknowledgedOfflineBackup: z.string().optional(),

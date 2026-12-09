@@ -7,6 +7,7 @@ import type { Decision } from "../shared/decision";
 import type { Settings } from "../shared/contracts";
 import type { Workflow, WorkflowPort, Member } from "./engine";
 import { applySelectionBatch, validateSelection } from "./executor-selection";
+import { FollowUpReview, type FollowUpHost } from "./follow-up";
 
 type Role = "plan" | "execute" | "reviewer";
 type Inbox = NonNullable<Workflow["inbox"]>;
@@ -15,13 +16,14 @@ export function planDocumentFolder(id: string, plan: Pick<Decision, "next" | "ha
   const document = /(?:^|[\s"'`(])((?:\/|docs\/)[^\s"'`<>)]*\/)(?:handoff|design)\.md/.exec(`${plan.next}\n${plan.handoff}`);
   return document ? document[1] : `docs/changes/${id}/`;
 }
-export interface PlanReviewHost {
+export interface PlanReviewHost extends Omit<FollowUpHost, "validateReviewer" | "prepareReviewer" | "reviewPath"> {
   port(): WorkflowPort;
   settings(): Promise<Settings>;
   queue(w: Workflow, role: Role, prompt: string, phase: Workflow["phase"]): void;
   touch(w: Workflow, detail: string): void;
   describeExecutionStart(w: Workflow): { reserved: boolean; executor: string };
   startReserved(w: Workflow): Promise<boolean>;
+  prepareMember(w: Workflow, role: "reviewer"): Promise<void>;
 }
 
 function recordingStartGuide(approved: boolean, atLimit: boolean, { reserved, executor }: ReturnType<PlanReviewHost["describeExecutionStart"]>): string {
@@ -35,7 +37,33 @@ function recordingStartGuide(approved: boolean, atLimit: boolean, { reserved, ex
 
 /** First-plan verification; delivery, recovery, and compaction stay in the common engine. */
 export class PlanReviewGate {
-  constructor(private readonly host: PlanReviewHost) {}
+  private readonly followUps: FollowUpReview;
+  constructor(private readonly host: PlanReviewHost) {
+    this.followUps = new FollowUpReview({
+      ...host,
+      reviewPath: (w, d) => w.planReview.path || path.join(planDocumentFolder(w.id, d), "plan-review.md"),
+      validateReviewer: w => this.validate(w, w.reviewSelection),
+      prepareReviewer: async w => { this.ensureReviewer(w, await this.validate(w, w.reviewSelection)); await host.prepareMember(w, "reviewer"); },
+    });
+  }
+  /** The one entry for a planner's follow-up request after the first delivery; false when the plan is not one. */
+  holdFollowUp(w: Workflow, inbox: Inbox, d: Decision) {
+    if (!capabilities(w).followUpReview) return Promise.resolve(false);
+    return this.followUps.hold(w, d, inbox, !!(w.execute || w.lastInstruction || w.parallel?.execution));
+  }
+  followUpEnded(...args: Parameters<FollowUpReview["ended"]>) { return this.followUps.ended(...args); }
+  followUpStep(w: Workflow) { return capabilities(w).followUpReview ? this.followUps.step(w) : Promise.resolve(); }
+  followUpAct(...args: Parameters<FollowUpReview["act"]>) { return this.followUps.act(...args); }
+  followUpActive(w: Workflow) { return capabilities(w).followUpReview && !!this.followUps.active(w); }
+  /** Selects (or re-selects) the reviewer after the first plan, e.g. when the first plan skipped verification. */
+  async chooseFollowUpReviewer(w: Workflow, choice: { provider: "codex" | "claude"; model: string; thinking?: string }) {
+    const draft = structuredClone(w.reviewSelection);
+    draft.enabled = true;
+    await applySelectionBatch(draft, { provider: choice.provider, model: choice.model, thinking: choice.thinking || "추론 없음" },
+      provider => this.host.port().models!(provider, w.cwd));
+    await this.validate(w, draft);
+    w.reviewSelection = draft;
+  }
   async options(w: Workflow) {
     const settings = await this.host.settings();
     const planner = w.plan ? await this.host.port().inspect(w.plan.id) : null;
@@ -121,10 +149,8 @@ export class PlanReviewGate {
     }
     w.status = "needs_input"; w.asker = "plan";
   }
-  private async start(w: Workflow) {
-    const review = w.planReview, hold = w.heldApproval;
-    if (!hold || !w.reviewPlan) throw new Error("검증할 보관 계획이 없습니다.");
-    const mode = await this.validate(w, w.reviewSelection);
+  /** Creates the reviewer member, or replaces it when the stored product or thinking choice changed. */
+  ensureReviewer(w: Workflow, mode: string) {
     const s = w.reviewSelection;
     const provider = `${s.provider}/${s.model}`;
     const generation = (w.reviewer?.generation ?? 0) + 1;
@@ -139,7 +165,13 @@ export class PlanReviewGate {
         compactionTurnKey: "", compactionError: "", compactions: 0, handoff: "", rememberedThrough: 0 };
       w.reviewer = member;
     }
-    w.reviewer.config.modeId = mode;
+  }
+  private async start(w: Workflow) {
+    const review = w.planReview, hold = w.heldApproval;
+    if (!hold || !w.reviewPlan) throw new Error("검증할 보관 계획이 없습니다.");
+    const mode = await this.validate(w, w.reviewSelection);
+    this.ensureReviewer(w, mode);
+    w.reviewer!.config.modeId = mode;
     review.stage = "reviewing"; review.round++; review.hash = hold.decisionHash; review.error = "";
     w.status = "active"; w.asker = null; w.inbox = null;
     const plan = w.reviewPlan.text;

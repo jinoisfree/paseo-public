@@ -1,5 +1,6 @@
 import { planReviewVerdictSchema } from "./plan-review";
 import { branchIdSchema, parallelPlanSchema } from "./parallel-plan";
+import { followUpRequestSchema } from "./follow-up";
 import { z } from "zod";
 import {
   repositoryPathsSchema,
@@ -30,6 +31,7 @@ export const decisionSchema = z
     verification: z.array(verificationSchema).max(30).optional(),
     verdict: verdictSchema.optional(),
     planReview: planReviewVerdictSchema.optional(),
+    followUpReview: followUpRequestSchema.optional(),
     constraints: z
       .array(z.object({ id: z.string().min(1).max(120), text: z.string().max(1000) }))
       .max(10)

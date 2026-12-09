@@ -4,6 +4,8 @@ import { executorSelectionSchema } from "./executor-selection";
 export const planReviewVerdictSchema = z.object({
   planHash: z.string().regex(/^[a-fA-F0-9]{64}$/),
   verdict: z.enum(["APPROVED", "BLOCKED"]),
+  // Follow-up reviews only: whether the reviewer judges the plan to stay inside the user's delegation.
+  scope: z.enum(["within", "outside"]).optional(),
   findings: z.array(z.object({
     id: z.string().min(1), severity: z.enum(["차단", "권고"]),
     text: z.string().min(1).max(2000), evidence: z.string().min(1).max(2000),

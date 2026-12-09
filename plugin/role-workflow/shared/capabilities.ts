@@ -1,4 +1,4 @@
-export const CURRENT_CONTRACT = 8;
+export const CURRENT_CONTRACT = 9;
 
 /** Persisted contracts are capabilities, never a reason to migrate an existing conversation. */
 export function capabilities(w: { contract?: number; mode: string }) {
@@ -8,6 +8,8 @@ export function capabilities(w: { contract?: number; mode: string }) {
     current,
     parallel: (w.contract ?? 1) >= 8 && w.mode === "federated",
     planReview: (w.contract ?? 1) >= 7 && w.mode === "federated",
+    // Contract 9 reviews the planner's later plans with the stored reviewer before the executor sees them.
+    followUpReview: (w.contract ?? 1) >= 9 && w.mode === "federated",
     brainstorm: (w.contract ?? 1) >= 6 && w.mode === "undecided",
     firstPlanGate: (w.contract ?? 1) >= 6 && w.mode === "federated",
     splitGeneral,

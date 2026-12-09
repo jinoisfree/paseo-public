@@ -52,7 +52,12 @@ export class ParallelUpdate {
       .parse(install.parallelOfflineRollback);
     const expected = marker.families[familyId];
     if (!expected) return undefined;
-    const copy = await readFile(path.join(marker.directory, "parallel-v2", familyId + ".json"));
+    // A family stored by contract 9 is backed up beside the earlier layout, never inside it.
+    const copy = await readFile(path.join(marker.directory, "parallel-v3", familyId + ".json"))
+      .catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return readFile(path.join(marker.directory, "parallel-v2", familyId + ".json"));
+      });
     if (createHash("sha256").update(copy).digest("hex") !== expected)
       throw new Error("수동 롤백 백업의 병렬 작업 체크섬이 다릅니다.");
     return marker.directory;

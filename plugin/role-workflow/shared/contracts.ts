@@ -1,5 +1,6 @@
 import { branchViewSchema, parallelChoiceSchema, parallelStateSchema } from "./parallel-plan";
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
+import { followUpViewSchema } from "./follow-up";
 import { executorSelectionSchema } from "./executor-selection";
 import { planConflictSchema } from "./plan-disposition";
 import { generalAgentSchema } from "./general-agent";
@@ -99,6 +100,7 @@ export const workflowViewSchema = z.object({
   heldPlan: z.boolean().default(false),
   reviewSelection: reviewSelectionSchema.optional(),
   planReview: planReviewSchema.optional(),
+  followUp: followUpViewSchema.nullable().default(null),
   implementationReserved: z.boolean().default(false),
   reservedPlacement: z.enum(["worktree", "wait"]).nullable().default(null),
   reviewerAgentId: z.string().nullable().default(null),
@@ -221,6 +223,15 @@ export const recoverParallel = defineRpc({
     candidates: z.array(z.object({ root: z.string(), head: z.string(), branch: z.string(), includes: z.boolean(), reason: z.string() })).optional(),
     agentId: z.string().optional(),
   }),
+});
+export const followUpAction = defineRpc({
+  name: "workflow.follow-up-action",
+  input: z.object({
+    id: z.string(),
+    action: z.enum(["approve", "reject", "retry", "extra", "cancel", "reviewer"]),
+    provider: z.enum(["codex", "claude"]).optional(), model: z.string().optional(), thinking: z.string().optional(),
+  }),
+  output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 export const selectExecutor = defineRpc({
   name: "workflow.select-executor",
