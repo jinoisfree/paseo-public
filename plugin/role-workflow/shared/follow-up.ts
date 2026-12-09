@@ -45,10 +45,19 @@ export const FOLLOW_UP_ACTIVE: readonly FollowUpStage[] = ["saved", "reviewing",
 export const followUpPendingSchema = z.object({
   id: z.string(),
   role: z.enum(["plan", "reviewer"]),
-  purpose: z.enum(["review", "record", "revise", "resubmit"]),
+  purpose: z.enum(["review", "record", "revise", "resubmit", "notice"]),
   hash: sha256,
   prompt: z.string(),
   stage: z.enum(["queued", "sending", "sent"]),
+  /** Same fields as the engine's own pending message: one delivery implementation serves both channels. */
+  phase: z.enum(["plan", "execute", "review"]).default("plan"),
+  instruction: z.boolean().default(false),
+  retry: z.boolean().optional(),
+  budgetCharged: z.boolean().optional(),
+  sourcePendingId: z.string().nullable().optional(),
+  rememberedThrough: z.number().int().nonnegative().optional(),
+  /** A review delivery counts against the round limit once, however often the same message is sent again. */
+  counted: z.boolean().optional(),
   deliveryHash: z.string().optional(),
 }).strict();
 
@@ -67,6 +76,11 @@ export const followUpSchema = z.object({
   verdict: planReviewVerdictSchema.nullable().default(null),
   pending: followUpPendingSchema.nullable().default(null),
   scopeApproved: z.boolean().default(false),
+  /** Asks already made of the planner for this version: each repair request goes out once, then a user decides. */
+  asked: z.object({ format: z.boolean(), resubmit: z.boolean() }).strict().default({ format: false, resubmit: false }),
+  /** A plan without a review request arrived while this generation ran; the planner is told once per generation. */
+  notice: z.string().default(""),
+  noticeSent: z.boolean().default(false),
   /** Set once the passed version has been handed to the executor path; makes delivery exactly-once. */
   enacted: z.boolean().default(false),
   path: z.string().default(""),
@@ -101,7 +115,7 @@ export function followUpView(f: FollowUp | null | undefined): FollowUpView | nul
   if (!f) return null;
   return {
     generation: f.generation, stage: f.stage, round: f.round, maxRounds: f.maxRounds,
-    hash: f.version?.hash ?? "", path: f.path, reason: f.reason, action: f.action,
+    hash: f.version?.hash ?? "", path: f.path, reason: f.reason || f.notice, action: f.action,
     step: f.step, steps: [...FOLLOW_UP_STEPS],
   };
 }

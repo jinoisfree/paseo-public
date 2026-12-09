@@ -240,3 +240,68 @@ test('AT6-10b an unsent delivery waits for the recovery confirmation and is then
   assert.equal(containing(f, x.target, 'B 지시').length, 1);
   assert.equal(received(f, x.others[0]).length, counts[x.others[0]]);
 });
+
+/**
+ * AT6-13: a generation that has ended is a closed record. A previous build drops the key from the main
+ * file, and the new build must neither read the last working stage as a live generation nor reuse its number.
+ */
+const ended = {
+  delivered: async x => {
+    await x.submit([await document(x.f, 'b.md', 'b-본문')], 'B 지시');
+    await x.verdictFor(false); await x.record(); await x.f.engine.tick();
+  },
+  canceled: async x => {
+    await x.submit([await document(x.f, 'b.md', 'b-본문')], 'B 지시');
+    assert.equal((await x.f.engine.followUpAction({ id: x.f.id, action: 'cancel' })).ok, true);
+  },
+  expired: async x => {
+    await x.submit([await document(x.f, 'b.md', 'b-본문')], 'B 지시', 'outside');
+    await x.verdictFor(false); await x.record(); await x.f.engine.tick();
+    assert.equal((await x.follow()).stage, 'scope');
+    assert.equal((await x.f.engine.followUpAction({ id: x.f.id, action: 'reject' })).ok, true);
+  },
+};
+for (const [stage, reach] of Object.entries(ended)) {
+  test(`AT6-13 ${stage}: new build, previous build, new build keeps the closed generation and the running work`, async t => {
+    const x = await world('general', t), { f } = x;
+    await reach(x);
+    const authority = path.join(f.dir, 'follow-up', `${f.id}.json`);
+    const closed = await x.follow();
+    assert.equal(closed.stage, stage);
+    // The ending transition and the authority file are written together.
+    assert.equal(JSON.parse(await readFile(authority, 'utf8')).ended.stage, stage);
+    const live = await f.live();
+    const before = { status: live.status, pending: live.pending && { id: live.pending.id, role: live.pending.role, stage: live.pending.stage },
+      detail: live.detail, counts: await everyone(x), generation: closed.generation, bytes: await digest(authority) };
+    await f.restart(undefined, Previous);
+    for (let i = 0; i < 2; i++) { await f.engine.tick(); await f.restart(undefined, Previous); }
+    await f.engine.tick();
+    assert.equal(JSON.parse(await readFile(f.file, 'utf8')).workflows[0].followUp, undefined, 'the previous build dropped the key');
+    await f.restart(); await f.engine.tick(); await f.engine.tick();
+    const back = await f.live();
+    assert.equal(back.followUp.stage, stage, 'the generation is still closed');
+    assert.equal(back.followUp.generation, before.generation);
+    assert.notEqual(back.followUp.stage, 'stopped');
+    assert.equal(back.status, before.status);
+    assert.deepEqual(back.pending && { id: back.pending.id, role: back.pending.role, stage: back.pending.stage }, before.pending);
+    assert.deepEqual(await everyone(x), before.counts, 'the planner, the reviewer and the executor received nothing more');
+    assert.equal(await digest(authority), before.bytes);
+    // A new request is the next generation and goes through a normal round trip.
+    const doc = await document(f, 'next.md', 'n-본문');
+    // A cancelled review leaves its conversation idle again; the others are as they were.
+    f.agents.get(await x.reviewer()).status = 'idle';
+    await x.unsolicited([doc], 'N 지시');
+    const next = await x.follow();
+    assert.equal(next.generation, before.generation + 1);
+    assert.equal(containing(f, await x.reviewer(), 'N 지시').length, 1);
+    await x.verdictFor(false); await x.record(); await f.engine.tick();
+    if (stage === 'delivered') {
+      // The executor is still running the first delivery: the second pass waits for its result, exactly as AT6-07.
+      assert.equal((await x.follow()).stage, 'passed');
+      assert.equal(containing(f, x.target, 'N 지시').length, 0);
+    } else {
+      assert.equal((await x.follow()).stage, 'delivered');
+      assert.equal(containing(f, x.target, 'N 지시').length, 1);
+    }
+  });
+}

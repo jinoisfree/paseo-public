@@ -40,8 +40,8 @@ export const submission = (documents, next, scope = 'within', extra = {}) => ({
 });
 
 /** A contract 9 job that has finished its first plan review, run one implementation, and had it reviewed. */
-export async function general(t, { contract = 9, maxRounds, review = true, running = false, Engine } = {}) {
-  const f = await fixture(t, { contract, ...(Engine ? { Engine } : {}) });
+export async function general(t, { contract = 9, maxRounds, review = true, running = false, Engine, now } = {}) {
+  const f = await fixture(t, { contract, ...(Engine ? { Engine } : {}), ...(now ? { now } : {}) });
   f.port.reviewerModes = async provider => ({ enabled: true, modes: provider === 'codex' ? ['auto', 'full-access'] : ['plan', 'bypassPermissions'] });
   await f.say('', 'plan', { next: '작업 ID: test\ndocs/changes/test/handoff.md 구현' });
   await f.engine.selectPlanReview(f.id, review ? { ...choice, enabled: true, holdId: (await f.live()).heldApproval.id } : { enabled: false, holdId: (await f.live()).heldApproval.id });

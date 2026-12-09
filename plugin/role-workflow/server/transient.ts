@@ -9,6 +9,7 @@ export const transientPauseSchema = z.object({
   instruction: z.boolean().default(false),
   budgetCharged: z.boolean().default(false),
   sourcePendingId: z.string().nullable().default(null),
+  followUp: z.boolean().optional(),
   lastCheckedAt: z.number().nullable().default(null),
   attempts: z.number().int().nonnegative(),
   checksFailed: z.number().int().nonnegative().default(0),

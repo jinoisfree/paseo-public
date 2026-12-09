@@ -14,6 +14,8 @@ export function recoveryCharged(record: { budgetCharged?: boolean; sourcePending
 }
 function instruction(pending: Workflow["pending"]) {
   return { prompt: pending?.prompt ?? null, instruction: pending?.instruction ?? false,
+    // A follow-up review's message is resent by its own channel, never queued as the flow's pending.
+    ...(pending && "purpose" in pending ? { followUp: true } : {}),
     budgetCharged: pending ? pendingCharged(pending) : false,
     sourcePendingId: pending ? pending.sourcePendingId ?? pending.id : null };
 }
@@ -55,6 +57,7 @@ export class Recovery {
         w.pending.role === w.quotaPause.role &&
         (w.pending.sourcePendingId ?? null) === w.quotaPause.sourcePendingId)
       w.pending = null;
+    // The follow-up channel keeps its failed message: cancelling the automatic resume leaves it for a person's retry.
     w.quotaPause = null;
   }
 

@@ -1,5 +1,5 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT } from "../shared/follow-up";
+import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { integrationLocation, integrationProblem } from "./parallel-integration";
 import { removeBranchWorktree, git } from "./git";
@@ -423,13 +423,15 @@ const authoritySchema = z.object({
   id: z.string(),
   generation: z.number().int().positive(),
   hash: z.string(),
-  marker: z.object({ lastInstruction: z.string(), processedLast: z.string(), executeId: z.string(), turns: z.number(), cycles: z.number() }).strict(),
+  marker: z.object({ lastInstruction: z.string(), processedLast: z.string(), executeId: z.string(), turns: z.number(), cycles: z.number() }).strict().optional(),
   runtime: z.object({
     status: z.enum(["active", "paused", "needs_input", "completed", "error"]), phase: z.enum(["plan", "execute", "review"]),
     pending: z.unknown(), inbox: z.unknown(), held: z.unknown(), asker: z.enum(["plan", "execute", "reviewer"]).nullable(),
     quotaPause: z.unknown(), transientPause: z.unknown(), selectionPlan: z.string(), detail: z.string(), followUp: followUpSchema,
-  }).strict(),
-}).strict();
+  }).strict().optional(),
+  /** The generation's final record: written in the save that ends it, so a rollback to an earlier build cannot lose it. */
+  ended: followUpSchema.optional(),
+}).strict().refine(record => !!record.runtime === !!record.marker && !!record.runtime !== !!record.ended, "권위 파일은 진행 기록 또는 종료 기록 중 하나여야 합니다");
 type FollowUpAuthority = z.infer<typeof authoritySchema>;
 /** Written into `detail`, a field every build keeps, so a missing authority file is never mistaken for no generation. */
 const FOLLOW_UP_SENTINEL = /\[후속검토:(\d+)\]/;
@@ -710,9 +712,10 @@ export class WorkflowEngine {
     prepareMember: (w, role) => this.prepareMember(w, role),
     save: () => this.save(), seen: (w, key) => this.seen(w, key),
     vault: () => path.join(path.dirname(this.store.file), "follow-up"),
-    compose: async (w, member, prompt) => (await this.context(w, member)) + "\n이번 지시:\n" + prompt,
-    deliveryReceipt: (pending, history) => this.deliveryReceipt(pending, history),
-    receptive: snapshot => this.receptive(snapshot),
+    deliver: (w, f) => this.deliver(w, f),
+    lastTurn: (w, pending) => this.lastTurn(w, pending as Pending),
+    failed: (w, f, turn, kind) => this.followUpFailed(w, f, turn, kind),
+    resend: (w, f) => this.followUpResend(w, f),
     scopeProblems: (w, d) => this.followUpScope(w, d),
     ready: (w, d) => this.followUpReady(w, d),
     enact: (w, d, inbox, instruction) => this.followUpEnact(w, d, inbox, instruction),
@@ -951,6 +954,13 @@ export class WorkflowEngine {
   private followUpRuntime(w: Workflow) {
     return capabilities(w).followUpReview && !w.parallel?.enabled && !!w.followUp && FOLLOW_UP_ACTIVE.includes(w.followUp.stage);
   }
+  /** A general job with any follow-up generation keeps its authority file; ended ones hold only the final record. */
+  private followUpRecorded(w: Workflow) {
+    return capabilities(w).followUpReview && !w.parallel?.enabled && !w.parentId && !!w.followUp && !FOLLOW_UP_ACTIVE.includes(w.followUp.stage) && w.followUp.stage !== "stopped";
+  }
+  private followUpEndedRecord(w: Workflow): FollowUpAuthority {
+    return { format: FOLLOW_UP_FORMAT, id: w.id, generation: w.followUp!.generation, hash: w.followUp!.version?.hash ?? "", ended: w.followUp! };
+  }
   private followUpAuthority(w: Workflow): FollowUpAuthority {
     return {
       format: FOLLOW_UP_FORMAT, id: w.id, generation: w.followUp!.generation, hash: w.followUp!.version?.hash ?? "",
@@ -983,7 +993,13 @@ export class WorkflowEngine {
       if (!stop && !record) {
         if (!sentinel) continue;
         stop = "후속 검토 기록 파일이 없어 이어갈 수 없습니다.";
-      } else if (!stop && record) {
+      } else if (!stop && record?.ended) {
+        // A finished generation: the main record is the job's truth; only the generation itself is brought back,
+        // so an earlier build that dropped the key cannot make the next generation reuse a number.
+        if (record.id !== w.id || record.generation !== record.ended.generation) stop = "후속 검토 종료 기록의 작업 ID 또는 세대가 맞지 않습니다.";
+        else if (sentinel) stop = "종료된 후속 검토 기록이 있으나 작업 기록은 진행 중 상태로 남아 있습니다.";
+        else { w.followUp = record.ended; this.savedAuthorityIds.add(w.id); continue; }
+      } else if (!stop && record?.runtime && record.marker) {
         if (!FOLLOW_UP_ACTIVE.includes(record.runtime.followUp.stage)) continue;
         const m = record.marker;
         if (record.id !== w.id) stop = "후속 검토 기록의 작업 ID가 다릅니다.";
@@ -994,14 +1010,14 @@ export class WorkflowEngine {
           stop = "이전 버전이 실행되는 동안 작업이 진행되어 후속 검토 기록과 맞지 않습니다.";
       }
       if (stop) {
-        const generation = record?.runtime.followUp.generation ?? Number(sentinel ?? 1);
+        const generation = record?.runtime?.followUp.generation ?? record?.ended?.generation ?? Number(sentinel ?? 1);
         w.followUp = followUpSchema.parse({ generation, stage: "stopped", maxRounds: w.planReview.maxRounds, path: w.planReview.path, reason: stop,
           action: "후속 계획을 새 검토 요청으로 다시 제출하려면 먼저 이 세대를 취소하세요." });
         w.status = "needs_input"; w.asker = "plan"; w.pending = null; w.inbox = null; w.held = null;
         w.detail = `후속 계획 검토가 멈췄습니다: ${stop}`;
         continue;
       }
-      const runtime = record!.runtime;
+      const runtime = record!.runtime!;
       Object.assign(w, { status: runtime.status, phase: runtime.phase, pending: runtime.pending, inbox: runtime.inbox, held: runtime.held,
         asker: runtime.asker, quotaPause: runtime.quotaPause, transientPause: runtime.transientPause, selectionPlan: runtime.selectionPlan,
         detail: runtime.detail, followUp: runtime.followUp });
@@ -1028,25 +1044,78 @@ export class WorkflowEngine {
     if (plan && d.branches && !same(d.branches.map(row => row.id), plan.branches.map(row => row.id))) reasons.push("갈래 구성이 바뀝니다.");
     return reasons;
   }
-  /** Whether the flow the reviewed plan targets can take its instruction now. */
-  private async followUpReady(w: Workflow, d: Decision): Promise<boolean> {
+  /** Whether the flow the reviewed plan targets can take its instruction now; `limit` explains a hold by the cycle limit. */
+  private async followUpReady(w: Workflow, d: Decision): Promise<{ ok: boolean; limit?: string }> {
     const run = w.parallel?.execution;
     if (run) {
       const id = d.branch ?? run.reviewing;
       const state = id ? run.branches[id] : undefined;
-      return !!state && ["review", "accepted"].includes(state.status) && (!run.reviewing || run.reviewing === id);
+      return { ok: !!state && ["review", "accepted"].includes(state.status) && (!run.reviewing || run.reviewing === id) };
     }
-    return w.status === "active" && !w.pending && !w.inbox && !(w.planConflict && w.planConflict.stage !== "resolved");
+    if (!(w.status === "active" && !w.pending && !w.inbox && !(w.planConflict && w.planConflict.stage !== "resolved"))) return { ok: false };
+    const settings = await this.startSettings(w.cwd, w.plan?.config.provider ?? "claude");
+    if (w.cycles >= settings.maxCycles) return { ok: false, limit: this.limitDetail(w) };
+    return { ok: true };
   }
-  private async followUpEnact(w: Workflow, d: Decision, inbox: Inbox, instruction: string) {
+  /** Hands the passed plan to the flow's own path; true only when the executor's instruction is really queued. */
+  private async followUpEnact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean> {
     if (w.parallel?.execution) {
-      delete w.parallel.execution.approvedTarget;
+      const run = w.parallel.execution;
+      const id = d.branch ?? run.reviewing ?? "";
+      delete run.approvedTarget;
       await this.parallelDecision(w, d);
-      return;
+      return !!id && run.branches[id]?.status === "running";
     }
     await this.plan(w, d, `${d.summary}\n${d.handoff}\n검증:\n${d.checks.join("\n")}`, inbox, false);
+    const queued = w.pending?.role === "execute" && w.pending.prompt.startsWith(d.next);
     // The executor's text carries the fixed copies; the flow still compares against the planner's own instruction.
-    w.lastInstruction = instruction;
+    if (queued) w.lastInstruction = instruction;
+    return queued;
+  }
+  /** A view of the flow whose `pending` is the follow-up channel's message, so recovery code reads the right slot. */
+  private channelView(w: Workflow, f: FollowUp): Workflow {
+    return new Proxy(w, {
+      get: (target, key) => key === "pending" ? (f.pending as unknown as Pending | null) : Reflect.get(target, key),
+      set: (target, key, value) => {
+        if (key === "pending") f.pending = value as FollowUp["pending"];
+        else Reflect.set(target, key, value);
+        return true;
+      },
+    });
+  }
+  /**
+   * A failed follow-up turn goes through the same usage-limit and transient-error recovery as every other turn.
+   * The failed message stays in its slot as a resend of the same role and purpose; "auto" means the engine
+   * resumes it by itself, "user" means a person has to decide.
+   */
+  private async followUpFailed(w: Workflow, f: FollowUp, turn: Inbox, kind: "turn" | "error"): Promise<"auto" | "user"> {
+    const failed = f.pending!;
+    const view = this.channelView(w, f);
+    const role = failed.role;
+    if (kind === "turn") await this.recovery.quotaFailure(view, role, turn);
+    if (!w.quotaPause && !turn.canceled) await this.recovery.recordTransient(view, role, turn.failed ?? "", kind, turn.failureCode, failed as unknown as Pending);
+    const recovery = w.quotaPause ?? w.transientPause;
+    // A send that failed may still have arrived: its message stays as it is and the engine settles it from the conversation.
+    if (kind === "turn") f.pending = { ...failed, id: randomUUID(), stage: "queued", retry: true, deliveryHash: undefined,
+      budgetCharged: recovery ? recoveryCharged(recovery) : true, sourcePendingId: recovery?.sourcePendingId ?? failed.sourcePendingId ?? failed.id };
+    if (!recovery) return "user";
+    w.status = "paused";
+    this.recovery.describeTransient(w);
+    this.recovery.describeQuota(w);
+    return "auto";
+  }
+  /** The user's retry of a delivery whose arrival is unknown: only a conversation without the message gets it again. */
+  private async followUpResend(w: Workflow, f: FollowUp) {
+    const pending = f.pending;
+    if (!pending || pending.stage !== "sending") return;
+    const member = w[pending.role];
+    if (!member) throw new Error("다음 담당 대화가 없습니다.");
+    const snapshot = await this.port.inspect(member.id);
+    if (!snapshot || snapshot.archived) throw new Error("다음 담당 대화를 사용할 수 없습니다.");
+    if (!this.receptive(snapshot)) throw new Error("담당 대화가 아직 응답 중입니다. 응답이 끝난 뒤 다시 확인하세요.");
+    const history = await this.port.history(member.id, pending.id);
+    if (this.deliveryReceipt(pending, history)) pending.stage = "sent";
+    else { pending.budgetCharged = pendingCharged(pending as unknown as Pending); pending.stage = "queued"; }
   }
   followUpAction(input: { id: string; action: "approve" | "reject" | "retry" | "extra" | "cancel" | "reviewer";
     provider?: "codex" | "claude"; model?: string; thinking?: string }) {
@@ -1156,6 +1225,7 @@ export class WorkflowEngine {
         authorities[w.id] = this.followUpAuthority(w);
         return this.followUpSafeWait(w);
       }
+      if (this.followUpRecorded(w)) authorities[w.id] = this.followUpEndedRecord(w);
       const reviewerRuntime = w.pending?.role === "reviewer" || w.asker === "reviewer" || w.quotaPause?.role === "reviewer" || w.transientPause?.role === "reviewer" || w.held?.role === "reviewer";
       if (!reviewerRuntime && (!capabilities(w).planReview || !this.firstPlan(w) || w.reviewSelection.enabled === false)) return w;
       // One authoritative runtime snapshot. Legacy fields are only a rollback-safe projection;
@@ -2913,9 +2983,10 @@ export class WorkflowEngine {
         (candidate) => memberRole(candidate, agentId) !== null,
       );
       if (!w || await this.parallelFamilyBlocked(w)) return;
+      const followUpViolation = evidence?.changed || evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "";
       if (this.planReviewGate.followUpActive(w) &&
-          await this.planReviewGate.followUpEnded(w, agentId, key, text, failed, messageIds,
-            evidence?.changed || evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "")) {
+          await this.planReviewGate.followUpEnded(w, { agentId, key, text, failed, ...(failureCode ? { failureCode } : {}), failureObservedAt, turnId,
+            compacted, canceled, reviewerViolation: followUpViolation, resumed: false, answers: true }, messageIds, followUpViolation)) {
         await this.save();
         await this.planReviewGate.followUpStep(w);
         if (w.status === "active") await this.advance(w);
@@ -4456,7 +4527,7 @@ export class WorkflowEngine {
     if (w.status !== "active") { await this.save(); return w.status; }
     const recovery = w.quotaPause ?? w.transientPause;
     if (automatic && recovery) w.recoveryCheck = null;
-    if (automatic && recovery && !w.pending && !w.inbox && !w.asker && !w.held) {
+    if (automatic && recovery && !recovery.followUp && !w.pending && !w.inbox && !w.asker && !w.held) {
       this.queue(w, recovery.role, recovery.prompt ?? CONTINUE, recovery.phase, recovery.instruction);
       w.pending!.retry = true;
       w.pending!.budgetCharged = recoveryCharged(recovery);
@@ -4568,7 +4639,7 @@ export class WorkflowEngine {
   }
   /** A resume must leave something queued, running or asked, or the flow looks alive and idles. */
   private async keepMoving(w: Workflow) {
-    if (w.parallel?.execution || w.status !== "active" || w.pending || w.inbox || !w.processed.length) return;
+    if (w.parallel?.execution || w.status !== "active" || w.pending || w.inbox || !w.processed.length || this.planReviewGate.followUpActive(w)) return;
     if (w.asker) this.keepWaiting(w);
     else this.queue(w, this.floor(w), CONTINUE, w.phase);
     await this.save();
@@ -4999,11 +5070,15 @@ export class WorkflowEngine {
       await this.save();
     }
   }
-  private async deliver(w: Workflow) {
+  /**
+   * The one delivery path. A follow-up review's message has a slot of its own (`channel`), but is sent,
+   * confirmed, counted against maxTurns and recovered exactly like the flow's own pending message.
+   */
+  private async deliver(w: Workflow, channel?: FollowUp) {
     if ([w.plan, w.execute, w.reviewer].some(m => m?.compaction)) return;
-    const pending = w.pending;
+    const pending = (channel ? channel.pending : w.pending) as Pending | null;
     if (!pending || pending.stage === "sent" || w.status !== "active") return;
-    if (pending.role === "reviewer") {
+    if (pending.role === "reviewer" && !channel) {
       if (w.planReview.stage === "done" || !w.reviewSelection.enabled) return;
       const mode = await this.planReviewGate.validate(w, w.reviewSelection);
       if (w.reviewer?.config.modeId !== mode) throw new Error("검증 대화의 읽기 전용 모드가 바뀌었습니다.");
@@ -5068,7 +5143,7 @@ export class WorkflowEngine {
     pending.budgetCharged = !standalone;
     pending.sourcePendingId ??= pending.id;
     pending.stage = "sending";
-    const parallelDelivery = !!(w.parentId || w.parallel?.approval || w.parallel?.execution);
+    const parallelDelivery = !!(channel || w.parentId || w.parallel?.approval || w.parallel?.execution);
     if (!parallelDelivery) await this.save();
     const continuation = "현재 대화의 상태와 이미 끝낸 작업을 확인하고 사용 한도에 막힌 지점부터 이어가세요. 완료한 명령·변경·푸시를 반복하지 말고, 새 질문이나 승인이 필요하면 기다리세요.";
     const prompt = standalone ? continuation : (await this.context(w, member)) +
@@ -5088,6 +5163,10 @@ export class WorkflowEngine {
     };
     // A note to the planner during the executor's phase is not the executor working.
     const answering = pending.role === "plan" && pending.phase === "execute";
+    if (channel) {
+      await this.save();
+      return;
+    }
     this.touch(
       w,
       standalone ? "같은 대화에서 사용 한도로 중단된 작업을 이어가고 있습니다." :
@@ -5289,13 +5368,11 @@ export class WorkflowEngine {
       this.pushAudit.invalidatePushAudit(w);
       // A later user turn supersedes the deferred colour change, even before it replies.
       w.pushRetry = null;
-      const automatic =
-        w.status === "active" &&
-        w.pending &&
-        w.pending.stage !== "queued" &&
-        w[w.pending.role]?.id === agentId;
+      const channel = w.followUp?.pending && FOLLOW_UP_ACTIVE.includes(w.followUp.stage) ? w.followUp.pending : null;
+      const own = (pending: { stage: string; role: Role } | null | undefined) => !!pending && pending.stage !== "queued" && w[pending.role]?.id === agentId;
+      const automatic = w.status === "active" && (own(w.pending) || own(channel));
       if (!automatic) w.transientPause = null;
-      const quotaInFlight = w.pending?.retry && w.pending.stage !== "queued" && w[w.pending.role]?.id === agentId;
+      const quotaInFlight = (w.pending?.retry && own(w.pending)) || (channel?.retry && own(channel));
       if (!automatic && !quotaInFlight && w.quotaPause) {
         this.recovery.stopQuota(w);
         if (capabilities(w).standalone && w.status === "paused") w.status = "active";

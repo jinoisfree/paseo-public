@@ -10,14 +10,13 @@ import {
   type FollowUpRequest,
   type FollowUpVersion,
 } from "../shared/follow-up";
-import type { Workflow, WorkflowPort, Member, History, Snapshot } from "./engine";
+import type { Workflow, History } from "./engine";
 
 type Inbox = NonNullable<Workflow["inbox"]>;
 /** A fixed copy larger than this is refused; reviewer and executor both receive it inline. */
 const DOCUMENT_LIMIT = 200_000;
 
 export interface FollowUpHost {
-  port(): WorkflowPort;
   save(): Promise<void>;
   touch(w: Workflow, detail: string): void;
   seen(w: Workflow, key: string): void;
@@ -27,15 +26,20 @@ export interface FollowUpHost {
   /** Re-checks read-only mode and (product, model) independence; returns the mode to use. */
   validateReviewer(w: Workflow): Promise<string>;
   prepareReviewer(w: Workflow): Promise<void>;
-  compose(w: Workflow, member: Member, prompt: string): Promise<string>;
-  deliveryReceipt(pending: { id: string; deliveryHash?: string }, history: History): string | null;
-  receptive(snapshot: Snapshot): boolean;
+  /** The engine's one delivery path: sends, confirms, counts against maxTurns and honours recovery. Throws when it cannot. */
+  deliver(w: Workflow, f: FollowUp): Promise<void>;
+  /** The addressee's latest finished turn for a delivered message, or null while it is not known. */
+  lastTurn(w: Workflow, pending: FollowUpPending): Promise<{ agentId: string; history: History; failed: string | null } | null>;
+  /** Records a failed turn or send with the engine's usage-limit and transient-error recovery; "auto" resumes by itself. */
+  failed(w: Workflow, f: FollowUp, turn: Inbox, kind: "turn" | "error"): Promise<"auto" | "user">;
+  /** Settles a delivery whose arrival is unknown: delivered ones become sent, absent ones are queued again. */
+  resend(w: Workflow, f: FollowUp): Promise<void>;
   /** The stored delegation compared with what the plan asks for; one reason per difference. */
   scopeProblems(w: Workflow, d: Decision): Promise<string[]>;
-  /** True when the flow the plan targets can take the instruction right now. */
-  ready(w: Workflow, d: Decision): Promise<boolean>;
-  /** Hands the reviewed plan to the common delivery path of its flow. */
-  enact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<void>;
+  /** Whether the flow the plan targets can take the instruction right now; `limit` explains a hold by the cycle limit. */
+  ready(w: Workflow, d: Decision): Promise<{ ok: boolean; limit?: string }>;
+  /** Hands the reviewed plan to the common path of its flow; true only when the executor's instruction is queued. */
+  enact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean>;
 }
 
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -122,12 +126,28 @@ export class FollowUpReview {
       "scope는 이 계획이 사용자가 이미 승인한 구현 담당·모델·추론, 저장소, Git 기준, 갈래 구성 안에 있으면 within, 하나라도 벗어나면 outside로 적으세요. 파일은 쓰지 말고 근거를 응답으로만 반환하세요.";
   }
 
-  private reviewPending(f: FollowUp, version: FollowUpVersion, prompt: string): FollowUpPending {
-    return { id: randomUUID(), role: "reviewer", purpose: "review", hash: version.hash, prompt, stage: "queued" };
+  /** A planner message also carries the one pending notice, so the planner learns why its plan was held without an extra turn. */
+  private pendingFor(w: Workflow, role: FollowUpPending["role"], purpose: FollowUpPending["purpose"], hash: string, prompt: string, f?: FollowUp): FollowUpPending {
+    if (f && role === "plan" && purpose !== "notice" && f.notice && !f.noticeSent) {
+      prompt += `\n\n안내: ${f.notice}`;
+      f.noticeSent = true;
+    }
+    return { id: randomUUID(), role, purpose, hash, prompt, stage: "queued", phase: w.phase, instruction: false };
+  }
+  private reviewPending(w: Workflow, version: FollowUpVersion, prompt: string): FollowUpPending {
+    return this.pendingFor(w, "reviewer", "review", version.hash, prompt);
+  }
+  /** The same message under a new ID, for a request the planner has to repeat rather than a resend of a failed turn. */
+  private again(pending: FollowUpPending): FollowUpPending {
+    // The notice was already told; a repeated request must not tell it a second time.
+    return { ...pending, id: randomUUID(), stage: "queued", retry: undefined, deliveryHash: undefined, sourcePendingId: undefined, budgetCharged: undefined,
+      prompt: pending.prompt.replace(/\n\n안내: [\s\S]*$/, "") };
   }
 
-  private wait(w: Workflow, f: FollowUp, stage: FollowUp["stage"], reason: string, action: string, asker: "plan" | "reviewer" = "plan") {
-    f.stage = stage; f.reason = reason; f.action = action; f.pending = null;
+  /** A wait for a person; `keep` leaves the undelivered message in its slot so a retry sends that same message. */
+  private wait(w: Workflow, f: FollowUp, stage: FollowUp["stage"], reason: string, action: string, asker: "plan" | "reviewer" = "plan", keep = false) {
+    f.stage = stage; f.reason = reason; f.action = action;
+    if (!keep) f.pending = null;
     w.status = "needs_input"; w.asker = asker;
     this.host.touch(w, `후속 계획 검토: ${reason}${action ? ` · ${action}` : ""}`);
   }
@@ -135,11 +155,16 @@ export class FollowUpReview {
     w.status = "active"; w.asker = null;
     this.host.touch(w, detail);
   }
+  /** A recovery record that belongs to this channel ends with the wait or the answer it was kept for. */
+  private clearRecovery(w: Workflow) {
+    if (w.quotaPause?.followUp) w.quotaPause = null;
+    if (w.transientPause?.followUp) w.transientPause = null;
+  }
 
   /** Queues the version for the reviewer, or stops with the one reason and action that explain why not. */
   private async queueReview(w: Workflow, f: FollowUp, version: FollowUpVersion) {
     f.version = version; f.queued = null; f.verdict = null; f.error = ""; f.reason = ""; f.action = ""; f.step = 0;
-    f.scopeApproved = false; f.enacted = false; f.resumeStage = null;
+    f.scopeApproved = false; f.enacted = false; f.resumeStage = null; f.asked = { format: false, resubmit: false }; f.notice = "";
     if (f.round >= f.maxRounds) {
       this.wait(w, f, "limit", `검증 횟수 ${f.maxRounds}회를 다 썼습니다. 이 버전은 검토자에게 보내지 않았습니다.`, "검증 1회 더 또는 취소를 선택하세요.");
       return;
@@ -153,7 +178,7 @@ export class FollowUpReview {
       return;
     }
     f.stage = "saved";
-    f.pending = this.reviewPending(f, version, await this.reviewPrompt(w, f, version, f.round + 1));
+    f.pending = this.reviewPending(w, version, await this.reviewPrompt(w, f, version, f.round + 1));
     this.proceed(w, `후속 계획 재검토 요청을 저장했습니다 (${f.round}/${f.maxRounds})`);
   }
 
@@ -164,7 +189,9 @@ export class FollowUpReview {
     if (!d.followUpReview) {
       if (!current) return false;
       this.host.seen(w, inbox.key); w.inbox = null;
-      this.host.touch(w, "진행 중인 후속 계획 검토와 충돌하는 지시는 전달하지 않았습니다. 새 계획은 검토 요청으로 제출하세요.");
+      // Never passed on to the executor, never dropped silently: the card shows why and the planner is told once.
+      current.notice = "검토 요청(followUpReview) 없는 계획은 구현 담당에게 전달하지 않았습니다. 새 계획은 검토 요청과 함께 제출하세요.";
+      this.host.touch(w, `후속 계획 검토: ${current.notice}`);
       await this.host.save();
       return true;
     }
@@ -188,7 +215,8 @@ export class FollowUpReview {
     let f = current;
     if (!f) {
       f = { generation, stage: "saved", step: 0, round: 0, maxRounds: w.planReview.maxRounds, version: null, queued: null, reviewed: [],
-        verdict: null, pending: null, scopeApproved: false, enacted: false, path: this.host.reviewPath(w, d), reason: "", action: "", error: "", resumeStage: null };
+        verdict: null, pending: null, scopeApproved: false, asked: { format: false, resubmit: false }, notice: "", noticeSent: false,
+        enacted: false, path: this.host.reviewPath(w, d), reason: "", action: "", error: "", resumeStage: null };
       w.followUp = f;
     }
     const rebuttal = f.stage === "revising" && f.verdict?.verdict === "BLOCKED";
@@ -210,63 +238,61 @@ export class FollowUpReview {
     return true;
   }
 
-  /** Delivers the generation's own pending message; false when nothing was due. */
+  /** What follows a message that has gone out: a review counts one round and moves the generation to "reviewing". */
+  private settleSent(w: Workflow, f: FollowUp) {
+    const pending = f.pending;
+    if (!pending || pending.stage === "queued" || pending.purpose !== "review" || pending.counted) return;
+    pending.counted = true;
+    f.round++;
+    f.stage = "reviewing"; f.step = 1; f.reviewed.push(f.version!.hash);
+    this.host.touch(w, `후속 계획 검토 중 (${f.round}/${f.maxRounds})`);
+  }
+
+  /** Delivers the generation's own pending message through the engine's common path; false when nothing was due. */
   private async deliver(w: Workflow, f: FollowUp): Promise<boolean> {
     const pending = f.pending;
-    if (!pending || pending.stage === "sent") return false;
+    if (!pending || pending.stage === "sent" || w.status !== "active") return false;
+    const asker = pending.role === "reviewer" ? "reviewer" : "plan";
     if (pending.role === "reviewer") {
       try {
         const mode = await this.host.validateReviewer(w);
         await this.host.prepareReviewer(w);
         w.reviewer!.config.modeId = mode;
       } catch (error) {
-        this.wait(w, f, "blocked", error instanceof Error ? error.message : String(error), "검증 담당을 다시 선택한 뒤 재시도하세요.");
+        this.wait(w, f, "blocked", error instanceof Error ? error.message : String(error), "검증 담당을 다시 선택한 뒤 재시도하세요.", "reviewer", true);
         await this.host.save();
         return true;
       }
     }
-    const member = pending.role === "reviewer" ? w.reviewer : w.plan;
-    if (!member?.workspaceId) return false;
-    const snapshot = await this.host.port().inspect(member.id);
-    if (!snapshot || snapshot.archived) {
-      this.wait(w, f, f.stage, "담당 대화를 사용할 수 없습니다.", "대화를 복구한 뒤 재시도하세요.", pending.role === "reviewer" ? "reviewer" : "plan");
-      return true;
-    }
-    if (pending.stage === "sending") {
-      const history = await this.host.port().history(member.id, pending.id);
-      if (!this.host.deliveryReceipt(pending, history)) {
-        this.wait(w, f, f.stage, "이전 전달의 수신 여부를 확인하지 못했습니다. 중복을 막기 위해 멈췄습니다.", "대화의 전달 내역을 확인한 뒤 재시도하세요.", pending.role === "reviewer" ? "reviewer" : "plan");
+    // The original paths are read again before every first delivery: a changed document is a newer version.
+    if (pending.stage === "queued" && !pending.retry && pending.purpose !== "resubmit" && pending.purpose !== "notice" && f.version) {
+      const drift = await this.changed(f.version);
+      if (drift) {
+        await this.replaced(w, f, drift);
         return true;
       }
-      pending.stage = "sent";
+    }
+    try {
+      await this.host.deliver(w, f);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (pending.purpose === "notice") {
+        f.pending = null;
+        this.host.touch(w, `후속 계획 검토: 계획 담당에게 안내를 보내지 못했습니다(${message}). 화면의 사유를 확인하세요.`);
+        await this.host.save();
+        return true;
+      }
+      const turn: Inbox = { key: "", agentId: (pending.role === "reviewer" ? w.reviewer : w.plan)?.id ?? "", text: "", failed: message, compacted: false,
+        canceled: false, reviewerViolation: "", resumed: false, answers: false };
+      if (f.pending === pending && (await this.host.failed(w, f, turn, "error")) === "auto") {
+        await this.host.save();
+        return true;
+      }
+      this.wait(w, f, f.stage, message, pending.stage === "sending" ? "대화의 전달 내역을 확인한 뒤 재시도하세요." : "대화를 확인한 뒤 재시도하세요.", asker, true);
       await this.host.save();
       return true;
     }
-    try {
-      if (!this.host.receptive(snapshot)) return false;
-    } catch (error) {
-      this.wait(w, f, f.stage, error instanceof Error ? error.message : String(error), "대화를 확인한 뒤 재시도하세요.", pending.role === "reviewer" ? "reviewer" : "plan");
-      return true;
-    }
-    // The original paths are read again at every delivery: a changed document is a newer version.
-    const version = f.version!;
-    const drift = pending.purpose === "resubmit" ? null : await this.changed(version);
-    if (drift) {
-      await this.replaced(w, f, drift);
-      return true;
-    }
-    if (pending.purpose === "review") { f.round++; }
-    pending.stage = "sending";
-    await this.host.save();
-    const delivery = `${await this.host.compose(w, member, pending.prompt)}\n전달 ID: ${pending.id}`;
-    pending.deliveryHash = sha(delivery);
-    await this.host.save();
-    await this.host.port().send(member.id, delivery, pending.id);
-    pending.stage = "sent";
-    if (pending.purpose === "review") {
-      f.stage = "reviewing"; f.step = 1; f.reviewed.push(version.hash);
-      this.host.touch(w, `후속 계획 검토 중 (${f.round}/${f.maxRounds})`);
-    }
+    if (f.pending === pending) this.settleSent(w, f);
     await this.host.save();
     return true;
   }
@@ -277,21 +303,18 @@ export class FollowUpReview {
     // A version the reviewer never received has not used a round.
     f.stage = "replace"; f.reason = `지정 문서가 제출 뒤 바뀌었습니다: ${document}. 이 버전은 더 전달하지 않습니다.`;
     f.action = "바뀐 내용을 후속 검토 요청으로 다시 제출하세요.";
-    f.pending = {
-      id: randomUUID(), role: "plan", purpose: "resubmit", hash: version.hash, stage: "queued",
-      prompt: `후속 계획의 지정 문서(${document})가 제출한 뒤 바뀌어 지난 버전(${version.hash.slice(0, 12)})을 전달하지 않았습니다. 바뀐 내용을 반영한 계획을 followUpReview와 함께 plan으로 다시 제출하세요. 회차는 초기화되지 않습니다.`,
-    };
+    f.pending = this.pendingFor(w, "plan", "resubmit", version.hash,
+      `후속 계획의 지정 문서(${document})가 제출한 뒤 바뀌어 지난 버전(${version.hash.slice(0, 12)})을 전달하지 않았습니다. 바뀐 내용을 반영한 계획을 followUpReview와 함께 plan으로 다시 제출하세요. 회차는 초기화되지 않습니다.`, f);
     this.proceed(w, `후속 계획: ${f.reason} · ${f.action}`);
     await this.host.save();
     await this.deliver(w, f);
   }
 
   /** Called when a turn ends; true when the turn belonged to the follow-up channel. */
-  async ended(w: Workflow, agentId: string, key: string, text: string, failed: string | null, messageIds: readonly string[] | undefined,
-    violation: string): Promise<boolean> {
+  async ended(w: Workflow, turn: Inbox, messageIds: readonly string[] | undefined, violation: string): Promise<boolean> {
     const f = this.active(w);
     if (!f) return false;
-    const role = w.reviewer?.id === agentId ? "reviewer" : w.plan?.id === agentId ? "plan" : null;
+    const role = w.reviewer?.id === turn.agentId ? "reviewer" : w.plan?.id === turn.agentId ? "plan" : null;
     if (!role) return false;
     const pending = f.pending;
     if (role === "plan") {
@@ -299,16 +322,22 @@ export class FollowUpReview {
         (messageIds?.includes(pending.id) || (!messageIds?.length && !(w.pending?.role === "plan" && w.pending.stage !== "queued")));
       if (!answers) return false;
     }
-    if (w.processed.includes(key)) return true;
-    this.host.seen(w, key); w.inbox = null;
-    if (failed !== null) {
-      f.error = failed;
-      this.wait(w, f, f.stage, `응답이 실패했습니다: ${failed}`, "대화를 확인한 뒤 재시도하세요.", role);
+    if (w.processed.includes(turn.key)) return true;
+    this.host.seen(w, turn.key); w.inbox = null;
+    if (turn.failed !== null) {
+      f.error = turn.failed;
+      if (pending && pending.role === role && pending.stage === "sent" && (await this.host.failed(w, f, turn, "turn")) === "auto") {
+        await this.host.save();
+        return true;
+      }
+      this.wait(w, f, f.stage, turn.canceled ? "응답이 중단되었습니다." : `응답이 실패했습니다: ${turn.failed}`,
+        "대화를 확인한 뒤 재시도하세요. 같은 전달을 다시 보냅니다.", role, true);
       await this.host.save();
       return true;
     }
-    if (role === "reviewer") await this.reviewerReply(w, f, text, violation);
-    else await this.plannerReply(w, f, text);
+    this.clearRecovery(w);
+    if (role === "reviewer") await this.reviewerReply(w, f, turn.text, violation);
+    else await this.plannerReply(w, f, turn.text);
     await this.host.save();
     return true;
   }
@@ -349,11 +378,21 @@ export class FollowUpReview {
     const guide = approved ? "계획을 유지하면 기록 후 note를 반환하세요. 계획이 달라지면 followUpReview와 함께 새 plan을 반환하세요."
       : atLimit ? "보완 또는 근거 있는 반박을 기록하세요. 검증 횟수를 다 써 다음 자동 검토는 없고 사용자 결정으로 올라갑니다."
         : "보완 또는 근거 있는 반박 뒤 followUpReview와 함께 plan을 반환하세요.";
-    f.pending = {
-      id: randomUUID(), role: "plan", purpose: approved ? "record" : "revise", hash: version.hash, stage: "queued",
-      prompt: `후속 계획 검증 결과를 ${f.path}에 기록하세요. 지적별 수용/반박/보류와 이유를 남기세요.\n세대: ${f.generation} · 회차: ${f.round}/${f.maxRounds} · 버전: ${version.hash}\n${JSON.stringify(d.planReview)}\n${guide}`,
-    };
+    f.pending = this.pendingFor(w, "plan", approved ? "record" : "revise", version.hash,
+      `후속 계획 검증 결과를 ${f.path}에 기록하세요. 지적별 수용/반박/보류와 이유를 남기세요.\n세대: ${f.generation} · 회차: ${f.round}/${f.maxRounds} · 버전: ${version.hash}\n${JSON.stringify(d.planReview)}\n${guide}`, f);
     this.host.touch(w, `후속 계획 검증 결과를 계획 담당이 반영하고 있습니다 (${approved ? "통과" : "고칠 점 있음"})`);
+  }
+
+  /** A request to the planner that went unanswered usefully is repeated once; after that a person decides. */
+  private repeat(w: Workflow, f: FollowUp, pending: FollowUpPending, kind: "format" | "resubmit", reason: string) {
+    if (!f.asked[kind]) {
+      f.asked[kind] = true;
+      f.pending = this.again(pending);
+      this.host.touch(w, `${reason} 한 번 다시 요청합니다.`);
+      return;
+    }
+    f.pending = this.again(pending);
+    this.wait(w, f, f.stage, `${reason} 다시 요청했지만 같았습니다.`, "계획 담당 대화를 확인한 뒤 재시도하세요.", "plan", true);
   }
 
   private async plannerReply(w: Workflow, f: FollowUp, text: string) {
@@ -361,29 +400,24 @@ export class FollowUpReview {
     f.pending = null;
     let d: Decision;
     try { d = parseDecision(text, !!w.parallel?.enabled); } catch (error) {
-      f.pending = { ...pending, id: randomUUID(), stage: "queued" };
-      this.host.touch(w, `계획 담당 응답의 상태 블록을 읽지 못해 한 번 다시 요청합니다: ${error instanceof Error ? error.message : String(error)}`);
+      if (pending.purpose === "notice") return;
+      this.repeat(w, f, pending, "format", `계획 담당 응답의 상태 블록을 읽지 못했습니다: ${error instanceof Error ? error.message : String(error)}.`);
+      return;
+    }
+    if (pending.purpose === "notice") {
+      if (d.status === "plan" && d.followUpReview) await this.resubmitted(w, f, d, text);
       return;
     }
     if (pending.purpose === "resubmit" || d.status === "plan") {
       if (d.status === "plan" && d.followUpReview) {
-        const inbox: Inbox = { key: `follow-up-${randomUUID()}`, agentId: w.plan!.id, text, failed: null, compacted: false,
-          canceled: false, reviewerViolation: "", resumed: false, answers: true };
-        // The planner answered with a changed plan: it is the next version of this generation.
-        f.stage = f.stage === "replace" ? "revising" : f.stage;
-        await this.hold(w, d, inbox, true);
+        await this.resubmitted(w, f, d, text);
         return;
       }
-      if (pending.purpose === "resubmit") {
-        f.pending = { ...pending, id: randomUUID(), stage: "queued" };
-        this.host.touch(w, "재제출에는 followUpReview가 필요합니다. 다시 요청합니다.");
-        return;
-      }
-      w.status = "needs_input"; w.asker = "plan";
-      f.error = "후속 계획 검토 중에는 followUpReview 없는 plan을 전달할 수 없습니다.";
-      this.host.touch(w, f.error);
+      // A plan without a review request answers neither a recording nor a resubmission request: asked again once, then a person decides.
+      this.repeat(w, f, pending, "resubmit", pending.purpose === "resubmit" ? "재제출에 followUpReview가 없습니다." : "followUpReview 없는 plan으로 응답했습니다. 후속 계획 검토 중에는 그 plan을 전달할 수 없습니다.");
       return;
     }
+    f.asked.format = false;
     if (pending.purpose === "record" && d.status === "note") {
       f.stage = "passed"; f.step = 3; f.error = "";
       this.proceed(w, `후속 계획 검증 통과를 기록했습니다 (${f.round}회)`);
@@ -398,6 +432,14 @@ export class FollowUpReview {
     }
     f.error = "예상하지 못한 계획 담당 응답입니다.";
     this.host.touch(w, f.error);
+  }
+
+  /** The planner answered with a changed plan: it is the next version of this generation. */
+  private async resubmitted(w: Workflow, f: FollowUp, d: Decision, text: string) {
+    const inbox: Inbox = { key: `follow-up-${randomUUID()}`, agentId: w.plan!.id, text, failed: null, compacted: false,
+      canceled: false, reviewerViolation: "", resumed: false, answers: true };
+    f.stage = f.stage === "replace" ? "revising" : f.stage;
+    await this.hold(w, d, inbox, true);
   }
 
   /** The one transition from a recorded pass to the executor: scope is judged here and nowhere else. */
@@ -417,13 +459,26 @@ export class FollowUpReview {
         return;
       }
     }
-    if (!(await this.host.ready(w, d))) return;
-    f.enacted = true; f.stage = "delivered"; f.step = 4;
+    const ready = await this.host.ready(w, d);
+    if (ready.limit) {
+      // Held, not delivered: the pass stays recorded and goes out once after the user raises the limit and resumes.
+      w.status = "paused";
+      this.host.touch(w, `${ready.limit} 통과한 후속 계획은 한도를 해소하고 재개하면 구현 담당에게 한 번 전달합니다.`);
+      return;
+    }
+    if (!ready.ok) return;
     const addendum = `\n\n검토를 통과한 후속 계획 고정 사본입니다. 아래 파일과 내용을 기준으로 구현하세요 (지문 ${version.hash}).\n계획 고정 사본: ${path.join(this.host.vault(), version.folder, "plan.md")}\n` +
       documentSection(this.host.vault(), version, await this.copies(version));
     const delivered = { ...d, next: d.next + addendum } as Decision;
     this.proceed(w, `후속 계획이 통과해 구현 담당에게 전달합니다 (${f.round}회)`);
-    await this.host.enact(w, delivered, this.inboxOf(version), version.instruction);
+    f.enacted = true;
+    // "Delivered" is claimed only once the executor's instruction is really queued.
+    if (!(await this.host.enact(w, delivered, this.inboxOf(version), version.instruction))) {
+      f.enacted = false;
+      this.wait(w, f, "passed", `통과한 후속 계획을 구현 담당 지시로 넣지 못했습니다: ${w.detail}`, "원인을 해소한 뒤 재시도하세요.", "plan");
+      return;
+    }
+    f.stage = "delivered"; f.step = 4;
   }
 
   /** Tick: deliver what is due, collect answers that never arrived as events, and enact a held pass. */
@@ -432,18 +487,31 @@ export class FollowUpReview {
     if (!f || w.status === "paused") return;
     if (f.pending && f.pending.stage !== "sent") { await this.deliver(w, f); return; }
     if (f.pending?.stage === "sent") {
-      const member = f.pending.role === "reviewer" ? w.reviewer : w.plan;
-      if (!member) return;
-      if (f.pending.role === "plan" && w.pending?.role === "plan" && w.pending.stage !== "queued") return;
-      const snapshot = await this.host.port().inspect(member.id);
-      if (!snapshot || snapshot.archived || snapshot.status === "running" || snapshot.status === "initializing" || snapshot.permission || snapshot.activeTurn) return;
-      const history = await this.host.port().history(member.id, f.pending.id);
-      if (!this.host.deliveryReceipt(f.pending, history) || (!history.text && history.failed === null) || w.processed.includes(history.key)) return;
-      const violation = history.evidence?.changed || history.evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "";
-      await this.ended(w, member.id, history.key, history.text, history.failed, [f.pending.id], violation);
+      this.settleSent(w, f);
+      const pending = f.pending;
+      if (pending.role === "plan" && w.pending?.role === "plan" && w.pending.stage !== "queued") return;
+      const turn = await this.host.lastTurn(w, pending);
+      if (!turn || w.processed.includes(turn.history.key) || (!turn.history.text && turn.failed === null)) return;
+      const violation = turn.history.evidence?.changed || turn.history.evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "";
+      const inbox: Inbox = { key: turn.history.key, agentId: turn.agentId, text: turn.history.text, failed: turn.failed,
+        ...(turn.history.failureCode ? { failureCode: turn.history.failureCode } : {}), turnId: turn.history.turnId,
+        compacted: turn.history.compacted ?? false, canceled: false, reviewerViolation: violation, resumed: false, answers: true };
+      await this.ended(w, inbox, [pending.id], violation);
       return;
     }
-    if (f.stage === "passed" && !f.enacted) {
+    // One notice per generation, sent through the same delivery path; it is not tracked afterwards, so it never holds the review up.
+    if (!f.pending && f.notice && !f.noticeSent && w.status === "active" && f.version) {
+      f.pending = this.pendingFor(w, "plan", "notice", f.version.hash,
+        `후속 계획 검토 중입니다. ${f.notice} 이 안내에는 note로 답해도 됩니다.`);
+      await this.host.save();
+      await this.deliver(w, f);
+      if (f.pending?.purpose === "notice") {
+        f.noticeSent = f.pending.stage !== "queued";
+        f.pending = null;
+      }
+      await this.host.save();
+    }
+    if (f.stage === "passed" && !f.enacted && w.status === "active" && !f.pending) {
       await this.enactIfReady(w, f);
       await this.host.save();
     }
@@ -454,8 +522,10 @@ export class FollowUpReview {
     const f = w.followUp;
     if (!f || !FOLLOW_UP_ACTIVE.includes(f.stage) && f.stage !== "stopped") return { ok: false, detail: "진행 중인 후속 검토가 없습니다." };
     if (action === "cancel") {
-      const waiting = ["scope", "limit", "blocked"].includes(f.stage);
-      f.stage = "canceled"; f.pending = null; f.queued = null; f.reason = "사용자가 후속 검토를 취소했습니다."; f.action = "";
+      const waiting = ["scope", "limit", "blocked"].includes(f.stage) || !!w.quotaPause?.followUp || !!w.transientPause?.followUp ||
+        (w.status === "needs_input" && w.asker !== null && !!f.pending);
+      f.stage = "canceled"; f.pending = null; f.queued = null; f.reason = "사용자가 후속 검토를 취소했습니다."; f.action = ""; f.notice = "";
+      this.clearRecovery(w);
       if (waiting) { w.status = "active"; w.asker = null; }
       this.host.touch(w, f.reason);
       await this.host.save();
@@ -486,10 +556,18 @@ export class FollowUpReview {
       await this.host.save();
       return { ok: true, detail: w.detail };
     }
-    // retry
-    if (!["blocked", "replace", "revising", "saved", "reviewing"].includes(f.stage)) return { ok: false, detail: "재시도할 수 없는 단계입니다." };
-    if (f.version && (f.stage === "blocked" || !f.pending)) await this.queueReview(w, f, f.version);
-    else if (f.pending) { f.pending = { ...f.pending, id: randomUUID(), stage: "queued" }; this.proceed(w, "후속 검토 전달을 다시 시도합니다."); }
+    // retry: the delivery that failed goes out again, with the same role and purpose and without another round.
+    if (!["blocked", "replace", "revising", "saved", "reviewing", "passed"].includes(f.stage)) return { ok: false, detail: "재시도할 수 없는 단계입니다." };
+    this.clearRecovery(w);
+    f.asked = { format: false, resubmit: false };
+    if (f.pending) {
+      await this.host.resend(w, f);
+      f.reason = ""; f.action = "";
+      this.proceed(w, "후속 검토 전달을 다시 시도합니다.");
+    } else if (f.stage === "passed") {
+      f.reason = ""; f.action = "";
+      this.proceed(w, "통과한 후속 계획의 구현 담당 전달을 다시 시도합니다.");
+    } else if (f.version) await this.queueReview(w, f, f.version);
     await this.host.save();
     return { ok: true, detail: w.detail };
   }

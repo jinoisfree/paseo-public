@@ -5,7 +5,7 @@ import { WorkflowEngine } from '../server/engine.ts';
 export const block=(status='plan',extra={})=>`<paseo-workflow>${JSON.stringify({status,summary:status,next:'작업 ID: fixture\n구현 지시',handoff:'handoff.md',checks:[],...extra})}</paseo-workflow>`;
 export const choice={provider:'codex',model:'builder',thinking:'high'};
 export const flush=async()=>{for(let i=0;i<4;i++)await new Promise(resolve=>setImmediate(resolve));};
-export async function fixture(t,{mode='federated',contract=6,probe=null,deferEnrollment=false,Engine:Initial=WorkflowEngine}={}){
+export async function fixture(t,{mode='federated',contract=6,probe=null,deferEnrollment=false,Engine:Initial=WorkflowEngine,now=Date.now}={}){
  const dir=await mkdtemp(path.join(tmpdir(),'brainstorm-gate-')),file=path.join(dir,'fixture.json');
  const config={provider:'claude/planner',thinkingOptionId:'medium',modeId:'bypassPermissions'};
  const agents=new Map([['A',{id:'A',workspaceId:'ws',projectId:'project',cwd:dir,title:'Task',status:'idle',archived:false,permission:false,usage:0,config}]]);
@@ -20,7 +20,7 @@ export async function fixture(t,{mode='federated',contract=6,probe=null,deferEnr
   modePicker:async(...args)=>modeCards.push(args),
   send:async(id,prompt,messageId)=>{sent.push({id,prompt,messageId});agents.get(id).status='running';histories.set(id,{text:'',key:'',failed:null,messageIds:[messageId]});}};
  let engine;
- function open(Engine=Initial){engine=new Engine(file,port,async e=>notices.push(e),probe);const write=engine.store.write.bind(engine.store);engine.store.write=async db=>{writes.push(structuredClone(db));return write(db);};}
+ function open(Engine=Initial){engine=new Engine(file,port,async e=>notices.push(e),probe,now);const write=engine.store.write.bind(engine.store);engine.store.write=async db=>{writes.push(structuredClone(db));return write(db);};}
  open();
  await engine.configure({...await engine.settings(),autoPinStarted:false,autoArchivePushed:false,titleMarker:false,autoResumeQuota:false,autoResumeTransient:false});
  const enroll=(firstPrompt='')=>engine.enroll(agents.get('A'),config,{},mode,true,contract,firstPrompt);

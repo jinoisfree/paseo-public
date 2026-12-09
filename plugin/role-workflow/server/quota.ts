@@ -18,6 +18,7 @@ export const quotaPauseSchema = z.object({
   budgetCharged: z.boolean().default(false),
   sourcePendingId: z.string().nullable().default(null),
   failedTurnId: z.string().optional(),
+  followUp: z.boolean().optional(),
 
   phase: z.enum(["plan", "execute", "review"]),
 });
@@ -137,7 +138,7 @@ export function usageAvailable(usage: ProviderUsage): boolean | null {
 
 export function recordQuotaFailure(
   previous: QuotaPause | null,
-  failure: Pick<QuotaPause, "role" | "provider" | "retryAt" | "account" | "prompt" | "phase" | "instruction" | "budgetCharged" | "sourcePendingId" | "failedTurnId">,
+  failure: Pick<QuotaPause, "role" | "provider" | "retryAt" | "account" | "prompt" | "phase" | "instruction" | "budgetCharged" | "sourcePendingId" | "failedTurnId" | "followUp">,
   now: number,
 ): QuotaPause {
   const same = previous?.role === failure.role && previous.provider === failure.provider &&
