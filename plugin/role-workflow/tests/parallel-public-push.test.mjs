@@ -89,6 +89,7 @@ for (const contract of [9, 8]) for (const kind of ['independent', 'worktree']) {
     (await p.live()).integration = { commit: done.developmentCommit, ok: true, detail: 'forced' };
     for (let i = 0; i < 3; i++) await p.f.engine.tick();
     assert.equal(p.run().cleaned, undefined, 'a public push was followed by a cleanup');
+    assert.equal(p.run().cleanupWarning, undefined, 'a cleanup was even attempted after a public push');
     assert.equal(existsSync(p.tree), true);
     assert.equal(p.git(p.repository, 'branch', '--list', 'role-workflow/*').split('\n').filter(Boolean).length >= 4, true);
     assert.equal((await p.live()).managedPush.state, 'pushed');
@@ -438,5 +439,19 @@ test('T5 the one judgement is read the same way by the completion, the outcome a
   await assert.rejects(p.f.engine.prepareManagedPush(p.parent.id), /완료 판정이 통과하지 않아/);
   live.parallel.execution.publicVerdict = verdict;
   assert.equal((await p.view()).outcome.state, 'completed');
+  // Whatever the stored judgement says is what the card and the approval follow: each side on its own, and the verdict itself.
+  const stored = structuredClone(verdict);
+  for (const [label, change] of [
+    ['the judgement is not ok', v => { v.ok = false; v.problem = '시험 사유'; }],
+    ['a public-side check is missing', v => { v.public.checks[0].state = 'missing'; }],
+    ['a development-side check is missing', v => { v.development.checks[0].state = 'missing'; }],
+  ]) {
+    const changed = structuredClone(stored);
+    change(changed);
+    live.parallel.execution.publicVerdict = changed;
+    assert.notEqual((await p.view()).outcome.state, 'completed', label);
+    await assert.rejects(p.f.engine.prepareManagedPush(p.parent.id), /완료 판정이 통과하지 않아/, label);
+  }
+  live.parallel.execution.publicVerdict = verdict;
   assert.ok(done.commit);
 });
