@@ -6,7 +6,7 @@ import type { ManagedPushRunner } from "./managed-push";
 import { REMOTE_ADVANCED_ERROR, REMOTE_ADVANCED_NOTICE } from "./managed-push";
 import { pushReviewKey } from "./push-review";
 import { parseDecision } from "./protocol";
-import { integrationProblem } from "./parallel-integration";
+import { integrationCheck } from "./parallel-integration";
 import { checkWorktreeBase, integrateWorktree } from "./worktree";
 
 /** What the approved (managed) push needs from the engine. State maps stay owned by the engine. */
@@ -111,9 +111,28 @@ export class ManagedPushes {
     });
   }
   private async assertWorktreeBase(w: Workflow, targets: Workflow["pushTargets"]) {
-    if (w.parallel?.execution) {
-      const problem = await integrationProblem(w, targets, this.host.probe());
-      if (problem) throw new Error(problem);
+    const run = w.parallel?.execution;
+    if (run) {
+      // The same judgement as the completion, read again now: a public candidate that no longer fits needs a new approval.
+      const check = await integrationCheck(w, targets, this.host.probe());
+      if (check.public) check.public.key = pushReviewKey(targets);
+      if (check.problem) {
+        run.pushBlock = { reason: check.problem, fix: check.fix, at: new Date(this.host.now()).toISOString() };
+        if (check.public) {
+          run.publicVerdict = check.public;
+          delete run.approvedTarget;
+          if (w.managedPush?.state === "prepared") w.managedPush = null;
+          this.host.touch(w, check.problem);
+        }
+        await this.host.save();
+        throw new Error(check.problem + (check.fix ? " · 해결: " + check.fix : ""));
+      }
+      delete run.pushBlock;
+      if (check.public) {
+        // A public candidate is judged by that one function alone; the development base-branch rules of an ordinary push do not apply.
+        run.publicVerdict = check.public;
+        return;
+      }
     }
     const base = await checkWorktreeBase(w, this.host.probe(), targets);
     if (!base.ok) {
@@ -236,12 +255,14 @@ export class ManagedPushes {
   }
   async managedCompleted(w: Workflow, record: ManagedPush) {
     this.host.setPushUnverified(w, false);
-    w.pushTargets = record.targets.map(({ repository, remote, branch, commit, snapshot }) => ({
+    w.pushTargets = record.targets.map(({ repository, remote, branch, commit, snapshot, publicIntegration }) => ({
       repository,
       remote,
       branch,
       commit,
       ...(snapshot ? { snapshot } : {}),
+      // The public candidate's identity is part of its approval key; the record of a pushed target must keep it.
+      ...(publicIntegration ? { publicIntegration } : {}),
     }));
     w.invalidTargets = false;
     w.pushCheck = {

@@ -2,7 +2,7 @@ import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
 import { STALE_REASON, designChoiceLabels, designChoiceOf, designPlansStateSchema, designPlansView, generalPlanText, offeredPlans, parallelPlanBlock, validateDesignPlans, type DesignChoice } from "../shared/design-plans";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
-import { integrationLocation, integrationProblem } from "./parallel-integration";
+import { integrationLocation, integrationCheck } from "./parallel-integration";
 import { removeBranchWorktree, git } from "./git";
 import { preserveEvidence } from "./worktree-cleanup";
 import { branchIdSchema, parallelPlanSchema, parallelStateSchema, parallelChoiceSchema } from "../shared/parallel-plan";
@@ -1194,7 +1194,10 @@ export class WorkflowEngine {
         loginCheckAt: child?.status === "paused" && child.transientPause?.auth && !child.transientPause.auth.fingerprint ? child.transientPause.nextCheckAt : null, childStatus: child?.status ?? null,
         tip: state.acceptedSha ?? state.tip, worktree: child?.worktree?.path ?? launch?.path ?? "", ...(state.incomplete ? { incomplete: state.incomplete } : {}) };
     });
-    return parallelOutcome({ status: w.status, detail: w.detail, required: p.plan.requiredChecks, branches, verification: w.verification, pushTargets: w.pushTargets,
+    // A public candidate is read from the one judgement of server/parallel-integration.ts, kept with the task; a judgement of
+    // another target (an earlier candidate) is not one of this push.
+    const publicVerdict = run.publicVerdict && run.publicVerdict.key === pushReviewKey(w.pushTargets) ? run.publicVerdict : null;
+    return parallelOutcome({ status: w.status, detail: w.detail, required: p.plan.requiredChecks, branches, verification: w.verification, pushTargets: w.pushTargets, publicVerdict,
       verdictIssue: w.verdictIssue, verdictCondition: w.verdict?.condition ?? "", integrationWorktree: w.worktree?.path ?? "", summary: w.finalSummary ?? "",
       stopped: ["needs_input", "paused", "error"].includes(w.status) });
   }
@@ -1230,7 +1233,7 @@ export class WorkflowEngine {
         if (parent && outcome) kind = kind === "completed" || outcome.progress.failed.includes(w.branchId ?? "") ? null : kind;
         else if (outcome) {
           if (kind === "completed" && outcome.state !== "completed") kind = "stopped";
-          key = `${kind}:${outcome.result?.commit ?? outcome.incomplete?.cause ?? w.detail}`.slice(0, 300);
+          key = `${kind}:${outcome.result?.commit ?? outcome.incomplete?.cause ?? w.detail}${outcome.result?.public ? ":" + outcome.result.public.commit : ""}`.slice(0, 300);
           if (w.notices?.some(row => row.key === key)) kind = null;
         }
       }
@@ -2084,6 +2087,8 @@ export class WorkflowEngine {
   private async cleanupIntegrated(w: Workflow) {
     const run = w.parallel?.execution;
     if (!run) return this.worktreeCleanup.run(w);
+    // A public candidate's push never cleans the development side: its worktrees, branches and evidence stay.
+    if (w.managedPush?.targets.some(target => target.publicIntegration || target.snapshot)) return;
     if (!this.probe || !w.integration?.ok || w.managedPush?.state !== "pushed" ||
         !run.approvedTarget || run.approvedTarget !== pushReviewKey(w.managedPush.targets) || run.cleanupWarning) return;
     const db = await this.db();
@@ -2125,7 +2130,8 @@ export class WorkflowEngine {
       "필수 검사: "+JSON.stringify(p.plan!.requiredChecks),
       "통합 worktree에서 순서대로 수락 SHA를 git merge --no-ff로 병합한다. 충돌 시 git merge --abort 후 해당 branch와 mergeFrom:[\"int\"] 보완 plan을 보낸다. 제품 파일을 직접 수정하지 않는다.",
       "깨끗한 작업 트리에서 검사하고 로그는 Git 무시 경로 또는 worktree 밖 절대 경로에 기록한다.",
-      "통합 HEAD에 대한 verification, verdict 및 pushTargets 한 개를 complete로 보고한다. 대상 저장소 "+w.cwd+" 기준 브랜치 "+run.baseBranch
+      "통합 HEAD에 대한 verification, verdict 및 pushTargets 한 개를 complete로 보고한다. 대상 저장소 "+w.cwd+" 기준 브랜치 "+run.baseBranch,
+      ...(w.contract >= 9 ? ["별도 공개 저장소의 후보를 푸시하려면 계획 저장소 대신 그 저장소(독립 저장소 또는 별도 worktree)의 최상위 폴더를 pushTargets 한 개로 쓰고 publicIntegration:{developmentCommit:통합 HEAD 전체 SHA, publicBase:공개 원격의 현재 끝 전체 SHA}를 함께 보고한다. 공개 후보는 개발 이력이 아닌 별도 이력이어야 하고 개발 원격과 다른 주소의 원격으로 보낸다. 필수 검사는 개발 쪽(통합 worktree, developmentCommit)과 공개 쪽(공개 저장소, 후보 SHA)에서 각각 실행해 같은 complete의 verification에 두 쪽 기록을 모두 담는다(각 기록의 cwd는 실행한 폴더). 종료 코드는 계획 담당의 보고값이다."] : [])
     ].join("\n"),"review");
   }
 
@@ -6257,11 +6263,19 @@ export class WorkflowEngine {
     if (automates(w) && w.contract >= 2 && role === "plan") {
       const run = w.parallel?.execution;
       if (run && w.contract >= 9) w.finalSummary = d.summary.slice(0, 2000);
-      let problem = run ? await integrationProblem(w,d.pushTargets ?? [],this.probe) : null;
-      if (run && !problem && (w.invalidTargets || pushReviewKey(w.pushTargets) !== pushReviewKey(await resolvedPushTargets(this.probe,w.cwd,d.pushTargets!))))
+      const checked = run ? await integrationCheck(w,d.pushTargets ?? [],this.probe) : null;
+      let problem = checked?.problem ?? null, fix = checked?.fix ?? "";
+      if (run && !problem && (w.invalidTargets || pushReviewKey(w.pushTargets) !== pushReviewKey(await resolvedPushTargets(this.probe,w.cwd,d.pushTargets!)))) {
         problem ??= "통합 푸시 대상 확인 필요";
-      problem ??= await verdictProblem(w.cwd, d.verdict);
-      if (run) run.approvedTarget = problem ? undefined : pushReviewKey(w.pushTargets);
+        fix = "푸시대상 줄의 저장소 경로·원격·브랜치·전체 커밋을 다시 확인해 보고하세요.";
+      }
+      if (!problem) { problem = await verdictProblem(w.cwd, d.verdict); if (problem) fix = "작업 문서 폴더에 verdict.md를 쓰고 판정 정보를 다시 보고하세요."; }
+      if (run) {
+        run.approvedTarget = problem ? undefined : pushReviewKey(w.pushTargets);
+        // The judgement of a public candidate and the reason for a missing approval stay with the task for the screen to read.
+        if (checked?.public) run.publicVerdict = { ...checked.public, key: pushReviewKey(w.pushTargets) }; else delete run.publicVerdict;
+        if (problem) run.pushBlock = { reason: problem, fix, at: new Date().toISOString() }; else delete run.pushBlock;
+      }
       if (
         !problem && w.contract >= 3 && w.plan && w.execute &&
         w.plan.config.provider === w.execute.config.provider &&

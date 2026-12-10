@@ -28,6 +28,20 @@ export function checkResults(required: RequiredCheck[], records: CheckRecord[], 
   });
 }
 
+/**
+ * What the one public-candidate judgement (server/parallel-integration.ts) found, kept with the task so that the result card,
+ * the completion and the push approval read the same two sides: the development commit in the integration tree and the public
+ * commit in its own checkout, each with its required checks.
+ */
+export const publicVerdictSchema = z.object({
+  key: z.string(), ok: z.boolean(), problem: z.string(), fix: z.string(), checkedAt: z.string(),
+  development: z.object({ commit: z.string(), worktree: z.string(), checks: z.array(checkResultSchema) }),
+  public: z.object({ commit: z.string(), repository: z.string(), remote: z.string(), branch: z.string(), publicBase: z.string(), checks: z.array(checkResultSchema) }),
+});
+export type PublicVerdict = z.infer<typeof publicVerdictSchema>;
+/** Why the push approval is not offered (or was refused) and what to do about it; written by the engine, read by the screen. */
+export const pushBlockSchema = z.object({ reason: z.string(), fix: z.string(), at: z.string() });
+
 export const outcomeSchema = z.object({
   state: z.enum(["running", "waiting", "incomplete", "completed"]),
   progress: z.object({
@@ -38,6 +52,8 @@ export const outcomeSchema = z.object({
   }),
   result: z.object({
     commit: z.string(), worktree: z.string(), summary: z.string(), checks: z.array(checkResultSchema), condition: z.string(),
+    /** A public candidate: `commit`/`checks` above are the development side; this is the public side. */
+    public: z.object({ repository: z.string(), remote: z.string(), branch: z.string(), commit: z.string(), publicBase: z.string(), checks: z.array(checkResultSchema) }).optional(),
   }).nullable(),
   incomplete: z.object({
     cause: z.string(), attempts: z.number().int(), preserved: z.array(z.string()), resume: z.string(),
@@ -69,7 +85,9 @@ export interface OutcomeInput {
   required: RequiredCheck[];
   branches: OutcomeBranch[];
   verification: CheckRecord[];
-  pushTargets: { commit: string }[];
+  pushTargets: { commit: string; publicIntegration?: { developmentCommit: string } }[];
+  /** The stored judgement of a public candidate, only when it is the judgement of the current push target. */
+  publicVerdict?: PublicVerdict | null;
   verdictIssue: string;
   verdictCondition: string;
   integrationWorktree: string;
@@ -93,23 +111,30 @@ export function parallelOutcome(input: OutcomeInput): ParallelOutcome {
     accepted, failed,
     integrating: branches.length > 0 && accepted.length === branches.length && input.status === "active",
   };
-  const commit = input.pushTargets.length === 1 ? input.pushTargets[0].commit : "";
-  const checks = commit ? checkResults(input.required, input.verification, commit) : [];
-  // Any failing record of the commit, a required check or not, keeps it from counting as finished.
-  const broken = !!commit && input.verification.some(v => v.commit === commit && (v.state === "failed" || (v.exitCode !== null && v.exitCode !== 0)));
+  const only = input.pushTargets.length === 1 ? input.pushTargets[0] : null;
+  const isPublic = !!only?.publicIntegration;
+  const verdict = isPublic ? input.publicVerdict ?? null : null;
+  const commit = only ? (isPublic ? only.publicIntegration!.developmentCommit : only.commit) : "";
+  const checks = isPublic ? verdict?.development.checks ?? [] : commit ? checkResults(input.required, input.verification, commit) : [];
+  const publicChecks = verdict?.public.checks ?? [];
+  // Any failing record of the commit, a required check or not, keeps it from counting as finished. A public candidate is
+  // finished only by its own two-sided judgement.
+  const broken = isPublic ? !verdict?.ok : !!commit && input.verification.some(v => v.commit === commit && (v.state === "failed" || (v.exitCode !== null && v.exitCode !== 0)));
+  const publicPassed = !isPublic || (publicChecks.length > 0 && publicChecks.every(c => c.state === "passed"));
   const unfinished = branches.filter(b => b.status !== "accepted" && b.status !== "failed" && !blocked(b));
   const stuckBranches = branches.filter(b => b.status === "failed" || blocked(b));
-  if (input.status === "completed" && !input.verdictIssue && commit && !broken && checks.length > 0 && checks.every(c => c.state === "passed")) {
+  if (input.status === "completed" && !input.verdictIssue && commit && !broken && checks.length > 0 && checks.every(c => c.state === "passed") && publicPassed) {
     return { state: "completed", progress, incomplete: null, action: null,
-      result: { commit, worktree: input.integrationWorktree, summary: input.summary, checks, condition: input.verdictCondition } };
+      result: { commit, worktree: input.integrationWorktree, summary: input.summary, checks, condition: input.verdictCondition,
+        ...(isPublic && verdict ? { public: { repository: verdict.public.repository, remote: verdict.public.remote, branch: verdict.public.branch, commit: verdict.public.commit, publicBase: verdict.public.publicBase, checks: publicChecks } } : {}) } };
   }
   const reason = failed.length
     ? branches.filter(b => b.incomplete).map(b => `${b.id}: ${b.incomplete!.cause}`).join(" / ")
-    : input.status === "completed" ? "필수 검사가 통과하지 않아 완료로 표시하지 않았습니다"
+    : input.status === "completed" ? (isPublic ? verdict?.problem || "공개 통합 판정 기록이 없어 완료로 표시하지 않았습니다" : "필수 검사가 통과하지 않아 완료로 표시하지 않았습니다")
     : checks.some(c => c.state !== "passed") && commit ? `필수 검사 미통과: ${checks.filter(c => c.state !== "passed").map(c => c.id).join(", ")}`
     : input.verdictIssue || input.detail;
   const settled = failed.length > 0 && unfinished.length === 0;
-  if (settled || (input.status === "completed" && (!commit || broken || checks.some(c => c.state !== "passed") || !!input.verdictIssue))) {
+  if (settled || (input.status === "completed" && (!commit || broken || checks.some(c => c.state !== "passed") || !publicPassed || !!input.verdictIssue))) {
     const incomplete = branches.filter(b => b.incomplete);
     return { state: "incomplete", progress, result: null,
       incomplete: {

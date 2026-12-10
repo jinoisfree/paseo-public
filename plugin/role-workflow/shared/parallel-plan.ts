@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { publicVerdictSchema, pushBlockSchema } from "./parallel-outcome";
 
 export const MIN_BRANCHES = 2;
 export const MAX_BRANCHES = 6;
@@ -153,7 +154,10 @@ export const parallelStateSchema = z.object({
   }).optional(),
   baseCommit: z.string().optional(),
   execution: z.object({
-    approvedTarget: z.string().optional(), cleaned: z.array(z.string()).optional(), cleanupWarning: z.string().optional(),
+    approvedTarget: z.string().optional(),
+    /** A public candidate's two-sided judgement and why the push approval is not offered; both written by the engine. */
+    publicVerdict: publicVerdictSchema.optional(), pushBlock: pushBlockSchema.optional(),
+    cleaned: z.array(z.string()).optional(), cleanupWarning: z.string().optional(),
     baseBranch: z.string(), docs: z.string(), workspaceId: z.string(),
     snapshot: z.object({head:z.string(),branch:z.string(),index:z.string(),files:z.array(z.tuple([z.string(),z.string()]))}),
     branches: z.record(branchIdSchema, z.object({

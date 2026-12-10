@@ -83,7 +83,8 @@ function PushTargets({
           {target.publicIntegration && <View style={s.spacing}>
             <Text selectable style={s.text}>대응 개발 커밋: {target.publicIntegration.developmentCommit}</Text>
             <Text selectable style={s.text}>공개 기준 커밋: {target.publicIntegration.publicBase}</Text>
-            <Text style={s.muted}>공개판에 검토한 변경만 통합 · 개발 tree와 다름 · 개발 checkout·worktree·증거 유지 · ff-only/자동 정리 없음</Text>
+            <Text style={s.muted}>공개판에 검토한 변경만 통합 · 개발 tree와 다름 · 공개 대상 푸시 뒤 개발 worktree는 보존됩니다 · 개발 checkout·증거 유지 · ff-only/자동 정리 없음</Text>
+            <Text style={s.muted}>필수 검사의 종료 코드·로그는 계획 담당이 보고한 값입니다. 앱은 검사를 다시 실행하지 않으니 중요한 검사는 로그를 직접 확인하세요.</Text>
           </View>}
           {target.snapshot && <View style={s.spacing}>
             <Text selectable style={s.text}>대응 개발 커밋: {target.snapshot.developmentCommit}</Text>
@@ -157,6 +158,24 @@ function VerdictRecord({ workflow: w, styles: s }: Pick<Props, "workflow" | "sty
         </Text>
       )}
     </>
+  );
+}
+
+/** Why the push approval is not offered (or was refused just now) and what to do about it; the engine writes it, this only reads. */
+export function PushBlockNotice({ workflow: w, styles: s }: Pick<Props, "workflow" | "styles">) {
+  const block = w.parallel?.execution?.pushBlock;
+  if (!block) return null;
+  return (
+    <View style={s.spacing} testID={`push-block-${w.id}`}>
+      <Text style={s.title}>푸시 대상을 승인할 수 없습니다</Text>
+      <Text selectable style={s.text} testID={`push-block-reason-${w.id}`}>
+        사유: {block.reason}
+      </Text>
+      <Text selectable style={s.muted} testID={`push-block-fix-${w.id}`}>
+        해결 방법: {block.fix}
+      </Text>
+      <Text style={s.muted}>해결한 뒤 계획 담당이 새로 완료를 보고하면 이 대상을 다시 확인하고 승인할 수 있습니다.</Text>
+    </View>
   );
 }
 

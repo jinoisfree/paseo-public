@@ -26,7 +26,7 @@ import {
 import { useControlFeedback } from "./control-feedback";
 import { resumeResult } from "../shared/resume";
 import { ArchivePanel } from "./archive-panel";
-import { ManagedPushPanel, useManagedPushFocus } from "./managed-push-panel";
+import { ManagedPushPanel, PushBlockNotice, useManagedPushFocus } from "./managed-push-panel";
 import { executorDefaults, type WorkflowProvider } from "../shared/assignment";
 import { selectedModel, selectExecutorModel } from "../shared/model-selection";
 import {
@@ -765,6 +765,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           {w.executeCompressionReason && <Text style={s.muted}>실행 대화 최근 압축 판정: {w.executeCompressionReason}</Text>}
           {repositoryPanel(w)}
           {(!w.parallel?.enabled || !!w.parallel.execution?.approvedTarget) && <ManagedPushPanel workflow={w} refresh={load} styles={s} />}
+          <PushBlockNotice workflow={w} styles={s} />
           {(w.automatic || w.mode === "federated") && (
             <Text style={s.muted}>
               반복 {w.cycles}회 · 자동 지시 {w.turns}회 · 압축 계획 {w.planCompactions}회 / 실행{" "}

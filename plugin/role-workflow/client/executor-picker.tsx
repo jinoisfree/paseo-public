@@ -483,10 +483,15 @@ export function BranchRows({workflow, theme, openAgent, onChanged}: PickerProps)
     {!!outcome && <View testID="parallel-outcome" style={styles.box}>
       {outcome.state === "completed" && outcome.result && <View testID="parallel-result" style={styles.box}>
         <Text style={styles.text}>완료: 필수 검사를 모두 통과했습니다.</Text>
-        <Text selectable style={styles.text}>결과물 위치 {outcome.result.worktree}{"\n"}최종 커밋 {outcome.result.commit}</Text>
+        <Text selectable style={styles.text}>{outcome.result.public ? "개발 쪽 " : ""}결과물 위치 {outcome.result.worktree}{"\n"}{outcome.result.public ? "개발 쪽 " : ""}최종 커밋 {outcome.result.commit}</Text>
         {!!outcome.result.summary && <Text selectable style={styles.muted}>{outcome.result.summary}</Text>}
         {outcome.result.checks.map(check => <Text key={check.id} selectable style={styles.muted}>
-          검사 {check.id} · {check.command} · 종료 {check.exitCode ?? "?"} · {check.state === "passed" ? "통과" : check.state === "failed" ? "실패" : "기록 없음"}</Text>)}
+          {outcome.result!.public ? "개발 쪽 " : ""}검사 {check.id} · {check.command} · 종료 {check.exitCode ?? "?"} · {check.state === "passed" ? "통과" : check.state === "failed" ? "실패" : "기록 없음"}</Text>)}
+        {!!outcome.result.public && <View testID="parallel-result-public" style={styles.box}>
+          <Text selectable style={styles.text}>공개 쪽 저장소 {outcome.result.public.repository}{"\n"}공개 쪽 원격 {outcome.result.public.remote}/{outcome.result.public.branch}{"\n"}공개 쪽 후보 커밋 {outcome.result.public.commit}{"\n"}공개 기준 커밋 {outcome.result.public.publicBase}</Text>
+          {outcome.result.public.checks.map(check => <Text key={check.id} selectable style={styles.muted}>
+            공개 쪽 검사 {check.id} · {check.command} · 종료 {check.exitCode ?? "?"} · {check.state === "passed" ? "통과" : check.state === "failed" ? "실패" : "기록 없음"}</Text>)}
+        </View>}
         {!!outcome.result.condition && <Text style={styles.muted}>검증 조건: {outcome.result.condition}</Text>}
         <Text style={styles.muted}>원격 반영은 푸시 승인 화면에서 확인한 뒤 진행합니다.</Text>
       </View>}
