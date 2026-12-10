@@ -273,6 +273,10 @@ createServer((req, res) => {
           command=fx.checks
             ? merged+" && git rev-parse HEAD > "+quote(fx.root+"/parallel.sha")+"; "+fx.checks.map(c=>
                 "(cd "+quote(tree)+" && "+c.command+") > "+quote(fx.root+"/check-"+c.id+".log")+" 2>&1; echo $? > "+quote(fx.root+"/check-"+c.id+".exit")).join("; ")+"; echo 완료 > "+quote(verdict)
+              // A public candidate: the deliverables become one public commit in the separate public checkout, and the same
+              // required checks run there on that commit.
+              +(fx.public ? "; cp "+["A","B","C"].map(id=>quote(tree+"/"+id+".ts")).join(" ")+" "+quote(fx.public.repository)+"/ && git -C "+quote(fx.public.repository)+" add A.ts B.ts C.ts && git -C "+quote(fx.public.repository)+" -c user.name=Public -c user.email=public@example.invalid commit -q -m 'public candidate'; git -C "+quote(fx.public.repository)+" rev-parse HEAD > "+quote(fx.root+"/public.sha")+"; "
+                +fx.checks.map(c=>"(cd "+quote(fx.public.repository)+" && "+c.command+") > "+quote(fx.root+"/pcheck-"+c.id+".log")+" 2>&1; echo $? > "+quote(fx.root+"/pcheck-"+c.id+".exit")).join("; ") : "")
             : [merged,"git diff --check > "+quote(log),"git rev-parse HEAD > "+quote(fx.root+"/parallel.sha"),"echo 완료 > "+quote(verdict)].join(" && ");
         } else {
           const commit=existsSync(fx.root+"/parallel.sha")?readFileSync(fx.root+"/parallel.sha","utf8").trim():"missing";
@@ -280,10 +284,16 @@ createServer((req, res) => {
             ? fx.checks.map(c=>({command:c.command,cwd:tree,logPath:fx.root+"/check-"+c.id+".log",
                 exitCode:existsSync(fx.root+"/check-"+c.id+".exit")?Number(readFileSync(fx.root+"/check-"+c.id+".exit","utf8").trim()):-1,commit}))
             : [{command:"git diff --check",cwd:tree,logPath:log,exitCode:0,commit}];
+          const pubSha=fx.public&&existsSync(fx.root+"/public.sha")?readFileSync(fx.root+"/public.sha","utf8").trim():"missing";
+          const publicRows=fx.public?fx.checks.map(c=>({command:c.command,cwd:fx.public.repository,logPath:fx.root+"/pcheck-"+c.id+".log",
+            exitCode:existsSync(fx.root+"/pcheck-"+c.id+".exit")?Number(readFileSync(fx.root+"/pcheck-"+c.id+".exit","utf8").trim()):-1,commit:pubSha})):[];
+          const target=fx.public
+            ? {repository:fx.public.repository,branch:fx.public.branch,remote:fx.public.remote,commit:pubSha,...(fx.public.plain?{}:{publicIntegration:{developmentCommit:commit,publicBase:fx.public.base}})}
+            : {repository:fx.repository,branch:fx.branch,remote:"origin",commit};
           text="<paseo-workflow>"+JSON.stringify({status:"complete",summary:"통합 검증 완료",next:"",handoff:"승인 대기",
             verdict:{path:verdict,judgement:"완료",condition:"단일 모델"},
-            pushTargets:[{repository:fx.repository,branch:fx.branch,remote:"origin",commit}],
-            verification})+"</paseo-workflow>";
+            pushTargets:[target],
+            verification:[...verification,...publicRows]})+"</paseo-workflow>";
         }
       }else{
         const branch=/^갈래 ([ABC]) 검토\./.exec(instruction)?.[1];

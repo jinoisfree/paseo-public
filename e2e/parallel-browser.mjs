@@ -14,6 +14,7 @@ export async function parallelBrowser(pluginDir, rpc) {
         import {ModePickerCard} from "./client/mode-picker";
         import {ExecutorPicker,BranchRows} from "./client/executor-picker";
         import {FollowUpCard} from "./client/follow-up-card";
+        import {ManagedPushPanel,PushBlockNotice} from "./client/managed-push-panel";
         import {status} from "./shared/contracts";
         import {useRpc} from "@getpaseo/plugin/client";
         let target = new URLSearchParams(location.search).get("agent");
@@ -30,7 +31,10 @@ export async function parallelBrowser(pluginDir, rpc) {
           const props={workflow,theme,onChanged:refresh,openAgent};
           const body = workflow.branches?.length ? <BranchRows {...props}/> :
             <ExecutorPicker key={workflow.id+":"+workflow.heldApproval?.id} {...props}/>;
-          return workflow.followUp ? <><FollowUpCard id={workflow.id} view={workflow.followUp} onChanged={refresh}/>{body}</> : body;
+          // The same rule as the dashboard: the push panel only with an approval mark, the reason and way out whenever one is recorded.
+          const panel = {text:{color:"#ddd"},muted:{color:"#aaa"},error:{color:"#f88"},title:{color:"#fff",fontWeight:"700"},card:{},row:{flexDirection:"row"},spacing:{marginTop:6},button:{borderWidth:1,borderColor:"#555",padding:4}};
+          const push = <>{workflow.parallel?.execution?.approvedTarget ? <ManagedPushPanel workflow={workflow} refresh={async()=>refresh()} styles={panel}/> : null}<PushBlockNotice workflow={workflow} styles={panel}/></>;
+          return <>{workflow.followUp ? <FollowUpCard id={workflow.id} view={workflow.followUp} onChanged={refresh}/> : null}{body}{push}</>;
         }
         createRoot(document.getElementById("root")).render(<App/>);
       `,

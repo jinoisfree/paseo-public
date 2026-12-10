@@ -85,6 +85,11 @@ for (const contract of [9, 8]) for (const kind of ['independent', 'worktree']) {
     for (let i = 0; i < 4; i++) { await p.f.engine.tick(); await p.f.engine.list(); }
     for (const folder of [p.tree, ...Object.values(await p.children()).map(child => child.worktree.path)]) assert.equal(existsSync(folder), true, 'a development worktree was removed: ' + folder);
     assert.equal(p.run().cleaned, undefined, 'the development side was cleaned up');
+    // The guard is explicit: even a record that said the local integration were ok never lets the cleanup run for a public push.
+    (await p.live()).integration = { commit: done.developmentCommit, ok: true, detail: 'forced' };
+    for (let i = 0; i < 3; i++) await p.f.engine.tick();
+    assert.equal(p.run().cleaned, undefined, 'a public push was followed by a cleanup');
+    assert.equal(existsSync(p.tree), true);
     assert.equal(p.git(p.repository, 'branch', '--list', 'role-workflow/*').split('\n').filter(Boolean).length >= 4, true);
     assert.equal((await p.live()).managedPush.state, 'pushed');
   });

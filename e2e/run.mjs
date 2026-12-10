@@ -35,6 +35,7 @@ const reviewRestart = argv.includes("--parallel-review-restart");
 const followUpOnly = argv.includes("--follow-up");
 const designOnly = argv.includes("--design-plans");
 const delegationOnly = argv.includes("--delegation");
+const publicPushOnly = argv.includes("--public-push");
 
 const root = await mkdtemp(join(tmpdir(), "rw-e2e-"));
 const home = join(root, "home");
@@ -207,6 +208,7 @@ async function step(name, fn) {
   if (followUpOnly && !/plugin installs|follow-up review/.test(name)) return;
   if (designOnly && !/plugin installs|design plans/.test(name)) return;
   if (delegationOnly && !/plugin installs|delegation/.test(name)) return;
+  if (publicPushOnly && !/plugin installs|public push/.test(name)) return;
   if (!followUpOnly && /follow-up review/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|airport C26|contract 8 parallel|the plugin logged/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
@@ -1422,6 +1424,11 @@ try {
       for (const child of sent) assert((await liveApi.agents.ref(child.execute.id).refresh()).agent.archivedAt,"active branch tab");
       assert(!(await liveApi.agents.ref(planner).refresh()).agent.archivedAt,"planner was archived");
     } finally { writeFileSync(control, JSON.stringify({mode:"text",text:"2"})); }
+  });
+
+  // T5: a public candidate of a parallel task approved on the original task's screen (AT7-01, 03(i), 05, 07).
+  await step("T5 public push: a public candidate is approved on the original screen, refused with a reason when it does not fit, and written once", async () => {
+    await delegationRun((option("--public-push-cases") ?? "public-independent,public-refused,public-duplicate").split(","), "public-push-evidence.json");
   });
 
   // Last, so that the families these cases leave behind cannot disturb the scripted conversations of the steps above.

@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
-import { mkdir, readdir, rm, symlink } from "node:fs/promises";
+import { mkdir, readdir, realpath, rm, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parallelBrowser } from "./parallel-browser.mjs";
 import { withOfficialUpdate, UNDEPLOYED_BUILD } from "./official-update.mjs";
@@ -272,7 +272,7 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
     }
     // A4: failures inside the approved work, with every client closed. What the models received, the files and the saved
     // records are read; nothing is done after the one press except what a failure needs from the outside world.
-    const a4 = async (label, { deps, extra = () => ({}), width = 1280, hold = false }) => {
+    const a4 = async (label, { deps, extra = () => ({}), width = 1280, hold = false, publicFixture = null }) => {
       const runDir = join(root, label);
       await mkdir(runDir, { recursive: true });
       const gate = join(runDir, "parallel.release");
@@ -283,7 +283,8 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       const prefix = ctx.flow.number + "-" + ctx.flow.id.slice(0, 8);
       const cfg = JSON.parse(readFileSync(control, "utf8"));
       cfg.fixture = { repository: ctx.repository, root: runDir, branch: baseBranch, integrated: join(root, ".worktrees", "rw-" + prefix + "-int"), checks: CHECKS,
-        children: Object.fromEntries(["A", "B", "C"].map(id => [id, { path: join(root, ".worktrees", `rw-${prefix}-b-${id}`), branch: `role-workflow/${prefix}-b-${id}` }])) };
+        children: Object.fromEntries(["A", "B", "C"].map(id => [id, { path: join(root, ".worktrees", `rw-${prefix}-b-${id}`), branch: `role-workflow/${prefix}-b-${id}` }])),
+        ...(publicFixture ? { public: publicFixture } : {}) };
       writeFileSync(control, JSON.stringify(cfg));
       if (!hold) writeFileSync(join(runDir, "parallel.start"), "ready");
       const branchRow = id => ctx.runtime().parent.parallel.execution?.branches[id];
@@ -398,6 +399,151 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
         const latest = await rpc("workflow.status", {});
         await rpc("workflow.configure", { settings: { ...latest.settings, maxCycles: current.settings.maxCycles }, expectedRevision: latest.settingsRevision });
       }
+    }
+    // T5: a public candidate prepared in a separate repository is approved on the original task's own screen. The public remote is a
+    // temporary bare repository whose hook counts every push it receives; what counts is read from it and from the saved records.
+    const publicSetup = async tag => {
+      const bare = join(root, `public-${tag}.git`), repository = join(root, `public-${tag}`), receipts = join(root, `public-${tag}-receipts.log`);
+      const pgit = (cwd, ...args) => git("-C", cwd, "-c", "user.name=Public", "-c", "user.email=public@example.invalid", ...args);
+      await git("init", "-q", "--bare", bare);
+      await mkdir(join(bare, "hooks"), { recursive: true });
+      writeFileSync(join(bare, "hooks", "pre-receive"), `#!/bin/sh\ncat >> '${receipts}'\n`, { mode: 0o755 });
+      await git("init", "-q", "-b", "main", repository);
+      writeFileSync(join(repository, "README"), "public base\n");
+      await pgit(repository, "add", "README");
+      await pgit(repository, "commit", "-q", "-m", "public base");
+      await pgit(repository, "remote", "add", "public", bare);
+      await pgit(repository, "push", "-q", "public", "main");
+      for (const folder of [bare, repository]) assert(folder.startsWith(root), "outside the temporary directory: " + folder);
+      return { bare, repository, receipts, base: await pgit(repository, "rev-parse", "HEAD"), remote: "public", branch: "main" };
+    };
+    const received = pub => existsSync(pub.receipts) ? readFileSync(pub.receipts, "utf8").split("\n").filter(Boolean).length : 0;
+    const publicRefs = pub => git("--git-dir", pub.bare, "for-each-ref");
+    const developmentRefs = ctx => git("-C", work, "for-each-ref");
+    const publicRun = async (tag, { plain = false, width = 1280 } = {}) => {
+      const pub = await publicSetup(tag);
+      const t = await a4(`pub-${tag}`, { width, publicFixture: { ...pub, plain } });
+      await waitFile("the three branch conversations exist", () => t.ctx.runtime().children.length === 3, 120000);
+      const before = { development: await developmentRefs(), public: await publicRefs(pub), received: received(pub), flows: (await rpc("workflow.status", {})).workflows.map(w => w.id).sort().join() };
+      writeFileSync(t.gate, "ready");
+      return { pub, t, before };
+    };
+    const shot = async (ctx, width, name) => {
+      const page = await browser.page(ctx.planner, width);
+      return { page, name: join(root, `t5-screen-${name}-${width}.png`) };
+    };
+    if (cases.includes("public-independent")) {
+      const { pub, t, before } = await publicRun("ok");
+      const { ctx } = t;
+      const done = await waitFile("the public candidate judged and the task completed", () => { const p = ctx.runtime().parent; return p.status === "completed" && p.parallel.execution.publicVerdict?.ok && p; }, 300000);
+      const verdict = done.parallel.execution.publicVerdict;
+      const pubSha = (await git("-C", pub.repository, "rev-parse", "HEAD"));
+      const devSha = readFileSync(join(t.runDir, "parallel.sha"), "utf8").trim();
+      assert(verdict.public.commit === pubSha && verdict.development.commit === devSha && verdict.public.publicBase === pub.base, "the judged commits are not the real HEADs");
+      for (const [index, check] of CHECKS.entries()) {
+        assert(Number(readFileSync(join(t.runDir, `check-${check.id}.exit`), "utf8").trim()) === 0 && Number(readFileSync(join(t.runDir, `pcheck-${check.id}.exit`), "utf8").trim()) === 0, "a check of one side did not end with 0: " + check.id);
+        assert(verdict.development.checks[index].exitCode === 0 && verdict.public.checks[index].exitCode === 0, "the saved judgement differs from the check exit logs");
+      }
+      // The original session's screen: the two-sided result card, and the confirmation button (no new task for the public folder).
+      const outcome = await outcomeOf(ctx);
+      assert(outcome.state === "completed" && outcome.result.commit === devSha && outcome.result.public.commit === pubSha, "the outcome is not the two-sided result");
+      for (const width of [390, 1280]) {
+        const { page, name } = await shot(ctx, width, "public-result");
+        await page.getByTestId("parallel-result-public").waitFor();
+        await page.getByRole("button", { name: "푸시 대상 확인", exact: true }).waitFor();
+        const shown = await page.evaluate(() => document.body.innerText);
+        for (const want of [`개발 쪽 최종 커밋 ${devSha}`, `공개 쪽 후보 커밋 ${pubSha}`, `공개 기준 커밋 ${pub.base}`, `공개 쪽 원격 ${pub.remote}/${pub.branch}`, "개발 쪽 검사", "공개 쪽 검사"]) assert(shown.includes(want), `${width}px: the result card lacks "${want}"`);
+        await page.screenshot({ path: name, fullPage: true });
+        await page.close();
+      }
+      // Confirm the target: nothing is written, and the screen shows the exact public target.
+      const press = await shot(ctx, 390, "public-confirm");
+      await press.page.getByRole("button", { name: "푸시 대상 확인", exact: true }).click();
+      await press.page.getByRole("button", { name: "이 대상으로 푸시 승인·실행", exact: true }).waitFor();
+      await press.page.close();
+      assert(received(pub) === before.received && await publicRefs(pub) === before.public, "confirming wrote to the public remote");
+      const prepared = ctx.runtime().parent.managedPush ?? (await ctx.view()).managedPush;
+      const target = prepared.targets[0];
+      assert(target.remoteUrl === join(await realpath(root), `public-ok.git`), "the pinned destination is not the temporary public remote: " + target.remoteUrl);
+      for (const width of [390, 1280]) {
+        const { page, name } = await shot(ctx, width, "public-confirm");
+        await page.getByRole("button", { name: "이 대상으로 푸시 승인·실행", exact: true }).waitFor();
+        const shown = await page.evaluate(() => document.body.innerText);
+        for (const want of [`저장소: ${target.repository}`, `원격: ${target.remote} · ${target.remoteUrl}`, `브랜치: ${target.branch}`, `공개 커밋: ${target.commit}`, `대응 개발 커밋: ${devSha}`, `공개 기준 커밋: ${pub.base}`, "종료 코드·로그는 계획 담당이 보고한 값입니다"])
+          assert(shown.includes(want), `${width}px: the confirmation lacks "${want}"`);
+        await page.screenshot({ path: name, fullPage: true });
+        await page.close();
+      }
+      // Approve and run, once.
+      const approve = await shot(ctx, 1280, "public-run");
+      await approve.page.getByRole("button", { name: "이 대상으로 푸시 승인·실행", exact: true }).click();
+      await waitFile("the public remote at the candidate", async () => (await git("--git-dir", pub.bare, "rev-parse", "refs/heads/main")) === pubSha, 120000);
+      await waitFile("the push recorded as reflected", async () => (await ctx.view())?.managedPush?.state === "pushed", 120000);
+      await approve.page.close();
+      assert(received(pub) === before.received + 1, "the public remote received " + (received(pub) - before.received) + " pushes");
+      assert(await developmentRefs() === before.development, "a development ref changed");
+      const sent = (await git("--git-dir", pub.bare, "rev-list", "refs/heads/main", "^" + pub.base)).split("\n").filter(Boolean);
+      for (const sha of sent) {
+        const known = await run(gitPath, ["-C", ctx.repository, "cat-file", "-e", sha + "^{commit}"]);
+        assert(known.code !== 0, "a commit of the public push exists in the development repository: " + sha);
+      }
+      const ids = (await rpc("workflow.status", {})).workflows.map(w => w.id).sort().join();
+      assert(ids === before.flows, "a workflow was created for the public folder");
+      // The development side is kept, however often the engine looks again.
+      await new Promise(done => setTimeout(done, 15000));
+      for (const folder of [t.integrated, ...["A", "B", "C"].map(id => t.cfg.fixture.children[id].path)]) assert(existsSync(folder), "a development worktree was removed: " + folder);
+      assert(!ctx.runtime().parent.parallel.execution.cleaned, "the development side was cleaned up");
+      for (const width of [390, 1280]) {
+        const { page, name } = await shot(ctx, width, "public-pushed");
+        await page.getByText("[PUSH] 원격 반영 확인", { exact: false }).first().waitFor();
+        const shown = await page.evaluate(() => document.body.innerText);
+        assert(shown.includes("공개 대상 푸시 뒤 개발 worktree는 보존됩니다"), `${width}px: the preserved-worktree notice is missing`);
+        await page.screenshot({ path: name, fullPage: true });
+        await page.close();
+      }
+      evidence.publicIndependent = { workflow: ctx.flow.id, publicCommit: pubSha, developmentCommit: devSha, publicBase: pub.base, receipts: received(pub) - before.received, remoteUrl: target.remoteUrl, state: ctx.runtime().parent.managedPush?.state };
+    }
+    if (cases.includes("public-refused")) {
+      // AT7-03 (i), the shape of HEJO #110: the public candidate reported as a plain target of another repository.
+      const { pub, t, before } = await publicRun("plain", { plain: true });
+      const { ctx } = t;
+      const block = await waitFile("a reason recorded for the missing approval", () => ctx.runtime().parent.parallel.execution?.pushBlock && ctx.runtime().parent.parallel.execution.pushBlock, 300000);
+      assert(/publicIntegration/.test(block.reason) && /publicIntegration/.test(block.fix), "the reason and way out do not name publicIntegration: " + JSON.stringify(block));
+      assert(!ctx.runtime().parent.parallel.execution.approvedTarget, "an approval mark exists");
+      for (const width of [390, 1280]) {
+        const { page, name } = await shot(ctx, width, "public-refused");
+        await page.getByTestId(`push-block-${ctx.flow.id}`).waitFor();
+        const shown = await page.evaluate(() => document.body.innerText);
+        assert(shown.includes(`사유: ${block.reason}`) && shown.includes(`해결 방법: ${block.fix}`), `${width}px: the reason or the way out is not shown`);
+        assert(await page.getByRole("button", { name: "푸시 대상 확인", exact: true }).count() === 0 && await page.getByRole("button", { name: "이 대상으로 푸시 승인·실행", exact: true }).count() === 0, `${width}px: an approval button is shown`);
+        await page.screenshot({ path: name, fullPage: true });
+        await page.close();
+      }
+      // Calling the RPCs directly gets nowhere either.
+      const failed = async work => { try { await work(); return false; } catch { return true; } };
+      assert(await failed(() => rpc("workflow.push-prepare", { id: ctx.flow.id })), "prepare was accepted");
+      assert(await failed(() => rpc("workflow.push-execute", { id: ctx.flow.id, requestId: randomUUID(), approved: true })), "execute was accepted");
+      assert(received(pub) === before.received && await publicRefs(pub) === before.public && await developmentRefs() === before.development, "something was written");
+      evidence.publicRefused = { workflow: ctx.flow.id, reason: block.reason, fix: block.fix, receipts: received(pub) - before.received };
+    }
+    if (cases.includes("public-duplicate")) {
+      // AT7-05: a repeated and a concurrent execution, and one after a restart, write exactly once.
+      const { pub, t, before } = await publicRun("dup");
+      const { ctx } = t;
+      await waitFile("the task completed with a public judgement", () => { const p = ctx.runtime().parent; return p.status === "completed" && p.parallel.execution.publicVerdict?.ok && p; }, 300000);
+      const prepared = await rpc("workflow.push-prepare", { id: ctx.flow.id });
+      assert(prepared.state === "prepared" && received(pub) === before.received, "the confirmation wrote");
+      const both = await Promise.allSettled([rpc("workflow.push-execute", { id: ctx.flow.id, requestId: prepared.id, approved: true }), rpc("workflow.push-execute", { id: ctx.flow.id, requestId: prepared.id, approved: true })]);
+      assert(both.some(row => row.status === "fulfilled"), "no execution succeeded: " + JSON.stringify(both));
+      await waitFile("the push settled", async () => (await rpc("workflow.push-recheck", { id: ctx.flow.id, requestId: prepared.id })).state === "pushed", 120000);
+      assert(received(pub) === before.received + 1, "two calls wrote " + (received(pub) - before.received) + " times");
+      await restart();
+      await waitFile("state after restart", async () => (await ctx.view())?.managedPush, 90000);
+      await rpc("workflow.push-execute", { id: ctx.flow.id, requestId: prepared.id, approved: true }).catch(() => undefined);
+      const again = await rpc("workflow.push-recheck", { id: ctx.flow.id, requestId: prepared.id });
+      assert(again.state === "pushed" && received(pub) === before.received + 1, "a call after the restart wrote: " + (received(pub) - before.received));
+      assert(await developmentRefs() === before.development, "a development ref changed");
+      evidence.publicDuplicate = { workflow: ctx.flow.id, receipts: received(pub) - before.received, state: again.state };
     }
     // A5: a delegated task whose new plan version is under verification (and was re-split) when the build goes back to the previous one
     // and returns. Receipts are what the fake models received, files are the saved family, refs are the local stand-ins for the remote.
