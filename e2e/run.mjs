@@ -1042,8 +1042,10 @@ try {
     const userFile = join(repository, "기존 사용자 변경");
     writeFileSync(userFile, "preserve");
     const owned = "subagent-a/ 한글\t파일\n ";
-    branches[0].files = ["subagent-a"];
-    const runs = branches.map(b => ({ branch: b.id, provider: "claude", model: model.id, effort: thinking, files: b.id === "A" ? [owned] : [] }));
+    const long = `subagent-a/${"a".repeat(132)}/${"b".repeat(140)}/${"c".repeat(141)}/x`;
+    assert(long.length === 428, "the long Git path is not 428 characters");
+    const files = [owned, long, ...Array.from({ length: 199 }, (_, index) => `subagent-a/new-${index}`)];
+    const runs = branches.map(b => ({ branch: b.id, provider: "claude", model: model.id, effort: thinking, files: b.id === "A" ? files : [] }));
     writeFileSync(control, JSON.stringify({ mode: "role", scenario: "subagent-parallel",
       plan: [workflowBlock("note", ""), status({ status: "plan", next: "갈래별로 구현", branches }), workflowBlock("input", "검토 끝")],
       execute: [status({ status: "result" }), workflowBlock("input", "재시작 시험 대기"), status({ status: "result", subagentRuns: runs })] }));
@@ -1062,8 +1064,8 @@ try {
       flow = await waitFor("executor waits after the rejected report", async () => state().workflows.find(w => w.id === flow.id && w.subagents?.repairs === 1 && w.asker === "execute"), 120000);
       const beforeRestart = JSON.stringify(flow.subagents.evidence);
       assert(flow.subagents.evidence?.baseline?.head, "the Git baseline was not stored before first delivery");
-      await mkdir(dirname(join(repository, owned)), { recursive: true });
-      writeFileSync(join(repository, owned), "new");
+      await mkdir(dirname(join(repository, long)), { recursive: true });
+      for (const file of files) writeFileSync(join(repository, file), "new");
       await client?.close();
       client = null;
       await stop(daemon);
@@ -1079,7 +1081,10 @@ try {
       const returned = rows.filter(row => row.last.includes("하위 에이전트 대조 실패"));
       assert(assigned.length >= 1 && /- B 서버: 모델 /.test(assigned[0].last), "the executor instruction did not carry the sub-agent assignment");
       assert(returned.length === 1 && returned[0].last.includes("subagentRuns가 없습니다"), "the mismatching report was not returned to the executor exactly once");
-      assert(flow.subagents.repairs === 0 && flow.subagents.issue === "" && flow.subagents.runs[0].files[0] === owned, "the matching report lost the original file name");
+      const viewAfter = (await rpc("workflow.status", {})).workflows.find(w => w.id === flow.id);
+      assert(flow.subagents.repairs === 0 && flow.subagents.issue === "", "the matching result retained a rejection");
+      assert(flow.subagents.runs.length === 0 && JSON.stringify(flow.subagents.evidence.runs) === JSON.stringify(runs), "the 201-file run was altered or stored in the legacy field");
+      assert(JSON.stringify(viewAfter.subagents.runs) === JSON.stringify(runs), "the status RPC lost the full run or original file names");
       assert(readFileSync(userFile, "utf8") === "preserve", "the user's pre-existing change was modified");
       assert(flow.subagents.choices.A?.model === model.id && flow.subagents.choices.B?.model === model.id, "the per-branch models were not stored");
       writeFileSync(join(root, "subagent-parallel-evidence.json"), JSON.stringify({ workflowId: flow.id, subagents: flow.subagents, assigned: assigned.length, returned: returned.length }, null, 2));

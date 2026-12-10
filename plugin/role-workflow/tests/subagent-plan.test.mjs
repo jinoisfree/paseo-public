@@ -129,6 +129,51 @@ test('comparison preserves path whitespace, control characters, Korean names, an
   assert.equal(overReport.includes('\n'), false);
 });
 
+test('an approved directory accepts a full Git path longer than the plan input allows', () => {
+  const file = ['src', 'a'.repeat(140), 'b'.repeat(140), 'c'.repeat(140), 'x'].join('/');
+  const extra = `${file.slice(0, -1)}y`;
+  assert.equal(file.length, 428);
+  assert.match(subagentPlanProblem({ branches: [branch('A', [file])] }).problem, /branches\.0\.files\.0/);
+  assert.match(subagentPlanProblem({ branches: [branch('A', ['docs'])], sharedFiles: [file] }).problem, /sharedFiles\.0/);
+  const input = { plan: plan([branch('A', ['src'])]), choices, provider: 'codex', exact: true, changed: [file] };
+  const report = files => subagentRunProblems({ ...input, runs: [{ ...runs[0], files }] });
+  assert.deepEqual(report([file]), []);
+  assert.deepEqual(report([]), [`갈래 A의 실제 변경 파일 ${file}이 보고에서 빠졌습니다.`]);
+  assert.deepEqual(report([file, extra]), [`갈래 A가 보고한 ${extra}의 최종 변경이 없습니다. files를 정정하세요.`]);
+  assert.match(subagentRunProblems({ ...input, exact: false, runs: [{ ...runs[0], files: [file] }] })[0], /형식 오류/);
+});
+
+test('a single sub-agent run accepts 201 changed files and detects a missing or extra file', () => {
+  const files = Array.from({ length: 201 }, (_, i) => `src/f${i}`);
+  const input = { plan: plan([branch('A', ['src'])]), choices, provider: 'codex', exact: true, changed: files };
+  const report = files => subagentRunProblems({ ...input, runs: [{ ...runs[0], files }] });
+  assert.deepEqual(report(files), []);
+  assert.deepEqual(report(files.slice(0, -1)), ['갈래 A의 실제 변경 파일 src/f200이 보고에서 빠졌습니다.']);
+  assert.deepEqual(report([...files, 'src/f201']), ['갈래 A가 보고한 src/f201의 최종 변경이 없습니다. files를 정정하세요.']);
+  assert.match(subagentRunProblems({ ...input, exact: false, runs: [{ ...runs[0], files }] })[0], /형식 오류/);
+});
+
+test('exact reports preserve literal POSIX Git paths and reject unsafe path components', () => {
+  const file = 'src/a/x\\y.ts';
+  const reported = [{ ...runs[0], files: [file] }];
+  const input = { plan: plan([branch('A', ['src/a'])]), choices, provider: 'codex', exact: true, changed: [file] };
+  assert.deepEqual(subagentRunReportSchema.parse(reported), reported);
+  assert.deepEqual(subagentRunProblems({ ...input, runs: reported }), []);
+  assert.equal(subagentRunProblems({ ...input, changed: ['src/a/x/y.ts'], runs: reported }).length, 2);
+  assert.match(subagentRunProblems({ ...input, exact: false, runs: reported })[0], /형식 오류/);
+  assert.match(subagentPlanProblem({ branches: [branch('A', [file])] }).problem, /상대 경로/);
+  for (const file of ['', '/src/a/x.ts', 'src/a//x.ts', 'src/a/./x.ts', 'src/a/../x.ts', 'src/a/x.ts/', 'src/a/x\0y.ts']) {
+    const problems = subagentRunProblems({ ...input, runs: [{ ...runs[0], files: [file] }] });
+    assert.match(problems[0], /형식 오류/, JSON.stringify(file));
+  }
+});
+
+test('single-run reports support the entire Git path collection range', () => {
+  const files = Array.from({ length: 400 }, (_, i) => `src/f${i}`);
+  assert.equal(subagentRunReportSchema.safeParse([{ ...runs[0], files }]).success, true);
+  assert.equal(subagentRunReportSchema.safeParse([{ ...runs[0], files: [...files, 'src/f400'] }]).success, false);
+});
+
 test('an empty branch report and the parent’s permitted paths need no reported files', () => {
   const input = { plan: plan([branch('A', ['docs']), branch('B', ['src/b.ts'])], ['index.ts']), choices, provider: 'codex', exact: true,
     runs: [{ ...runs[0], files: [] }, runs[1]], changed: ['index.ts', 'docs/changes/t/impl-report.md', 'src/b.ts'], allowed: ['docs/changes/t'] };

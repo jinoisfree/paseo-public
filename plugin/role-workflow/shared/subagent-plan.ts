@@ -12,9 +12,16 @@ export const MAX_BRANCHES = 6;
 export const MAX_RUN_REPAIRS = 3;
 
 export const branchIdSchema = z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/);
+const relativePathMessage = "저장소 기준 상대 경로가 필요합니다";
+function isRelativePath(file: string) {
+  return file.split("/").every(part => part !== "" && part !== "." && part !== "..");
+}
+
 export const fileSchema = z.string().min(1).max(400).refine(path =>
-  !path.includes("\\") && !path.startsWith("/") && path.split("/").every(part => part && part !== "." && part !== ".."),
-  "저장소 기준 상대 경로가 필요합니다");
+  !path.includes("\\") && isRelativePath(path), relativePathMessage);
+
+// Git uses slash separators. Backslash is a literal character in a POSIX path component.
+const gitPathSchema = z.string().refine(path => !path.includes("\0") && isRelativePath(path), relativePathMessage);
 
 const branchSchema = z.object({
   id: branchIdSchema,
@@ -72,15 +79,21 @@ export const subagentChoiceSchema = z.object({
 }).strict();
 export type SubagentChoice = z.infer<typeof subagentChoiceSchema>;
 
-export const subagentRunSchema = z.object({
+const legacySubagentRunSchema = z.object({
   branch: branchIdSchema,
   provider: z.enum(["codex", "claude"]),
   model: z.string().trim().min(1).max(120),
   effort: z.string().trim().max(40).default(""),
   files: z.array(fileSchema).max(200),
 }).strict();
+const MAX_REPORTED_RUNS = 60;
+export const legacySubagentRunReportSchema = z.array(legacySubagentRunSchema).max(MAX_REPORTED_RUNS);
+export const subagentRunSchema = legacySubagentRunSchema.extend({
+  // One run can own all paths from the Git evidence collector (server/git.ts).
+  files: z.array(gitPathSchema).max(400),
+});
 export type SubagentRun = z.infer<typeof subagentRunSchema>;
-export const subagentRunReportSchema = z.array(subagentRunSchema).max(60);
+export const subagentRunReportSchema = z.array(subagentRunSchema).max(MAX_REPORTED_RUNS);
 
 export const subagentStateSchema = z.object({
   enabled: z.literal(true),
@@ -91,8 +104,8 @@ export const subagentStateSchema = z.object({
   choices: z.record(branchIdSchema, subagentChoiceSchema).default({}),
   /** Older tasks store their starting HEAD. New tasks retain a marker to detect evidence lost by a rollback. */
   base: z.string().default(""),
-  /** The current plan's latest report for each branch, including reports returned for correction. */
-  runs: subagentRunReportSchema.default([]),
+  /** Reports that fit the state format read by older versions. */
+  runs: legacySubagentRunReportSchema.default([]),
   issue: z.string().default(""),
   repairs: z.number().int().nonnegative().default(0),
   /** Tied to a single approval even when a later approval uses the same plan text. */
@@ -104,6 +117,8 @@ export const subagentStateSchema = z.object({
     baseline: z.unknown().optional(),
     comparison: z.enum(["matched", "unavailable"]).optional(),
     timing: z.unknown().optional(),
+    /** Entire latest report when its files exceed what older versions can read. */
+    runs: subagentRunReportSchema.optional(),
   }).optional(),
 });
 export type SubagentState = z.infer<typeof subagentStateSchema>;
@@ -150,7 +165,8 @@ export function subagentRunProblems(input: {
   runs: unknown; changed: readonly string[] | null; allowed?: readonly string[]; exact?: boolean;
 }): string[] {
   if (input.runs === undefined) return ["결과 상태 블록에 subagentRuns가 없습니다. 갈래마다 하위 에이전트로 구현한 기록을 넣으세요."];
-  const parsed = subagentRunReportSchema.safeParse(input.runs);
+  const schema = input.exact ? subagentRunReportSchema : legacySubagentRunReportSchema;
+  const parsed = schema.safeParse(input.runs);
   if (!parsed.success) return [`subagentRuns 형식 오류: ${parsed.error.issues.slice(0, 3).map(issue => `${issue.path.join(".")} ${issue.message}`).join("; ")}`];
   const runs = parsed.data;
   const problems: string[] = [];

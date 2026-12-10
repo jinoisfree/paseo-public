@@ -153,6 +153,39 @@ test('AC5 a result that does not match the assignment goes back to the executor;
 
 const branchRun = (branch, files = []) => ({ branch, files, provider: 'codex', model: 'builder', effort: 'high' });
 
+test('V-1 stores a single report for 201 actual Git files, including a 428-character path, across restart', async t => {
+  const { f, repository } = await parallelTask(t);
+  const long = `src/${'a'.repeat(140)}/${'b'.repeat(140)}/${'c'.repeat(140)}/x`;
+  assert.equal(long.length, 428);
+  const files = [long, ...Array.from({ length: 200 }, (_, index) => `src/a/new-${index}`)];
+  await f.say('', 'plan', { branches: [{ ...branches[0], files: ['src'] }] });
+  assert.equal((await start(f)).ok, true);
+  await mkdir(path.dirname(path.join(repository, long)), { recursive: true });
+  await Promise.all(files.map(file => writeFile(path.join(repository, file), 'new')));
+
+  const incorrect = branchRun('A', [...files.slice(1), 'src/a/not-changed']);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [incorrect] });
+  let stored = await f.state();
+  assert.equal(stored.pending.role, 'execute');
+  assert.ok(stored.subagents.issue.includes(`실제 변경 파일 ${long}이 보고에서 빠졌습니다`));
+  assert.ok(stored.subagents.issue.includes('src/a/not-changed'));
+  assert.deepEqual(stored.subagents.runs, [], 'old engines must see a valid, empty report');
+  assert.deepEqual(stored.subagents.evidence.runs, [incorrect]);
+  await f.restart();
+  assert.deepEqual((await f.live()).subagents.evidence.runs, [incorrect]);
+
+  const correct = branchRun('A', files);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [correct] });
+  stored = await f.state();
+  assert.equal(stored.pending.role, 'plan');
+  assert.equal(stored.subagents.evidence.comparison, 'matched');
+  assert.deepEqual(stored.subagents.evidence.runs, [correct]);
+  assert.deepEqual(stored.subagents.runs, []);
+  await f.restart();
+  const view = (await f.engine.list()).workflows.find(row => row.id === f.id);
+  assert.deepEqual(view.subagents.runs, [correct]);
+});
+
 test('parallel evidence survives correction and restart, and even an identical approved plan has a fresh baseline', async t => {
   const { f, repository } = await parallelTask(t);
   const userFile = path.join(repository, 'existing-user-change');

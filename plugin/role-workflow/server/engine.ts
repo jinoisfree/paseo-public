@@ -1,5 +1,5 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { MAX_RUN_REPAIRS, defaultChoices, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, type SubagentChoice, type SubagentPlan } from "../shared/subagent-plan";
+import { MAX_RUN_REPAIRS, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { removeBranchWorktree, git } from "./git";
@@ -87,6 +87,10 @@ import { Archives } from "./archives";
 // Older engines strip evidence when saving. The marker blocks HEAD comparison
 // in older engines and distinguishes the lost baseline from a legacy task.
 const SUBAGENT_EVIDENCE_REQUIRED = "role-workflow:subagent-evidence-v1";
+
+function subagentRuns(state: SubagentState) {
+  return state.evidence?.runs ?? state.runs;
+}
 
 const memberSchema = z.object({
   id: z.string(),
@@ -1287,6 +1291,7 @@ export class WorkflowEngine {
       reviewerAgentId: w.reviewer?.id,
       ...(w.subagents ? { subagents: {
         ...w.subagents,
+        runs: subagentRuns(w.subagents),
         evidence: w.subagents.evidence && {
           approvalId: w.subagents.evidence.approvalId,
           planHash: w.subagents.evidence.planHash,
@@ -1837,7 +1842,7 @@ export class WorkflowEngine {
         contract: w.contract,
         selection: this.firstPlan(w) ? w.selectionDraft ?? w.selection : w.selection,
         retired: retiredParallel(w),
-        subagents: w.subagents ? { plan: w.subagents.plan, choices: w.subagents.choices, runs: w.subagents.runs, issue: w.subagents.issue } : null,
+        subagents: w.subagents ? { plan: w.subagents.plan, choices: w.subagents.choices, runs: subagentRuns(w.subagents), issue: w.subagents.issue } : null,
         startWait: this.startWait(w),
         brainstorm: w.brainstorm,
         firstPlan: this.firstPlan(w),
@@ -4890,8 +4895,10 @@ export class WorkflowEngine {
         ? await this.probe?.compareSubagentBaseline?.(folder, evidence.baseline).catch(() => null) ?? null
         : null
       : state.base ? await this.probe?.changedFiles?.(folder, state.base) ?? null : null;
-    const reported = d.subagentRuns === undefined ? undefined : subagentRunReportSchema.safeParse(d.subagentRuns);
-    const merged = reported?.success ? replaceSubagentRuns(state.runs, reported.data) : state.runs;
+    const reportSchema = exact ? subagentRunReportSchema : legacySubagentRunReportSchema;
+    const reported = d.subagentRuns === undefined ? undefined : reportSchema.safeParse(d.subagentRuns);
+    const previous = subagentRuns(state);
+    const merged = reported?.success ? replaceSubagentRuns(previous, reported.data) : previous;
     const root = (await this.probe?.identity?.(folder))?.root ?? folder;
     const documentFolder = evidence?.documentFolder ?? planDocumentFolder(w.id, { next: w.lastInstruction, handoff: "" });
     const docs = path.relative(root, path.resolve(root, documentFolder));
@@ -4899,8 +4906,14 @@ export class WorkflowEngine {
       runs: reported && !reported.success ? d.subagentRuns : merged.length || reported ? merged : undefined,
       changed, exact, allowed: docs && docs !== ".." && !docs.startsWith(".." + path.sep) && !path.isAbsolute(docs) ? [docs] : [] });
     if (reported?.success) {
-      const valid = subagentRunReportSchema.safeParse(merged.filter(run => plan.branches.some(branch => branch.id === run.branch)));
-      if (valid.success) state.runs = valid.data;
+      const valid = reportSchema.safeParse(merged.filter(run => plan.branches.some(branch => branch.id === run.branch)));
+      if (valid.success) {
+        const legacyCompatible = legacySubagentRunReportSchema.safeParse(valid.data).success;
+        // A truncated report could be mistaken for evidence. Store the entire report
+        // in one field and keep the old state readable by previous engines.
+        state.runs = legacyCompatible ? valid.data : [];
+        if (evidence) evidence.runs = legacyCompatible ? undefined : valid.data;
+      }
     }
     if (evidence) evidence.comparison = changed === null ? "unavailable" : undefined;
     if (changed === null) problems.push(exact
