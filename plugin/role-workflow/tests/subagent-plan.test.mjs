@@ -13,7 +13,7 @@ const plan = (branches, sharedFiles) => {
 };
 
 // AC2: one function judges the branches of a parallel plan.
-test('AC2 a plan with 2-6 branches, disjoint files and at most one predecessor is accepted', () => {
+test('AC2 a plan with 1-6 branches, disjoint files and at most one predecessor is accepted', () => {
   const p = plan([branch('A', ['src/a.ts']), branch('B', ['src/b']), branch('C', ['docs/c.md'], ['A'])], ['package.json']);
   assert.deepEqual(p.branches.map(b => b.id), ['A', 'B', 'C']);
   assert.deepEqual(p.sharedFiles, ['package.json']);
@@ -26,7 +26,7 @@ test('AC2 a plan with 2-6 branches, disjoint files and at most one predecessor i
 test('AC2 a missing or invalid branch list is refused with a reason that names the problem', () => {
   const cases = [
     [{}, /branches가 없습니다/],
-    [{ branches: [branch('A', ['a'])] }, /branches/],
+    [{ branches: [] }, /branches/],
     [{ branches: Array.from({ length: 7 }, (_, i) => branch(String.fromCharCode(65 + i), [`f${i}`])) }, /branches/],
     [{ branches: [branch('A', ['src']), branch('B', ['src/b.ts'])] }, /담당 파일 중복: B의 src\/b\.ts와 A의 src/],
     [{ branches: [branch('A', ['a.ts']), branch('B', ['a.ts'])] }, /담당 파일 중복/],
@@ -131,4 +131,21 @@ test('the ban on running other agents names only the other host-managed conversa
   const back = subagentReturn(['갈래 A를 하위 에이전트로 실행한 기록이 없습니다.']);
   assert.match(back, /- 갈래 A를 하위 에이전트로 실행한 기록이 없습니다\./);
   assert.match(back, /금지 대상이 아니라 의무다/);
+});
+
+test('parallel development aims at time: one branch is allowed rather than a forced split, and free branches start together', () => {
+  // Work that cannot be split without overlap stays one branch instead of being cut to fill a count.
+  const one = subagentPlanProblem({ branches: [branch('A', ['src'])] });
+  assert.ok('plan' in one);
+  const text = subagentAssignment(plan([branch('A', ['a']), branch('B', ['b']), branch('C', ['c'], ['A'])]), {}, 'claude');
+  assert.match(text, /선행 갈래가 없는 갈래들은 하위 에이전트를 한꺼번에 띄워 동시에 진행한다/);
+  assert.match(text, /하나씩 차례로 실행하지 않는다/);
+  for (const contract of [8, 10]) {
+    const block = automationBlock(true, contract);
+    assert.match(block, /겹치지 않는 부분을 하위 에이전트가 동시에 개발해 전체 걸리는 시간을 줄이는 것이다/);
+    assert.match(block, /나눈 탓에 겹치는 수정·통합·검토가 늘어 오히려 오래 걸리면 목적에 어긋나므로 나누지 않는다/);
+    assert.match(block, /얽힌 작업은 한 갈래로 묶는다/);
+    assert.match(block, /갈래는 1~6개/);
+  }
+  assert.doesNotMatch(automationBlock(true, 7), /하위 에이전트가 동시에 개발/);
 });

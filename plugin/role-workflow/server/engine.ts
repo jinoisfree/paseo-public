@@ -3401,7 +3401,7 @@ export class WorkflowEngine {
       const want = mode === "general" ? "general" : "federated";
       if ((w.mode as Workflow["mode"]) !== want) return { ok: false, detail: w.detail };
       const label = labels[mode];
-      const guide = mode === "parallel" ? " 첫 plan 상태 블록에 branches(갈래 2~6개, 담당 파일 겹침 없음)를 반드시 넣는다." : "";
+      const guide = mode === "parallel" ? " 첫 plan 상태 블록에 branches(갈래 1~6개, 담당 파일 겹침 없음)를 반드시 넣고, 최대한 동시에 진행되게 나누되 얽힌 작업은 한 갈래로 묶는다." : "";
       const snapshot = await this.port.inspect(w.plan.id).catch(() => null);
       if (snapshot && this.quiet(snapshot))
         await this.port

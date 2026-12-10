@@ -6,7 +6,8 @@ import { z } from "zod";
  * the models on the approval card, the executor reports what it ran, and the host compares that report with the
  * files that really changed. This module is the one judgement of each of those steps.
  */
-export const MIN_BRANCHES = 2;
+/** One branch is allowed: work that cannot be split without overlap is not split just to fill a count. */
+export const MIN_BRANCHES = 1;
 export const MAX_BRANCHES = 6;
 export const MAX_RUN_REPAIRS = 3;
 
@@ -176,6 +177,7 @@ export function subagentAssignment(plan: SubagentPlan, choices: Record<string, S
     "[병렬개발 · 하위 에이전트 배정]",
     `갈래마다 ${tool}로 하위 에이전트를 반드시 하나 이상 만들어 아래 모델·추론을 그대로 지정한다. 직접 구현으로 대신하지 않는다. 지정할 수 없으면 구현하지 말고 result로 차단을 보고한다.`,
     "이 하위 에이전트 생성은 자동화 규칙의 '호스트가 관리하는 다른 담당 대화를 직접 실행하지 않는다'는 금지에 해당하지 않는다. 그 금지는 계획·검증 담당 같은 다른 담당 대화에 대한 것이며, 갈래용 하위 에이전트는 이 대화 안에서 만드는 구현 수단이자 의무다.",
+    "선행 갈래가 없는 갈래들은 하위 에이전트를 한꺼번에 띄워 동시에 진행한다. 하나씩 차례로 실행하지 않는다. 선행 갈래가 있는 갈래는 그 선행이 끝나는 즉시 띄운다. 병렬개발의 목적은 동시에 진행해 전체 시간을 줄이는 것이다.",
     "하위 에이전트는 같은 작업 폴더에서 담당 파일만 고치며 커밋·푸시·수락 기준 수정을 하지 않는다. 전체 diff 확인·전체 검사·커밋은 구현 담당이 한다.",
     ...lines,
     plan.sharedFiles.length ? `구현 담당만 고치는 공유 파일: ${plan.sharedFiles.join(", ")}` : "",
