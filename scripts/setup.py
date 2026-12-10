@@ -500,34 +500,6 @@ class Airport:
         if busy:
             raise RuntimeError('진행 중인 작업이 있어 변경을 중단합니다: '+', '.join(map(str, busy)))
 
-    def prepare_parallel_rollback(self, dry_run=False):
-        if daemon_running(self.home):
-            raise RuntimeError('Paseo 데몬을 중지한 뒤 병렬개발 롤백 기록을 보존하세요.')
-        busy_workflows(self.home)
-        families = {}
-        folder = backup_folder(self.home, 'parallel-rollback')
-        # Contract 9 families live in their own vault; each is saved beside the layout it came from.
-        for vault in ('parallel-v2', 'parallel-v3'):
-            directory = self.directory/'role-workflow'/vault
-            for file in sorted(directory.glob('*.json')):
-                if not re.fullmatch(r'[a-zA-Z0-9_-]+', file.stem):
-                    raise ValueError('병렬 작업 가족 ID 형식이 올바르지 않습니다.')
-                if file.stem in families:
-                    raise ValueError('같은 병렬 작업 가족이 두 사물함에 있습니다.')
-                raw = file.read_bytes()
-                family = json.loads(raw)
-                if family.get('parent', {}).get('id') != file.stem:
-                    raise ValueError('병렬 작업 파일의 부모 ID가 다릅니다.')
-                families[file.stem] = hashlib.sha256(raw).hexdigest()
-                if not dry_run:
-                    atomic_bytes(folder/vault/file.name, raw)
-        marker = {'directory': str(folder), 'families': families}
-        if families and not dry_run:
-            atomic_json(folder/'manifest.json', marker)
-            self.record['parallelOfflineRollback'] = marker
-            atomic_json(self.record_file, self.record)
-        return {'dryRun': dry_run, **marker}
-
     def dependencies(self):
         lock = hashlib.sha256((ROOT/'package-lock.json').read_bytes()).hexdigest()
         if lock != self.record.get('dependenciesLock') or not (ROOT/'node_modules/.bin/tsx').exists():
@@ -780,18 +752,6 @@ class Airport:
             else:
                 file.unlink()
         account = read_paseo(self.home)
-        # The previous updater launches this refresh with its own config. Publish a pointer
-        # before reload so an already-running daemon can read that same update receipt.
-        update_file = auto_update_data(self.config)/'state.json'
-        update = read_json(update_file)
-        if (update.get('result') == 'applying' and
-                update.get('targetCommit') == version(['git', 'rev-parse', 'HEAD'], self.home, raw=True)):
-            self.record['parallelUpdateReceipt'] = {
-                **{key: update[key] for key in ('previousCommit', 'targetCommit', 'logDirectory')},
-                'stateFile': str(update_file.resolve()),
-            }
-        else:
-            self.record.pop('parallelUpdateReceipt', None)
         atomic_json(self.record_file, self.record)
         fully_active = True
         ids = self.expected()[2]
@@ -1096,7 +1056,7 @@ def verify_registration(paseo, home, after='install', plugin_id='role-workflow')
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['install', 'refresh', 'check', 'doctor', 'uninstall', 'enable', 'disable', 'archive', 'prepare-parallel-rollback'])
+    parser.add_argument('action', choices=['install', 'refresh', 'check', 'doctor', 'uninstall', 'enable', 'disable', 'archive'])
     parser.add_argument('module', nargs='?')
     parser.add_argument('--variant', choices=['A', 'B'])
     parser.add_argument('--dry-run', action='store_true')
@@ -1138,11 +1098,6 @@ def main(argv=None):
     if args.action == 'archive':
         result = airport.set_archive(args.root, args.days, args.dry_run)
         print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0
-    if args.action == 'prepare-parallel-rollback':
-        if os.geteuid() == 0 and not args.dry_run:
-            raise RuntimeError('sudo 없이 실행하세요.')
-        print(json.dumps(airport.prepare_parallel_rollback(args.dry_run), ensure_ascii=False, indent=2))
         return 0
     if args.action in ('enable', 'disable'):
         if not args.dry_run and os.geteuid() == 0:

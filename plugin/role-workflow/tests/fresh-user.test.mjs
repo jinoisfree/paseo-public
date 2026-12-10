@@ -268,10 +268,10 @@ test("the selected replacement conversation receives general rules without askin
 });
 
 for (const provider of ["claude", "codex"])
-  test(`fresh ${provider} federation enrollment uses contract 9 and exactly one verdict instruction`, async (t) => {
+  test(`fresh ${provider} federation enrollment uses contract 10 and exactly one verdict instruction`, async (t) => {
     const f = await freshUser(t);
     const result = await f.enroll(provider);
-    assert.equal(result.state.contract, 9);
+    assert.equal(result.state.contract, 10);
     assert.equal(result.state.mode, "federated");
     assert.equal(result.state.completeRepairs, 0);
     assert.equal(
@@ -280,31 +280,33 @@ for (const provider of ["claude", "codex"])
     );
   });
 
-test("fresh saved general enrollment uses contract9 standalone behavior",async t=>{
+test("fresh saved general enrollment uses contract10 standalone behavior",async t=>{
  const f=await freshUser(t,{general:true});const result=await f.enroll("claude");
- assert.equal(result.state.contract,9);assert.equal(result.state.mode,"general");assert.equal(result.state.execute,null);
+ assert.equal(result.state.contract,10);assert.equal(result.state.mode,"general");assert.equal(result.state.execute,null);
  assert.doesNotMatch(result.prompt,/<paseo-automation-v1>/);
 });
 test("fresh ask-mode general choice retains contract7 without role separation",async t=>{
  const f=await freshUser(t);const result=await f.enroll("codex","일반개발");
- assert.equal(result.state.mode,"general");assert.equal(result.state.contract,9);assert.equal(result.state.execute,null);
+ assert.equal(result.state.mode,"general");assert.equal(result.state.contract,10);assert.equal(result.state.execute,null);
 });
 
-// Contract 9 ends a brainstorm with the two finished plans, so the end screen asks no verification question (A1);
-// the choice is made on the settings screen. Contracts 7 and 8 keep asking, which parallel-mode.test.mjs covers.
-for (const provider of ["claude", "codex"]) test(`C7-LIVE AC-1: fresh ${provider} creation ends a brainstorm with plans, not with the plan review question`, async t => {
+// Contract 10 ends a brainstorm with one question-tool call: the four ways forward and the plan review question.
+// The contract 9 two-plan screen (designPlans) is gone, and parallel development means sub-agents in one executor.
+for (const provider of ["claude", "codex"]) test(`C10 AC9: fresh ${provider} creation ends a brainstorm with the four choices and the plan review question`, async t => {
  const f=await freshUser(t), result=await f.enroll(provider);
- assert.doesNotMatch(result.prompt,/계획 검증을 켤까요\?/);
- assert.match(result.prompt,/designPlans/);
- assert.equal(result.state.contract,9);
+ assert.match(result.prompt,/정확히 일반개발, 연합개발, 병렬개발, 개발 안 함/);
+ assert.match(result.prompt,/계획 검증을 켤까요\?/);
+ assert.doesNotMatch(result.prompt,/designPlans/);
+ assert.match(result.prompt,/하위 에이전트/);
+ assert.equal(result.state.contract,10);
 });
 
 // N-1: verify the real creation hook, separately from explicit-version engine fixtures.
-test("N-1: new federation and general registrations receive contract7 with unchanged standalone behavior",async t=>{
+test("N-1: new federation and general registrations receive the current contract with unchanged standalone behavior",async t=>{
  const {capabilities}=await import('../shared/capabilities.ts');
  for(const general of [false,true]){
   const f=await freshUser(t,{general});const result=await f.enroll('claude');
-  assert.equal(result.state.contract,9);assert.equal(result.state.execute,null);
+  assert.equal(result.state.contract,10);assert.equal(result.state.execute,null);
   assert.equal(capabilities(result.state).planReview,!general);
   assert.equal(capabilities(result.state).standalone,general);
   if(general)assert.doesNotMatch(result.prompt,/<paseo-automation-v1>/);

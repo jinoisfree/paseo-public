@@ -18,7 +18,9 @@ async function setup(t,{overlap=false,fail=false}={}) {
  if(overlap){const other={...f.agents.get('A'),id:'B',workspaceId:'other-ws'};f.agents.set('B',other);await f.engine.enroll(other,other.config,{},'general',true,6);}
  return Object.assign(f,{cards,trees});
 }
-const automatic=(placement='worktree',review={enabled:false})=>({...choice,review,placement});
+// The single '검증 통과 시 구현 시작' press: review, executor and placement are saved together only with `start: true`
+// (a call without `start` now just stores the executor draft and tries a manual approval).
+const automatic=(placement='worktree',review={enabled:false})=>({...choice,review,placement,start:true});
 
 test("AC-7'(g): direct federation posts exactly one early card before any plan, including after restart",async t=>{
  const f=await fixture(t,{mode:'undecided',contract:7});
@@ -81,9 +83,10 @@ test('contract6 ignores combined setup and reserved placement input',async t=>{
 });
 
 test('invalid combined reviewer choice preserves the previously saved reservation',async t=>{
+ // The second press is the same start button (`start: true`); its unknown reviewer model must be refused before anything is stored.
  const f=await setup(t);await f.engine.selectExecutor(f.id,automatic());
  f.port.models=async()=>[{id:'builder',label:'Builder',thinkingOptions:[{id:'high',label:'High'},{id:'low',label:'Low'}]}];
- await assert.rejects(f.engine.selectExecutor(f.id,{...choice,thinking:'low',review:{enabled:true,provider:'codex',model:'missing',thinking:'high'},placement:'wait'}));
+ await assert.rejects(f.engine.selectExecutor(f.id,{...choice,thinking:'low',review:{enabled:true,provider:'codex',model:'missing',thinking:'high'},placement:'wait',start:true}));
  const w=await f.live();assert.equal(w.selectionDraft.thinking,'high');assert.equal(w.reservedPlacement,'worktree');assert.equal(w.implementationReserved,true);
 });
 

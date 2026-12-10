@@ -399,7 +399,7 @@ export class FollowUpReview {
     const pending = f.pending!;
     f.pending = null;
     let d: Decision;
-    try { d = parseDecision(text, !!w.parallel?.enabled); } catch (error) {
+    try { d = parseDecision(text); } catch (error) {
       if (pending.purpose === "notice") return;
       this.repeat(w, f, pending, "format", `계획 담당 응답의 상태 블록을 읽지 못했습니다: ${error instanceof Error ? error.message : String(error)}.`);
       return;

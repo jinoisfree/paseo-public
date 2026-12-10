@@ -49,7 +49,7 @@ export class PlanReviewGate {
   /** The one entry for a planner's follow-up request after the first delivery; false when the plan is not one. */
   holdFollowUp(w: Workflow, inbox: Inbox, d: Decision) {
     if (!capabilities(w).followUpReview) return Promise.resolve(false);
-    return this.followUps.hold(w, d, inbox, !!(w.execute || w.lastInstruction || w.parallel?.execution));
+    return this.followUps.hold(w, d, inbox, !!(w.execute || w.lastInstruction));
   }
   followUpEnded(...args: Parameters<FollowUpReview["ended"]>) { return this.followUps.ended(...args); }
   followUpStep(w: Workflow) { return capabilities(w).followUpReview ? this.followUps.step(w) : Promise.resolve(); }
@@ -123,7 +123,7 @@ export class PlanReviewGate {
       return;
     }
     if (["reviewing", "revising"].includes(review.stage)) throw new Error("검증 응답 중에는 담당을 변경할 수 없습니다.");
-    if (review.round >= review.maxRounds && !w.parallel?.approval)
+    if (review.round >= review.maxRounds)
       throw new Error("검증 횟수를 다 썼습니다. 더 받으려면 '검증 1회 더'를 누르세요.");
     const draft = structuredClone(w.reviewSelection);
     draft.enabled = true;
@@ -132,13 +132,6 @@ export class PlanReviewGate {
       provider => this.host.port().models!(provider, w.cwd));
     await this.validate(w, draft);
     w.reviewSelection = draft;
-    if (w.parallel?.approval && review.round >= review.maxRounds) {
-      review.stage = "limit";
-      review.hash = w.parallel.approval.planVersion;
-      this.restore(w);
-      this.host.touch(w, "검증 한도에 도달했습니다. 이 계획을 다시 검증하려면 ‘검증 1회 더’를 누르세요.");
-      return;
-    }
     if (w.heldApproval && w.reviewPlan) await this.start(w);
   }
   restore(w: Workflow) {
@@ -175,7 +168,7 @@ export class PlanReviewGate {
     review.stage = "reviewing"; review.round++; review.hash = hold.decisionHash; review.error = "";
     w.status = "active"; w.asker = null; w.inbox = null;
     const plan = w.reviewPlan.text;
-    this.host.queue(w, "reviewer", `첫 계획을 읽기 전용으로 검증하세요. 파일·커밋·푸시 금지.\n회차: ${review.round}/${review.maxRounds}\nplanHash: ${review.hash}\n${w.parallel?.planVersion ? "planVersion: " + w.parallel.planVersion + "\n" : ""}작업 문서: ${path.dirname(review.path)}\n${review.round > 1 ? `이전 회차 기록: ${review.path}\n` : ""}보관 계획 전문(summary·handoff·next 포함):\n${plan}\n판정: status=result, planReview={planHash,verdict:APPROVED|BLOCKED,findings:[{id,severity:차단|권고,text,evidence}]}. 차단 지적이 있으면 BLOCKED. 파일은 쓰지 말고 근거를 응답으로만 반환하세요.`, "plan");
+    this.host.queue(w, "reviewer", `첫 계획을 읽기 전용으로 검증하세요. 파일·커밋·푸시 금지.\n회차: ${review.round}/${review.maxRounds}\nplanHash: ${review.hash}\n작업 문서: ${path.dirname(review.path)}\n${review.round > 1 ? `이전 회차 기록: ${review.path}\n` : ""}보관 계획 전문(summary·handoff·next 포함):\n${plan}\n판정: status=result, planReview={planHash,verdict:APPROVED|BLOCKED,findings:[{id,severity:차단|권고,text,evidence}]}. 차단 지적이 있으면 BLOCKED. 파일은 쓰지 말고 근거를 응답으로만 반환하세요.`, "plan");
     this.host.touch(w, `계획 검증 중 (${review.round}/${review.maxRounds})`);
   }
   async hold(w: Workflow, inbox: Inbox, d: Decision): Promise<boolean> {
@@ -203,10 +196,6 @@ export class PlanReviewGate {
   async receive(w: Workflow, role: Role, d: Decision): Promise<boolean> {
     if (!capabilities(w).planReview) return false;
     const review = w.planReview;
-    // After the user withdrew the start, an answer to the earlier request has nothing left to start.
-    if (role === "reviewer" && w.parallel?.enabled && !w.parallel.approval && !w.parallel.execution && w.parallel.delegation?.state === "expired") {
-      this.restore(w); return true;
-    }
     if (role === "reviewer") {
       if (!w.reviewSelection.enabled || review.stage === "done") { review.stage = "off"; this.restore(w); return true; }
       if (d.status === "input") return false;
@@ -224,7 +213,7 @@ export class PlanReviewGate {
       if (review.verdict?.verdict === "APPROVED") {
         review.stage = "passed"; review.hash = w.heldApproval!.decisionHash;
         this.restore(w);
-        this.host.touch(w, w.parallel?.approval ? `계획 검증 통과 (${review.round}회). 예약한 배정으로 시작합니다.`
+        this.host.touch(w, w.implementationReserved ? `계획 검증 통과 (${review.round}회). 예약한 구현 담당으로 시작합니다.`
           : `계획 검증 통과 (${review.round}회). 현재 계획을 승인하면 구현합니다.`);
         await this.host.startReserved(w);
       } else { w.status = "needs_input"; w.asker = "plan"; }

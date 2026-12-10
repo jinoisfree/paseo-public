@@ -46,6 +46,11 @@ export interface RepoProbe {
   cleanupHazards?(cwd: string, integrated: string): Promise<string[] | null>;
   /** Moves the checked-out branch to `commit` only as a fast-forward. Never merges or resets. */
   fastForward?(cwd: string, commit: string): Promise<{ ok: boolean; detail: string }>;
+  /**
+   * Every file changed since `base` (commits, staged, unstaged and untracked), relative to the repository top.
+   * null when Git cannot tell; read-only.
+   */
+  changedFiles?(cwd: string, base: string): Promise<string[] | null>;
 }
 
 export interface RepoIdentity {
@@ -219,6 +224,20 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
   const noChanges =
     "실행 전과 비교해 달라진 파일이 감지되지 않았다. 보고된 변경이 실제로 있는지 확인할 것.";
   return {
+    async changedFiles(cwd, base) {
+      try {
+        const root = (await run(cwd, ["rev-parse", "--show-toplevel"])).trim();
+        const lines = (text: string) => text.split("\n").map(line => line.trim()).filter(Boolean);
+        const [committed, worktree, untracked] = await Promise.all([
+          run(root, ["diff", "--name-only", "--no-renames", `${base}..HEAD`]),
+          run(root, ["diff", "--name-only", "--no-renames", "HEAD"]),
+          run(root, ["ls-files", "--others", "--exclude-standard"]),
+        ]);
+        return [...new Set([...lines(committed), ...lines(worktree), ...lines(untracked)])].sort();
+      } catch {
+        return null;
+      }
+    },
     async identity(cwd) {
       try {
         const [root, head, branch, common] = await Promise.all([

@@ -1,7 +1,7 @@
 import { reviewProgress } from "../shared/plan-review";
 import { selectionStageLabel } from "../shared/executor-selection";
 import { picksExecutor } from "../shared/executor-picker";
-import { BranchRows, ExecutorPicker } from "./executor-picker";
+import { ExecutorPicker } from "./executor-picker";
 import { FollowUpCard } from "./follow-up-card";
 import { generalAgentLabel } from "../shared/general-agent";
 import { capabilities } from "../shared/capabilities";
@@ -26,7 +26,7 @@ import {
 import { useControlFeedback } from "./control-feedback";
 import { resumeResult } from "../shared/resume";
 import { ArchivePanel } from "./archive-panel";
-import { ManagedPushPanel, PushBlockNotice, useManagedPushFocus } from "./managed-push-panel";
+import { ManagedPushPanel, useManagedPushFocus } from "./managed-push-panel";
 import { executorDefaults, type WorkflowProvider } from "../shared/assignment";
 import { selectedModel, selectExecutorModel } from "../shared/model-selection";
 import {
@@ -745,14 +745,12 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>
           <Text style={s.text}>{w.detail}</Text>
-          {!!w.branches?.length && <BranchRows workflow={w} theme={theme} onChanged={() => void load()}
-            openAgent={navigation && (agentId => navigation.openAgent({agentId}))} />}
-          {!!w.parallel?.execution?.cleanupWarning && w.detail !== w.parallel.execution.cleanupWarning && <Text style={s.text}>{w.parallel.execution.cleanupWarning}</Text>}
+          {w.retired && <Text style={s.muted} testID={`retired-${w.id}`}>지원 종료(읽기 전용): 예전 병렬개발 작업입니다. 기록과 worktree·브랜치는 그대로 보존하며 이어서 진행할 수 없습니다.</Text>}
           {capabilities(w).standalone && <Text style={s.muted}>최초 대화에서 직접 구현 · 자체 점검</Text>}
           {w.selection && capabilities(w).executorSelection && (
             <Text style={s.muted}>구현 선택: {selectionStageLabel[w.selection.stage ?? "provider"]} {w.selection.error}</Text>
           )}
-          {!w.branches?.length && picksExecutor(w) && <ExecutorPicker key={`${w.id}:${w.heldApproval?.id ?? 0}`} workflow={w} theme={theme} onChanged={() => void load()}
+          {!w.retired && picksExecutor(w) && <ExecutorPicker key={`${w.id}:${w.heldApproval?.id ?? 0}`} workflow={w} theme={theme} onChanged={() => void load()}
             openAgent={navigation && (agentId => navigation.openAgent({agentId}))} />}
           {w.planConflict && w.planConflict.stage !== "resolved" && (
             <Text style={s.text}>적용 보류 계획: {w.planConflict.next}{"\n"}{w.planConflict.reason}{w.planConflict.rejected ? `\n${w.planConflict.rejected.reason}` : ""}</Text>
@@ -764,8 +762,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           {w.planCompressionReason && <Text style={s.muted}>최근 압축 판정: {w.planCompressionReason}</Text>}
           {w.executeCompressionReason && <Text style={s.muted}>실행 대화 최근 압축 판정: {w.executeCompressionReason}</Text>}
           {repositoryPanel(w)}
-          {(!w.parallel?.enabled || !!w.parallel.execution?.approvedTarget) && <ManagedPushPanel workflow={w} refresh={load} styles={s} />}
-          <PushBlockNotice workflow={w} styles={s} />
+          {!w.retired && <ManagedPushPanel workflow={w} refresh={load} styles={s} />}
           {(w.automatic || w.mode === "federated") && (
             <Text style={s.muted}>
               반복 {w.cycles}회 · 자동 지시 {w.turns}회 · 압축 계획 {w.planCompactions}회 / 실행{" "}

@@ -1,8 +1,6 @@
-import { branchViewSchema, parallelChoiceSchema, parallelStateSchema } from "./parallel-plan";
+import { subagentChoiceSchema, subagentPlanSchema, subagentRunSchema } from "./subagent-plan";
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
 import { followUpViewSchema } from "./follow-up";
-import { designPlansViewSchema } from "./design-plans";
-import { outcomeSchema } from "./parallel-outcome";
 import { executorSelectionSchema } from "./executor-selection";
 import { planConflictSchema } from "./plan-disposition";
 import { generalAgentSchema } from "./general-agent";
@@ -95,17 +93,23 @@ export const archiveFinished = defineRpc({
   }),
 });
 export const workflowViewSchema = z.object({
-  branches: z.array(branchViewSchema).optional(),
-  /** Contract 9 parallel tasks: what the task has come to, read by every card, notification and the push approval. */
-  outcome: outcomeSchema.optional(),
-  parallel: parallelStateSchema.nullable().optional(),
+  /** A contract 8·9 parallel task: kept as it was, never driven again, shown read-only. */
+  retired: z.boolean().default(false),
+  /** Contract 10 parallel development: the branches, the user's model per branch and the host's last comparison. */
+  subagents: z.object({
+    plan: subagentPlanSchema.nullable(),
+    choices: z.record(z.string(), subagentChoiceSchema),
+    runs: z.array(subagentRunSchema),
+    issue: z.string(),
+  }).nullable().default(null),
+  /** Why '검증 통과 시 구현 시작' cannot run now, from the server's one judgement; empty when only the user's picks are missing. */
+  startWait: z.array(z.string()).default([]),
   contract: z.number().int().default(1),
   selection: executorSelectionSchema.nullable().default(null),
   heldPlan: z.boolean().default(false),
   reviewSelection: reviewSelectionSchema.optional(),
   planReview: planReviewSchema.optional(),
   followUp: followUpViewSchema.nullable().default(null),
-  designPlans: designPlansViewSchema.nullable().default(null),
   implementationReserved: z.boolean().default(false),
   reservedPlacement: z.enum(["worktree", "wait"]).nullable().default(null),
   reviewerAgentId: z.string().nullable().default(null),
@@ -197,8 +201,7 @@ export const setRepositories = defineRpc({
 export const selectMode = defineRpc({
   name: "workflow.select-mode",
   input: z.object({
-    id: z.string(), mode: z.enum(["brainstorm", "general", "federated", "parallel", "single", "discuss"]),
-    recovery: z.enum(["retry", "check"]).optional(),
+    id: z.string(), mode: z.enum(["brainstorm", "general", "federated", "parallel"]),
   }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
@@ -210,24 +213,6 @@ export const selectPlacement = defineRpc({
 const reviewChoiceSchema = z.object({
   enabled: z.boolean(), provider: z.enum(["codex", "claude"]).optional(),
   model: z.string().optional(), thinking: z.string().optional(),
-});
-export const selectParallel = defineRpc({
-  name: "workflow.select-parallel",
-  input: parallelChoiceSchema,
-  output: z.object({ok:z.boolean(), detail:z.string()}),
-});
-export const recoverParallel = defineRpc({
-  name: "workflow.recover-parallel",
-  input: z.object({
-    id: z.string(), holdId: z.number().int().positive().optional(),
-    action: z.enum(["basis", "replan", "revise", "candidates", "follow", "confirm", "cancel"]),
-    folder: z.string().optional(), head: z.string().optional(), branchId: z.string().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(), detail: z.string(),
-    candidates: z.array(z.object({ root: z.string(), head: z.string(), branch: z.string(), includes: z.boolean(), reason: z.string() })).optional(),
-    agentId: z.string().optional(),
-  }),
 });
 export const followUpAction = defineRpc({
   name: "workflow.follow-up-action",
@@ -244,13 +229,16 @@ export const selectExecutor = defineRpc({
     id: z.string(),
     holdId: z.number().int().positive().optional(),
     unverified: z.boolean().optional(),
-    reserve: z.boolean().optional(),
+    /** '검증 통과 시 구현 시작': save the whole card and start now, or as soon as the plan passes its review. */
+    start: z.boolean().optional(),
     review: reviewChoiceSchema.optional(),
     placement: z.enum(["worktree", "wait"]).nullable().optional(),
     provider: z.enum(["codex", "claude"]),
     model: z.string().trim().min(1).max(120),
     // An empty value is only valid for a model without thinking options.
     thinking: z.string().trim().max(40).default(""),
+    /** Contract 10 parallel development: the model and reasoning of each branch's sub-agent, within the executor's product. */
+    subagents: z.record(z.string(), subagentChoiceSchema).optional(),
   }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });

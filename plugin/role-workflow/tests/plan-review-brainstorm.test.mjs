@@ -27,8 +27,9 @@ test('AC-22: finish enables review, posts one early card, saves drafts, then rev
  assert.equal(w.mode,'federated');assert.equal(w.reviewSelection.enabled,true);assert.equal(w.heldApproval,null);
  assert.equal(f.pickers.length,1);assert.equal(f.pickers[0][2].id,0);
  assert.equal((await f.engine.selectPlanReview(f.id,{...choice,enabled:true})).ok,true);
- assert.equal((await f.engine.selectExecutor(f.id,choice)).ok,true);w=await f.live();
- assert.equal(w.selectionDraft.stage,'ready');assert.equal(w.reviewSelection.stage,'ready');assert.equal(f.created.length,0);
+ // The early card's only button is '검증 통과 시 구현 시작' (`start: true`); before any plan it saves the drafts and only reserves.
+ assert.equal((await f.engine.selectExecutor(f.id,{...choice,start:true})).ok,true);w=await f.live();
+ assert.equal(w.implementationReserved,true);assert.equal(w.selectionDraft.stage,'ready');assert.equal(w.reviewSelection.stage,'ready');assert.equal(f.created.length,0);
  await f.say("", "note");await f.engine.tick();
  await f.restart();await f.engine.tick();await f.settle();assert.equal(f.pickers.length,1);
  assert.equal(f.created.length,0);assert.equal(f.sent.length,0);

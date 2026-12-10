@@ -59,50 +59,7 @@ export async function general(t, { contract = 9, maxRounds, review = true, runni
   return f;
 }
 
-import { mkdir as mkdirp } from 'node:fs/promises';
-import { execFileSync } from 'node:child_process';
-import { createRepoProbe } from '../server/git.ts';
 
-/** A contract 9 parallel family (branches A and B) whose first plan review passed and whose branches run. */
-export async function family(t, { contract = 9, review = true, Engine } = {}) {
-  const f = await fixture(t, { contract, mode: 'undecided', probe: createRepoProbe(), ...(Engine ? { Engine } : {}) });
-  const repository = path.join(f.dir, 'repository');
-  await mkdirp(repository);
-  const git = (cwd, args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  git(repository, ['init', '-b', 'main']);
-  git(repository, ['config', 'user.name', 'Fixture']);
-  git(repository, ['config', 'user.email', 'fixture@example.invalid']);
-  git(repository, ['commit', '--allow-empty', '-m', 'base']);
-  (await f.live()).cwd = repository;
-  f.agents.get('A').cwd = repository;
-  f.port.reviewerModes = async () => ({ enabled: true, modes: ['auto'] });
-  const branches = ['A', 'B'].map(id => ({ id, title: id, files: [`${id}.txt`], dependsOn: [], difficulty: '보통' }));
-  const base = git(repository, ['rev-parse', 'HEAD']);
-  await f.say('병렬개발', 'plan', { requiredBaseCommit: base, branches, recommendedBranches: 2, requiredChecks: [{ id: 'unit', command: 'npm test' }] });
-  const parent = await f.live();
-  const start = {
-    id: f.id, holdId: parent.heldApproval.id, requiredBaseCommit: parent.parallel.plan.requiredBaseCommit,
-    candidate: parent.parallel.displayCandidate, planVersion: parent.parallel.planVersion, count: 2,
-    selections: Object.fromEntries(branches.map(b => [b.id, choice])), common: true, start: true, review: review ? { enabled: true, ...choice } : { enabled: false },
-  };
-  const started = await f.engine.selectParallel(start);
-  if (!started.ok) throw new Error(started.detail);
-  const finish = async (agent, status, extra = {}) => {
-    const w = (await f.engine.db()).workflows.find(row => row.plan?.id === agent || row.execute?.id === agent || row.reviewer?.id === agent);
-    const key = `family-${f.sent.length}-${Math.random()}`, text = block(status, extra), receipt = w.pending?.id;
-    f.agents.get(agent).status = 'idle';
-    f.histories.set(agent, { text, key, failed: null, messageIds: receipt ? [receipt] : [], evidence: undefined });
-    await f.engine.ended(agent, key, text, null, '', false, '', false, receipt ? [receipt] : []);
-    await f.settle();
-  };
-  if (review) {
-    const reviewer = (await f.live()).reviewer.id;
-    await finish(reviewer, 'result', { planReview: { verdict: 'APPROVED', planHash: parent.parallel.planVersion, findings: [] } });
-    await finish('A', 'note');
-  }
-  const children = async () => Object.fromEntries((await f.engine.db()).workflows.filter(row => row.parentId === parent.id).map(row => [row.branchId, row]));
-  return { f, parent, base, children, finish, git, repository, branches };
-}
 
 import { readFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
@@ -110,8 +67,7 @@ import { createHash } from 'node:crypto';
 export const sha256 = value => createHash('sha256').update(value).digest('hex');
 
 /**
- * One scenario world per entry path: a general (federated) job, or a parallel parent whose branch A is the
- * follow-up target. The assertions in the acceptance tests read only what the fake conversations received.
+ * One scenario world: a general (federated) job whose executor is the follow-up target. The assertions in the acceptance tests read only what the fake conversations received.
  */
 export async function world(kind, t, options = {}) {
   if (kind === 'general') {
@@ -121,17 +77,7 @@ export async function world(kind, t, options = {}) {
       finishBusy: async () => { await answerMain(f, 'execute', 'result', { summary: '두 번째 구현 완료' }); await answerMain(f, 'plan', 'plan', { next: '작업 ID: x\n두 번째 구현' }); },
     });
   }
-  const fam = await family(t, options);
-  const kids = await fam.children();
-  const { f } = fam;
-  const a = kids.A.execute.id, b = kids.B.execute.id;
-  const out = base(kind, f, { target: a, others: [b], extra: { branch: 'A' }, planner: 'A', fam,
-    finishBusy: async () => { await fam.finish(a, 'result'); await answerMain(f, 'plan', 'plan', { branch: 'A', next: '원래 지시' }); },
-  });
-  // The planner's review of branch A's first result is the turn that carries the request.
-  if (!options.running) await fam.finish(a, 'result');
-  if (options.maxRounds) (await f.live()).planReview.maxRounds = options.maxRounds;
-  return out;
+  throw new Error(`unknown world ${kind}`);
 }
 function base(kind, f, fields) {
   const self = {

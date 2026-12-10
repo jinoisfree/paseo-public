@@ -17,13 +17,17 @@ async function reply(f,role,status,extra={}){
  f.agents.get(agent).status='idle';f.histories.set(agent,{text,key,failed:null,messageIds:[id]});
  await f.engine.ended(agent,key,text,null,'',false,'',false,[id]);await f.settle();
 }
-const combined=(enabled,placement='worktree',holdId=1)=>({...choice,holdId,review:enabled?{...choice,enabled:true}:{enabled:false},placement});
+// The single '검증 통과 시 구현 시작' press on a held plan: review, executor and placement travel together with `start: true`.
+const combined=(enabled,placement='worktree',holdId=1)=>({...choice,holdId,review:enabled?{...choice,enabled:true}:{enabled:false},placement,start:true});
 for(const enabled of [false,true])test(`AC-P3 held plan combined setup review=${enabled} dispatches once through reserved worktree`,async t=>{
  const f=await setup(t);assert.equal((await f.live()).planReview.stage,'waiting_choice');
  assert.equal((await f.engine.selectExecutor(f.id,combined(enabled))).ok,true);await f.settle();
  if(enabled){
   assert.deepEqual(f.created.map(c=>c.role),['reviewer']);assert.equal((await f.live()).approvedHold,0);
-  const during=await f.engine.selectExecutor(f.id,combined(enabled));assert.equal(during.ok,false);
+  // New contract: a press while the review runs is no longer refused. The review choice is ignored (no second reviewer)
+  // and the press only keeps the reservation, which still waits for the pass before any executor starts.
+  const during=await f.engine.selectExecutor(f.id,combined(enabled));assert.equal(during.ok,true,during.detail);
+  assert.deepEqual(f.created.map(c=>c.role),['reviewer']);assert.equal((await f.live()).approvedHold,0);assert.equal((await f.live()).implementationReserved,true);
   await reply(f,'reviewer','result',{planReview:{planHash:(await f.live()).heldApproval.decisionHash,verdict:'APPROVED',findings:[]}});
   assert.equal(f.trees.length,0);await f.restart();await reply(f,'plan','note');
  }

@@ -28,7 +28,7 @@ import {
   configure,
   forgetProject,
   control,
-  selectExecutor, selectParallel, recoverParallel, followUpAction,
+  selectExecutor, followUpAction,
   cancelImplementationReservation,
   selectPlanReview,
   reviewOptions,
@@ -48,7 +48,6 @@ import { createNotifier } from "./server/notify";
 import { preparePush, executePush, recheckPush } from "./shared/managed-push";
 import { folderList } from "./shared/folders";
 import { listFolders } from "./server/folders";
-import { ParallelUpdate } from "./server/parallel-update";
 
 export default function contribute(server: PluginServerContext) {
   let api: OperationalApi | null = null;
@@ -74,7 +73,6 @@ export default function contribute(server: PluginServerContext) {
     undefined,
     access.createLifecycle(),
     new OwnerPolicyStore(ownerPolicyPath(), legacyPublicConfigs()),
-    new ParallelUpdate(home),
   );
   interface Seed {
     firstPrompt?: string;
@@ -428,13 +426,11 @@ export default function contribute(server: PluginServerContext) {
   });
   server.handle(selectMode, async (input, context) => {
     attach(context.paseo);
-    return engine.selectMode(input.id, input.mode, input.recovery);
+    return engine.selectMode(input.id, input.mode);
   });
   server.handle(reviewOptions, async (input, context) => { attach(context.paseo); return engine.reviewOptions(input.id); });
   server.handle(selectPlanReview, async (input, context) => { attach(context.paseo); return engine.selectPlanReview(input.id, input); });
-  server.handle(selectParallel, async (input, context) => { attach(context.paseo); return engine.selectParallel(input); });
   server.handle(followUpAction, async (input, context) => { attach(context.paseo); return engine.followUpAction(input); });
-  server.handle(recoverParallel, async (input, context) => { attach(context.paseo); return engine.recoverParallel(input); });
   server.handle(selectExecutor, async (input, context) => {
     attach(context.paseo);
     return engine.selectExecutor(input.id, input);

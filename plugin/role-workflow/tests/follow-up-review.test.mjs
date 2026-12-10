@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { writeFile, readFile } from 'node:fs/promises';
 import { world, answerMain, answerFollow, document, verdict, received, containing, sha256, choice, general } from './follow-up-fixture.mjs';
 
-const KINDS = ['general', 'parallel'];
+// Contract 8·9 parallel parents are retired; the follow-up review runs on the federated job only.
+const KINDS = ['general'];
 
 for (const kind of KINDS) {
   test(`AT6-01 [${kind}] B blocked, C approved: reviewer sees B and C once, executor only C`, async t => {
@@ -382,18 +383,6 @@ for (const kind of KINDS) for (const name of Object.keys(scopeCases)) {
     assert.equal(received(f, reviewer).length, reviewerAfter);
   });
 }
-test('AT6-11(e) a parallel branch Git basis or branch set outside the approved plan stops before delivery', async t => {
-  for (const extras of [{ requiredBaseCommit: '0'.repeat(40) }, { branches: [{ id: 'A', title: 'A', files: ['A.txt'], dependsOn: [], difficulty: '보통' }, { id: 'B', title: 'B', files: ['B.txt'], dependsOn: [], difficulty: '보통' }, { id: 'C', title: 'C', files: ['C.txt'], dependsOn: [], difficulty: '보통' }] }]) {
-    const x = await world('parallel', t), { f, target } = x;
-    const doc = await document(f, 'b.md', 'b-본문');
-    const before = received(f, target).length;
-    await x.submit([doc], 'B 지시', 'within', extras);
-    await x.verdictFor(false); await x.record(); await f.engine.tick();
-    assert.equal((await x.follow()).stage, 'scope');
-    assert.equal(received(f, target).length, before);
-  }
-});
-
 const D1 = 'D1-원문: 첫 번째 문서 내용입니다.\n둘째 줄 ✓', D2 = 'D2-원문: 교체된 두 번째 문서입니다.\n둘째 줄 ✗';
 const COPY = /\n고정 사본: (.+)\n문서 지문: ([a-f0-9]{64})\n/;
 /** The message and the fixed-copy file it points at must both equal the fixture bytes. */

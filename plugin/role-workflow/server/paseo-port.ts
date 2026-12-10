@@ -585,7 +585,7 @@ export function createPort(
       const agent = await workspace.agents.create({
         agentId: member.id,
         idempotencyKey: `role-workflow-agent:${member.id}`,
-        title: beside ? `${TAB_NAMES[base] ?? base} ${role === "reviewer" ? "계획 검증" : w.branchId ? "실행 " + w.branchId : "실행"}` : title,
+        title: beside ? `${TAB_NAMES[base] ?? base} ${role === "reviewer" ? "계획 검증" : "실행"}` : title,
         config: member.config,
         env: { ...member.env, PASEO_ROLE_WORKFLOW_MANAGED: "1", PASEO_ROLE_WORKFLOW_ROLE: role },
         labels: {

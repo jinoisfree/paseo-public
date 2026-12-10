@@ -7,8 +7,7 @@ export const transformWorkflowReport: PluginTimelineTransformerContribution<"ass
   ({ item, phase }) => {
     if (phase !== "complete" || !item.text.includes("<paseo-workflow>")) return;
     try {
-      // Rendering accepts branch metadata. WorkflowEngine still selects the execution contract.
-      const decision = parseDecision(item.text, true);
+      const decision = parseDecision(item.text);
       const closing = item.text.lastIndexOf("</paseo-workflow>");
       let start = item.text.lastIndexOf("<paseo-workflow>", closing);
       while (start >= 0) {

@@ -82,46 +82,20 @@ def busy_workflows(home):
     workflows = data['workflows']
     if not isinstance(workflows, list):
         raise ValueError('Invalid workflow state; update refused')
-    inline = data.get('parallelRuntime', {})
-    if not isinstance(inline, dict):
-        raise ValueError('Invalid parallel state; update refused')
     blocked = []
-    families = set()
 
-    def inspect(w, number, family=False):
+    def inspect(w, number):
         if not isinstance(w, dict):
             raise ValueError('Invalid workflow; update refused')
-        if w.get('status') != 'active' and not family:
+        if w.get('status') != 'active':
             return
         roles = ('plan', 'execute', 'reviewer')
         if any(w.get(key) is not None and not isinstance(w[key], dict) for key in ('pending', *roles)):
             raise ValueError('Invalid workflow member; update refused')
-        first = (w.get('parallel') or {}).get('firstPlanRequest') or {} if family else {}
-        if not isinstance(first, dict):
-            raise ValueError('Invalid parallel delivery; update refused')
         if ((w.get('pending') or {}).get('stage') == 'sending' or
-                first.get('stage') == 'sending' or
                 any((w.get(role) or {}).get('compaction') for role in roles)):
             if number not in blocked:
                 blocked.append(number)
-
-    def inspect_family(runtime, family_id, number, version):
-        if not isinstance(runtime, dict) or not isinstance(runtime.get('parent'), dict) or not isinstance(runtime.get('children'), list):
-            raise ValueError('Invalid parallel family; update refused')
-        parent = runtime['parent']
-        parallel = parent.get('parallel')
-        if (parent.get('id') != family_id or parent.get('parentId') or not isinstance(parallel, dict) or
-                parallel.get('enabled') is not True or parallel.get('runtimeVersion', 1) != version):
-            raise ValueError('Invalid parallel family owner; update refused')
-        children = runtime['children']
-        if any(not isinstance(child, dict) or child.get('parentId') != family_id or not isinstance(child.get('id'), str)
-               for child in children):
-            raise ValueError('Invalid parallel child; update refused')
-        ids = {child['id'] for child in children}
-        if len(ids) != len(children) or family_id in ids:
-            raise ValueError('Duplicate parallel child; update refused')
-        for member in (parent, *children):
-            inspect(member, number, family=True)
 
     def inspect_follow_up(w, number):
         """A running follow-up review shows only a safe wait in the main file; its real state sits beside it."""
@@ -150,35 +124,11 @@ def busy_workflows(home):
         family_id = w.get('id')
         number = w.get('number', family_id or '번호 미확인')
         plan = w.get('plan')
-        if not (isinstance(family_id, str) and isinstance(plan, dict) and plan.get('id') == f'rollback-guard:{family_id}:plan'):
-            inspect(w, number)
-            inspect_follow_up(w, number)
+        # A contract 8·9 parallel task is retired: it is kept read-only, never driven, and never holds an update back.
+        if isinstance(family_id, str) and isinstance(plan, dict) and plan.get('id') == f'rollback-guard:{family_id}:plan':
             continue
-        if not re.fullmatch(r'[a-zA-Z0-9_-]+', family_id) or family_id in families:
-            raise ValueError('Invalid parallel guard; update refused')
-        families.add(family_id)
-        old_file = file.parent/'parallel'/f'{family_id}.json'
-        new_file = file.parent/'parallel-v2'/f'{family_id}.json'
-        isolated_file = file.parent/'parallel-v3'/f'{family_id}.json'
-        old = [inline[family_id]] if family_id in inline else []
-        if old_file.exists():
-            old.append(json.loads(old_file.read_text()))
-        if isolated_file.exists():
-            # Contract 9 keeps a family only in its isolated vault; any other copy is a conflict.
-            if old or new_file.exists():
-                raise ValueError('Conflicting parallel formats; update refused')
-            inspect_family(json.loads(isolated_file.read_text()), family_id, number, 3)
-        elif new_file.exists():
-            if old:
-                raise ValueError('Conflicting parallel formats; update refused')
-            inspect_family(json.loads(new_file.read_text()), family_id, number, 2)
-        elif old:
-            for runtime in old:
-                inspect_family(runtime, family_id, number, 1)
-        else:
-            raise ValueError('Missing parallel family; update refused')
-    if set(inline) - families:
-        raise ValueError('Unlinked parallel state; update refused')
+        inspect(w, number)
+        inspect_follow_up(w, number)
     return blocked
 
 

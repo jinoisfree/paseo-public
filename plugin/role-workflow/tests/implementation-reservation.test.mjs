@@ -8,16 +8,18 @@ async function reply(f,role,status,extra={}) {
  f.agents.get(a.id).status='idle';f.histories.set(a.id,{text,key,failed:null,messageIds:id?[id]:[]});
  await f.engine.ended(a.id,key,text,null,'',false,'',false,id?[id]:[]);await f.settle();
 }
+// A reservation is made by the single '검증 통과 시 구현 시작' press (`start: true`); the old `reserve: true` input is gone.
+// Without a held plan it only reserves; on a held plan whose review is running it reserves and waits for the pass.
 async function setup(t,{early=false,reserve=true,probe=null}={}) {
  const f=await fixture(t,{contract:7,mode:early?'undecided':'federated',probe});
  f.port.reviewerModes=async()=>({enabled:true,modes:['auto','plan']});
  if(early){
   await f.question('브레인스토밍');await f.question('연합개발');(await f.live()).reviewSelection.enabled=true;
   await f.engine.selectPlanReview(f.id,{...choice,enabled:true});
-  if(reserve)await f.engine.selectExecutor(f.id,choice);
+  if(reserve)await f.engine.selectExecutor(f.id,{...choice,start:true});
  }
  await f.say('','plan');
- if(!early){await f.engine.selectPlanReview(f.id,{...choice,enabled:true,holdId:1});if(reserve)assert.equal((await f.engine.selectExecutor(f.id,{...choice,holdId:1,reserve:true})).ok,true);}
+ if(!early){await f.engine.selectPlanReview(f.id,{...choice,enabled:true,holdId:1});if(reserve)assert.equal((await f.engine.selectExecutor(f.id,{...choice,holdId:1,start:true})).ok,true);}
  return f;
 }
 async function approved(f) {
@@ -66,7 +68,7 @@ test('AC-7: pending, hash mismatch and unverified stages are never auto-approved
 });
 test('AC-7: a changed reserved selection is the one created',async t=>{
  const f=await setup(t);f.port.models=async()=>[{id:'builder',label:'Builder',thinkingOptions:[{id:'high',label:'High'},{id:'low',label:'Low'}]}];
- await f.engine.selectExecutor(f.id,{...choice,thinking:'low',holdId:1,reserve:true});await approved(f);
+ await f.engine.selectExecutor(f.id,{...choice,thinking:'low',holdId:1,start:true});await approved(f);
  assert.equal((await f.live()).execute.config.thinkingOptionId,'low');
 });
 test('AC-7: overlap reaches the existing placement choice after automatic approval',async t=>{
@@ -76,7 +78,7 @@ test('AC-7: overlap reaches the existing placement choice after automatic approv
  await approved(f);const w=await f.live();assert.equal(w.approvedHold,1);assert.equal(w.placement.stage,'choice');assert.equal(cards.length,1);assert.equal(f.created.filter(c=>c.role==='execute').length,0);
 });
 test('AC-7: contract6 ignores reservation input and retains manual approval',async t=>{
- const f=await fixture(t,{contract:6});await f.say('','plan');await f.engine.selectExecutor(f.id,{...choice,holdId:1,reserve:true});
+ const f=await fixture(t,{contract:6});await f.say('','plan');await f.engine.selectExecutor(f.id,{...choice,holdId:1,start:true});
  assert.equal((await f.live()).implementationReserved,false);assert.equal(f.created.filter(c=>c.role==='execute').length,1);
 });
 

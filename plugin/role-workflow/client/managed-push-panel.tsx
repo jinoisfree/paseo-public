@@ -162,24 +162,6 @@ function VerdictRecord({ workflow: w, styles: s }: Pick<Props, "workflow" | "sty
   );
 }
 
-/** Why the push approval is not offered (or was refused just now) and what to do about it; the engine writes it, this only reads. */
-export function PushBlockNotice({ workflow: w, styles: s }: Pick<Props, "workflow" | "styles">) {
-  const block = w.parallel?.execution?.pushBlock;
-  if (!block) return null;
-  return (
-    <View style={s.spacing} testID={`push-block-${w.id}`}>
-      <Text style={s.title}>푸시 대상을 승인할 수 없습니다</Text>
-      <Text selectable style={s.text} testID={`push-block-reason-${w.id}`}>
-        사유: {block.reason}
-      </Text>
-      <Text selectable style={s.muted} testID={`push-block-fix-${w.id}`}>
-        해결 방법: {block.fix}
-      </Text>
-      <Text style={s.muted}>해결한 뒤 계획 담당이 새로 완료를 보고하면 이 대상을 다시 확인하고 승인할 수 있습니다.</Text>
-    </View>
-  );
-}
-
 function requestState(push: Workflow["managedPush"], uncertain: string) {
   return {
     waiting: !!push && ["running", "checking", "unknown"].includes(push.state),

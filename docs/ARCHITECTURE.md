@@ -6,6 +6,9 @@
 
 본체는 Paseo 앱·데몬·내장 CLI, Claude Code, Codex CLI다. 직원은 에이전트 프로필이고 직책은 planner·executor·reviewer다.
 연합개발은 별도 대화 두 개(planner·executor)다. 계획 검증을 켜면 읽기 전용 reviewer 대화가 하나 더 생기며, planner와 다른 (제품, 모델)이어야 한다. 최종 구현 검증은 planner가 맡고 planner·executor의 provider/model이 같으면 단일 모델 검증이다.
+병렬개발(계약10)은 같은 두 대화의 연합개발이며 executor가 승인된 계획의 갈래마다 하위 에이전트(제품 내장 기능)를 써서 같은 작업 폴더에서 구현한다.
+새 칸·원본은 없다. 갈래 계획·사용자가 고른 갈래별 모델·executor의 실행 기록·호스트 대조 결과는 사물함의 작업 기록(state.json의 `subagents`)에 작업과 같은 수명으로 둔다.
+계약8·9의 갈래별 worktree·대화 기록(parallel·parallel-v2·parallel-v3)은 읽기 전용으로 보존하며 공항이 쓰거나 지우지 않는다.
 사장 홈은 `$PASEO_HOME`(기본 `~/.paseo`), 현장은 프로젝트 저장소다.
 현장의 `AGENTS.md`·`paseo.json`은 현장이 원본이다. 시설의 승인된 Git 동작 외에 공항은 이를 읽기만 한다.
 

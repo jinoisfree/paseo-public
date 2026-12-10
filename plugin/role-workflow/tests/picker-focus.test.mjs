@@ -1,32 +1,32 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pickerFocus, pickerBlockers } from '../shared/executor-picker.ts';
+import { pickerFocus, pickerBlockers, startChooses } from '../shared/executor-picker.ts';
 
-const base = { busy: false, stage: 'waiting_choice', earlyDraft: false, reviewRequired: true, automaticShown: false,
+const base = { busy: false, stage: 'waiting_choice', reviewRequired: true,
   localReview: true, reviewProvider: 'claude', reviewModel: 'reviewer', reviewThinking: 'high', model: 'builder', thinking: 'high',
-  placement: 'worktree', primaryEnabled: false, automaticEnabled: false, limitApproveEnabled: false, limitExtraEnabled: false,
-  reviewConfirmEnabled: false, primaryChoose: [] };
+  placement: 'worktree', placementShown: true, primaryEnabled: false, limitEnabled: false };
 const cases = [
   [1, {busy:true,primaryEnabled:true}, null],
-  [2, {earlyDraft:true,localReview:null,placement:null}, 'review-toggle'],
-  [3, {earlyDraft:true,reviewProvider:null}, 'review-provider'],
-  [4, {earlyDraft:true,reviewModel:''}, 'review-model'],
-  [5, {earlyDraft:true,model:''}, 'executor-model'],
-  [6, {earlyDraft:true,thinking:null}, 'executor-thinking'],
-  [7, {earlyDraft:true,placement:null}, 'placement'],
-  [8, {earlyDraft:true,primaryEnabled:true}, 'primary'],
-  [9, {automaticShown:true,placement:null,primaryChoose:['계획 검증 확정 — 확인']}, 'placement'],
-  [10, {automaticShown:true,automaticEnabled:true,primaryChoose:['계획 검증 확정 — 확인']}, 'automatic'],
-  [11, {localReview:false,reviewConfirmEnabled:true,primaryChoose:['계획 검증 확정 — 확인']}, 'review-confirm'],
-  [12, {stage:'passed',primaryEnabled:true}, 'primary'],
-  [13, {stage:'reviewing'}, null],
+  [2, {localReview:null,placement:null}, 'review-toggle'],
+  [3, {reviewProvider:null}, 'review-provider'],
+  [4, {reviewModel:''}, 'review-model'],
+  [5, {model:''}, 'executor-model'],
+  [6, {thinking:null}, 'executor-thinking'],
+  [7, {placement:null}, 'placement'],
+  [8, {primaryEnabled:true}, 'primary'],
+  [9, {placementShown:false,placement:null,primaryEnabled:true}, 'primary'],
+  [10, {localReview:false,reviewProvider:null,primaryEnabled:true}, 'primary'],
+  [11, {stage:'passed',primaryEnabled:true}, 'primary'],
+  // A running review locks the review choices but the start can still be pressed.
+  [13, {stage:'reviewing',localReview:null,reviewProvider:null,primaryEnabled:true}, 'primary'],
   [14, {stage:'reviewing',model:''}, 'executor-model'],
-  [15, {stage:'limit',limitApproveEnabled:true,limitExtraEnabled:true}, 'review-limit'],
+  [15, {stage:'limit',limitEnabled:true}, 'review-limit'],
   [16, {stage:'limit',model:''}, 'executor-model'],
-  [17, {reviewRequired:false,stage:undefined}, null],
-  [18, {earlyDraft:true,reviewThinking:null,model:''}, 'review-thinking'],
-  [20, {stage:'unverified_approved',automaticShown:true,reviewProvider:null}, null],
-  [19, {earlyDraft:true,reviewThinking:'',model:''}, 'executor-model'],
+  [17, {reviewRequired:false,stage:undefined,localReview:null}, null],
+  [18, {reviewThinking:null,model:''}, 'review-thinking'],
+  [19, {reviewThinking:'',model:''}, 'executor-model'],
+  [20, {stage:'unverified_approved',reviewProvider:null}, null],
+  [21, {stage:'revising',localReview:null,placement:null}, 'placement'],
 ];
 for (const [n, patch, expected] of cases) test(`pickerFocus F${n}`, () => assert.equal(pickerFocus({...base,...patch}), expected));
 
@@ -35,37 +35,32 @@ test('pickerFocus exhaustive invariants a-d across card states', () => {
   let count = 0;
   for (const contract of [5,6,7]) for (const firstPlan of [true,false]) for (const approval of [true,false])
   for (const stage of ['off','waiting_choice','reviewing','revising','passed','limit','unverified_approved','done'])
-  for (const localReview of [null,false,true]) for (const savedReview of [null,false,true])
+  for (const localReview of [null,false,true]) for (const wait of [[],['오류']])
   for (const reviewProvider of [null,'claude']) for (const reviewModel of ['','r']) for (const reviewThinking of [null,'','high'])
   for (const model of ['','m']) for (const thinking of [null,'high']) for (const placement of [null,'wait']) for (const busy of [true,false]) {
-    const earlyDraft = contract >= 7 && !approval, automaticShown = contract >= 7 && firstPlan && approval;
-    const input = {contract,mode:'federated',firstPlan,approvalHash:approval?'h':null,reviewHash:'h',savedReview,localReview,
-      localReviewComplete:localReview === false || !!(localReview && reviewProvider && reviewModel && reviewThinking !== null),stage,model,thinking,placement};
-    const primary = pickerBlockers(input,'primary'), automatic = pickerBlockers(input,'automatic');
-    const pending = ['reviewing','revising'].includes(stage);
-    const i = {...base,busy,stage,earlyDraft,automaticShown,reviewRequired:contract>=7,localReview,reviewProvider,reviewModel,reviewThinking,model,thinking,placement,
-      primaryEnabled:!primary.choose.length&&!primary.wait.length,
-      automaticEnabled:automaticShown&&!automatic.choose.length&&!automatic.wait.length,
-      limitApproveEnabled:contract>=7&&(!firstPlan||approval||earlyDraft)&&!!model&&thinking!==null,
-      limitExtraEnabled:contract>=7&&approval,
-      reviewConfirmEnabled:contract>=7&&!earlyDraft&&approval&&localReview!==null&&(localReview===false||(!pending&&input.localReviewComplete)),
-      primaryChoose:primary.choose};
-    const target = pickerFocus(i), context = JSON.stringify(i);
+    // Mirrors the card: contract 7 and later in the first-plan stage show the start button, others the plain one.
+    const startCard = contract >= 7 && firstPlan;
+    const localReviewComplete = localReview === false || !!(localReview && reviewProvider && reviewModel && reviewThinking !== null);
+    const plain = pickerBlockers({contract,firstPlan,approvalHash:approval?'h':null,model,thinking});
+    const choose = startCard ? startChooses({stage,localReview,localReviewComplete,model,thinking,placement}) : plain.choose;
+    const waiting = startCard ? wait : plain.wait;
+    const limitEnabled = startCard && stage === 'limit' && approval && !!model && thinking !== null;
+    const i = {busy,stage,reviewRequired:startCard,localReview,reviewProvider,reviewModel,reviewThinking,model,thinking,placement,
+      placementShown:startCard,primaryEnabled:!busy&&!choose.length&&!waiting.length,limitEnabled};
+    const target = pickerFocus(i), context = JSON.stringify({...i,choose,waiting});
     if (busy) assert.equal(target,null,context);
     if (target === 'primary') assert.ok(i.primaryEnabled,context);
-    if (target === 'automatic') assert.ok(i.automaticEnabled,context);
-    if (target === 'review-limit') assert.ok(i.limitApproveEnabled||i.limitExtraEnabled,context);
-    if (target === 'review-confirm') assert.ok(i.reviewConfirmEnabled,context);
+    if (target === 'review-limit') assert.ok(i.limitEnabled,context);
+    if (['review-toggle','review-provider','review-model','review-thinking'].includes(target))
+      assert.ok(startCard && !['reviewing','revising','passed','limit','unverified_approved','done'].includes(stage),context);
+    if (target === 'placement') assert.ok(startCard,context);
     const reason = {'executor-model':'구현 모델','executor-thinking':'구현 추론 수준',placement:'다른 작업과 겹칠 때 방법'}[target];
-    if (reason) assert.ok([...primary.choose,...automatic.choose].includes(reason),context);
+    if (reason) assert.ok(choose.includes(reason),context);
     if (!target&&!busy) {
-      assert.equal(i.primaryEnabled,false,context); assert.equal(i.automaticEnabled,false,context);
-      const choices = [...primary.choose,...(automaticShown?automatic.choose:[])];
-      for (const choice of choices) {
-        // A limit with no active limit action, or a review selection locked by a running/completed review, has no available target.
-        assert.ok((choice.startsWith('검증 횟수 소진')&&!i.limitApproveEnabled&&!i.limitExtraEnabled)
-          || (choice.startsWith('계획 검증 확정')&&!i.reviewConfirmEnabled)
-          || (['reviewing','revising','limit','done','unverified_approved'].includes(stage)&&['계획 검증 받을지','검증할 AI(제품·모델·추론)'].includes(choice)), context);
+      assert.equal(i.primaryEnabled,false,context);
+      for (const choice of choose) {
+        // A limit with no active limit action has no available target; every other pick is always pointed at.
+        assert.ok(choice.startsWith('검증 횟수 소진')&&!limitEnabled, context);
       }
     }
     count++;

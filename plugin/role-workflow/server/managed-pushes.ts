@@ -6,7 +6,6 @@ import type { ManagedPushRunner } from "./managed-push";
 import { REMOTE_ADVANCED_ERROR, REMOTE_ADVANCED_NOTICE } from "./managed-push";
 import { pushReviewKey } from "./push-review";
 import { parseDecision } from "./protocol";
-import { integrationCheck } from "./parallel-integration";
 import { checkWorktreeBase, integrateWorktree } from "./worktree";
 
 /** What the approved (managed) push needs from the engine. State maps stay owned by the engine. */
@@ -32,8 +31,6 @@ export interface ManagedPushHost {
   cleanupWorktree(w: Workflow): Promise<void>;
   quiet(snapshot: Snapshot): boolean;
   busyWriter(w: Workflow): Promise<Workflow | null>;
-  /** The one judgement of what a parallel task came to (contract 9); null for any other task. */
-  outcome?(w: Workflow): Promise<{ state: string; incomplete: { cause: string } | null } | null>;
 }
 
 /**
@@ -53,13 +50,8 @@ export class ManagedPushes {
     // inbox for history; explicit prepare/approve must not restart implementation to read it.
     // compacted records an earlier completed compaction, not failure of the final response.
     // Active compaction remains blocked by the member/snapshot checks below.
-    if (w.parentId || (w.parallel?.enabled && (!w.parallel.execution?.approvedTarget ||
-        w.parallel.execution.approvedTarget !== pushReviewKey(w.pushTargets) || w.status !== "completed")))
-      throw new Error("통합 완료 검증 후 푸시 대상을 확인하세요.");
-    // The approval reads the same judgement as the result card and the notification.
-    const outcome = await this.host.outcome?.(w);
-    if (outcome && outcome.state !== "completed")
-      throw new Error("완료 판정이 통과하지 않아 푸시 대상을 확인할 수 없습니다" + (outcome.incomplete ? `: ${outcome.incomplete.cause}` : "") + ".");
+    // A contract 8·9 parallel task is kept read-only; its push is never offered again.
+    if (w.parentId || w.parallel) throw new Error("지원이 끝난 예전 병렬개발 작업은 푸시할 수 없습니다.");
     const inbox = w.inbox;
     const decision = inbox && inbox.agentId === w.plan?.id && inbox.failed === null &&
       !inbox.canceled && !inbox.answers ? parseDecision(inbox.text) : null;
@@ -111,29 +103,6 @@ export class ManagedPushes {
     });
   }
   private async assertWorktreeBase(w: Workflow, targets: Workflow["pushTargets"]) {
-    const run = w.parallel?.execution;
-    if (run) {
-      // The same judgement as the completion, read again now: a public candidate that no longer fits needs a new approval.
-      const check = await integrationCheck(w, targets, this.host.probe());
-      if (check.public) check.public.key = pushReviewKey(targets);
-      if (check.problem) {
-        run.pushBlock = { reason: check.problem, fix: check.fix, at: new Date(this.host.now()).toISOString() };
-        if (check.public) {
-          run.publicVerdict = check.public;
-          delete run.approvedTarget;
-          if (w.managedPush?.state === "prepared") w.managedPush = null;
-          this.host.touch(w, check.problem);
-        }
-        await this.host.save();
-        throw new Error(check.problem + (check.fix ? " · 해결: " + check.fix : ""));
-      }
-      delete run.pushBlock;
-      if (check.public) {
-        // A public candidate is judged by that one function alone; the development base-branch rules of an ordinary push do not apply.
-        run.publicVerdict = check.public;
-        return;
-      }
-    }
     const base = await checkWorktreeBase(w, this.host.probe(), targets);
     if (!base.ok) {
       this.host.touch(w, base.detail);

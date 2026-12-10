@@ -1,5 +1,4 @@
 import { planReviewVerdictSchema } from "./plan-review";
-import { branchIdSchema, parallelPlanSchema } from "./parallel-plan";
 import { followUpRequestSchema } from "./follow-up";
 import { z } from "zod";
 import {
@@ -32,24 +31,18 @@ export const decisionSchema = z
     verdict: verdictSchema.optional(),
     planReview: planReviewVerdictSchema.optional(),
     followUpReview: followUpRequestSchema.optional(),
-    /** Brainstorm end (contract 9): the two finished execution plans; the host validates and stores them. */
-    designPlans: z.record(z.string(), z.json()).optional(),
+    /** Contract 10 parallel plan: the branches the executor runs with sub-agents; validated by shared/subagent-plan.ts. */
+    branches: z.array(z.json()).max(12).optional(),
+    sharedFiles: z.array(z.json()).max(30).optional(),
+    /** Contract 10 parallel result: what each sub-agent ran; compared by shared/subagent-plan.ts. */
+    subagentRuns: z.array(z.json()).max(60).optional(),
     constraints: z
       .array(z.object({ id: z.string().min(1).max(120), text: z.string().max(1000) }))
       .max(10)
       .optional(),
   })
   .strict();
-export const parallelDecisionSchema = decisionSchema.extend({
-  requiredBaseCommit: parallelPlanSchema.shape.requiredBaseCommit,
-  branches: parallelPlanSchema.shape.branches.optional(),
-  recommendedBranches: parallelPlanSchema.shape.recommendedBranches.optional(),
-  requiredChecks: parallelPlanSchema.shape.requiredChecks.optional(),
-  requirements: parallelPlanSchema.shape.requirements,
-  branch: branchIdSchema.optional(),
-  mergeFrom: z.array(z.union([z.literal("int"), branchIdSchema])).optional(),
-});
-export type Decision = z.infer<typeof parallelDecisionSchema>;
+export type Decision = z.infer<typeof decisionSchema>;
 
 /** Carries what was wrong with the block so the agent can be asked to fix exactly that. */
 export class DecisionError extends Error {
@@ -66,7 +59,7 @@ function describe(error: unknown): string {
   return `JSON 형식 오류: ${error instanceof Error ? error.message : String(error)}`;
 }
 
-export function parseDecision(text: string, parallel = false): Decision {
+export function parseDecision(text: string): Decision {
   const opening = "<paseo-workflow>";
   const closing = /<\/paseo-workflow>\s*$/.exec(text);
   let reason = text.includes(opening)
@@ -78,7 +71,7 @@ export function parseDecision(text: string, parallel = false): Decision {
     while (candidate !== -1) {
       let parsed: Decision | null = null;
       try {
-        parsed = (parallel ? parallelDecisionSchema : decisionSchema).parse(
+        parsed = decisionSchema.parse(
           JSON.parse(text.slice(candidate + opening.length, closing.index)),
         );
       } catch (error) {

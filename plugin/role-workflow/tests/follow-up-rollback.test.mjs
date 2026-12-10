@@ -5,8 +5,6 @@ import { mkdtemp, mkdir, readFile, readdir, rm, writeFile, stat } from 'node:fs/
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { previousBuild } from './previous-build.mjs';
-import { WorkflowEngine } from '../server/engine.ts';
-import { ParallelUpdate } from '../server/parallel-update.ts';
 import { world, answerMain, answerFollow, document, verdict, received, containing, sha256 } from './follow-up-fixture.mjs';
 
 const BASE = '0eb04562fe2de0bd6b9ff8fda7edd737a24b6378';
@@ -17,20 +15,6 @@ before(async () => {
 });
 after(() => previous.dispose());
 
-const RECEIPT = { previousCommit: '1'.repeat(40), targetCommit: '2'.repeat(40) };
-/** An install home whose update round started and never reported success: the family must wait for recovery. */
-async function installHome(dir, { receipt = true } = {}) {
-  const home = path.join(dir, 'home'), logDirectory = path.join(dir, 'update-log'), stateFile = path.join(dir, 'update-state.json');
-  await mkdir(path.join(home, 'airport'), { recursive: true });
-  await mkdir(logDirectory, { recursive: true });
-  const row = { ...RECEIPT, logDirectory, stateFile };
-  await writeFile(stateFile, JSON.stringify({ ...RECEIPT, logDirectory, result: 'applying' }));
-  await writeFile(path.join(home, 'airport/install.json'), JSON.stringify(receipt ? { parallelUpdateReceipt: row } : {}));
-  return home;
-}
-const updating = home => class extends WorkflowEngine {
-  constructor(file, port, notify, probe) { super(file, port, notify, probe, Date.now, undefined, undefined, undefined, new ParallelUpdate(home)); }
-};
 const digest = async file => sha256(await readFile(file));
 /** Receipts per conversation; the conversations are fixed on first use because a previous build shows guard IDs. */
 const cast = new WeakMap();
@@ -147,93 +131,6 @@ for (const [name, spec] of Object.entries(damage)) {
     assert.equal(containing(f, x.target, 'B 지시').length, 0);
   });
 }
-
-for (const mode of ['update', 'manual']) for (const state of ['reviewing', 'revising', 'recording']) {
-  test(`AT6-10b ${mode} rollback, ${state}: only the guard parent is visible, recovery confirmation gates everything, then once`, async t => {
-    const dir = await mkdtemp(path.join(tmpdir(), 'follow-up-home-'));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const home = await installHome(dir, { receipt: mode === 'update' });
-    const x = await world('parallel', t, { Engine: updating(home) }), { f } = x;
-    const doc = await document(f, 'b.md', 'b-본문');
-    await reach(x, state, doc);
-    const family = path.join(f.dir, 'parallel-v3', `${f.id}.json`);
-    const parent = await f.live();
-    const children = Object.fromEntries((await f.engine.db()).workflows.filter(w => w.parentId === f.id).map(w => [w.branchId, { id: w.id, execute: w.execute.id, model: w.execute.config.provider, worktree: w.worktree.path }]));
-    const counts = await everyone(x), createdBefore = f.created.length, bytes = await digest(family);
-    const remote = execFileSync('git', ['-C', x.fam.repository, 'for-each-ref'], { encoding: 'utf8' });
-    if (mode === 'manual') {
-      await writeFile(path.join(home, 'airport/install.json'), JSON.stringify({ parallelOfflineRollback: { directory: path.join(dir, 'backup'), families: { [f.id]: bytes } } }));
-      await mkdir(path.join(dir, 'backup/parallel-v3'), { recursive: true });
-      await writeFile(path.join(dir, 'backup/parallel-v3', `${f.id}.json`), await readFile(family));
-    }
-    // The previous build.
-    await f.restart(undefined, Previous);
-    for (let i = 0; i < 2; i++) { await f.engine.tick(); await f.restart(undefined, Previous); }
-    await f.engine.tick();
-    const seen = (await f.engine.db()).workflows;
-    assert.equal(seen.length, 1, 'no child is visible to the previous build');
-    assert.match(seen[0].detail, /갈래 기록 없음/);
-    assert.equal(seen[0].status, 'needs_input');
-    for (const folder of ['parallel', 'parallel-v2']) assert.deepEqual(await readdir(path.join(f.dir, folder)).catch(() => []), [], `${folder} holds no copy of the family`);
-    assert.equal(JSON.parse(await readFile(f.file, 'utf8')).parallelRuntime, undefined);
-    assert.deepEqual(await everyone(x), counts);
-    assert.equal(f.created.length, createdBefore);
-    assert.equal(execFileSync('git', ['-C', x.fam.repository, 'for-each-ref'], { encoding: 'utf8' }), remote);
-    assert.equal(await digest(family), bytes, 'the isolated family copy is untouched by the previous build');
-    // The new build comes back and must wait for the existing recovery confirmation.
-    await f.restart(undefined, updating(home)); await f.engine.tick();
-    let p = await f.live();
-    assert.equal(p.parallel.rollbackRecovery, true);
-    const held = { stage: p.followUp.stage, step: p.followUp.step, round: p.followUp.round, hash: p.followUp.version.hash };
-    const late = p.followUp.pending;
-    await f.engine.tick(); await f.restart(undefined, updating(home)); await f.engine.tick();
-    // Stale and repeated answers that belong to no delivery in flight.
-    await answerFollow(f, 'reviewer', 'result', { planReview: verdict(p.followUp.version.hash) }, { id: 'stale-delivery' });
-    await answerFollow(f, 'plan', 'note', {}, { id: 'stale-delivery' });
-    await answerFollow(f, 'plan', 'note', {}, { id: 'stale-delivery', key: 'duplicate-pass-record' });
-    await f.engine.tick();
-    p = await f.live();
-    assert.equal(p.parallel.rollbackRecovery, true, 'nothing confirms the recovery by itself');
-    assert.deepEqual({ stage: p.followUp.stage, step: p.followUp.step, round: p.followUp.round, hash: p.followUp.version.hash }, held);
-    assert.deepEqual(await everyone(x), counts, 'no receipt before the confirmation, injections included');
-    assert.doesNotMatch(p.detail, /복원 불가/);
-    const confirmed = await f.engine.recoverParallel({ id: f.id, action: 'confirm' });
-    assert.equal(confirmed.ok, true, confirmed.detail);
-    await f.engine.tick();
-    p = await f.live();
-    assert.equal(p.parallel.rollbackRecovery, undefined);
-    const after = Object.fromEntries((await f.engine.db()).workflows.filter(w => w.parentId === f.id).map(w => [w.branchId, { id: w.id, execute: w.execute.id, model: w.execute.config.provider, worktree: w.worktree.path }]));
-    assert.deepEqual(after, children, 'child IDs, models and worktrees survive');
-    assert.deepEqual(await everyone(x), counts, 'confirmation repeats nothing that was already received');
-    await finish(x, state, doc);
-    assert.equal(received(f, x.others[0]).length, counts[x.others[0]], 'the branch the plan does not touch receives nothing extra');
-  });
-}
-
-test('AT6-10b an unsent delivery waits for the recovery confirmation and is then sent exactly once', async t => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'follow-up-home-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const home = await installHome(dir);
-  const x = await world('parallel', t, { Engine: updating(home) }), { f } = x;
-  const doc = await document(f, 'b.md', 'b-본문');
-  await x.submit([doc], 'B 지시');
-  f.agents.get(x.planner).status = 'running';
-  await x.verdictFor(false);
-  assert.equal((await x.follow()).pending.stage, 'queued');
-  const counts = await everyone(x);
-  await f.restart(undefined, Previous); await f.engine.tick();
-  await f.restart(undefined, updating(home)); f.agents.get(x.planner).status = 'idle';
-  await f.engine.tick(); await f.engine.tick();
-  assert.equal((await f.live()).parallel.rollbackRecovery, true);
-  assert.deepEqual(await everyone(x), counts, 'nothing is sent while the recovery waits');
-  assert.equal((await f.engine.recoverParallel({ id: f.id, action: 'confirm' })).ok, true);
-  await f.engine.tick(); await f.engine.tick();
-  assert.equal(received(f, x.planner).length, counts[x.planner] + 1);
-  assert.equal((await x.follow()).pending.stage, 'sent');
-  await x.record(); await f.engine.tick();
-  assert.equal(containing(f, x.target, 'B 지시').length, 1);
-  assert.equal(received(f, x.others[0]).length, counts[x.others[0]]);
-});
 
 /**
  * AT6-13: a generation that has ended is a closed record. A previous build drops the key from the main
