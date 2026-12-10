@@ -3342,8 +3342,7 @@ export class WorkflowEngine {
       }
       if (chatResume === "resumed") await this.keepMoving(w);
       if (capabilities(w).standalone && w.plan?.id === agentId) {
-        if (failed === null && !canceled) w.plan.lastTurnKey = key;
-        if (compacted) w.plan.compactedForTurn = key;
+        this.noteStandaloneTurn(w, key, failed, canceled, compacted);
         await this.compaction.maintainStandalone(w);
         await this.save();
       }
@@ -5877,6 +5876,9 @@ export class WorkflowEngine {
     if (capabilities(w).standalone) {
       w.inbox = null;
       await this.standaloneTurn(w, inbox);
+      // The tick's history recovery can take a finished turn before its hook arrives, and the hook then finds it taken:
+      // the conversation's turn record must be left the same way on either route.
+      if (inbox.agentId === w.plan?.id) this.noteStandaloneTurn(w, inbox.key, inbox.failed, inbox.canceled, inbox.compacted);
       this.seen(w, inbox.key);
       await this.save();
       return;
@@ -5895,6 +5897,12 @@ export class WorkflowEngine {
     else if (w.pending) await this.beside(w, role, inbox, w.pending);
     else await this.driven(w, role, inbox);
     await this.save();
+  }
+  /** What a finished turn of a standalone conversation leaves on its member; shared by the turn-end hook and the recovery from history. */
+  private noteStandaloneTurn(w: Workflow, key: string, failed: string | null, canceled: boolean, compacted: boolean) {
+    if (!w.plan) return;
+    if (failed === null && !canceled) w.plan.lastTurnKey = key;
+    if (compacted) w.plan.compactedForTurn = key;
   }
   private async standaloneTurn(w: Workflow, inbox: Inbox) {
     const recovering = !!w.quotaPause;

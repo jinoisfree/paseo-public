@@ -431,9 +431,10 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
     const heldVerifying = async (tag, cancel) => {
       const gate = join(root, `rb-gate-${tag}`);
       const ctx = await begin(`rb-${tag}`, { control: () => ({ resplit: { verdicts: ["APPROVED"], revised: [] }, reviewGates: [gate] }) }, 390);
-      const first = ctx.runtime().parent.parallel.planVersion;
       await delegate(ctx, { verify: true, special: { C: y }, label: `rb-${tag}` });
       await waitFile("the first version is with the reviewer", () => reviews(ctx.from).length === 1, 120000);
+      // The version that was approved and sent to the reviewer, read after the press (the held plan may be renewed before it).
+      const first = ctx.runtime().parent.parallel.approval.planVersion;
       if (cancel) {
         await ctx.page.getByRole("button", { name: "시작 취소", exact: true }).click();
         await waitFor("delegation expired", () => ctx.runtime().parent.parallel.delegation?.state === "expired", 60000);
@@ -449,7 +450,8 @@ export async function delegationDaemon({ root, home, work, control, modelLog, pl
       const { ctx } = t;
       await waitFile("A and B received their first instruction", () => firsts(ctx.from).length >= 2 && firsts(ctx.from), 120000);
       assert(firsts(ctx.from).map(r => r.branch).sort().join() === "A,B", "unexpected first receipts: " + firsts(ctx.from).map(r => r.branch));
-      return heldOf(ctx, { gate: t.gate, first: ctx.runtime().parent.parallel.planVersion, second: ctx.runtime().parent.parallel.planVersion, t,
+      const approved = ctx.runtime().parent.parallel.approval?.planVersion ?? ctx.runtime().parent.parallel.planVersion;
+      return heldOf(ctx, { gate: t.gate, first: approved, second: approved, t,
         release: () => undefined, expect: { partial: true, state: "active" } });
     };
     /** After the return: the recovery wait holds, nothing is sent before the confirmation, then what was not yet processed goes out once. */

@@ -3732,6 +3732,33 @@ for (const provider of ["claude", "codex"]) {
   });
 }
 
+// V-14: a quota retry whose turn ends within the tick that sent it (a fast reply) is taken from history by the tick before the
+// turn-end hook arrives. Either route must leave the same turn record on the conversation, and the hook must not repeat it.
+for (const provider of ["claude", "codex"]) for (const order of ["tick first", "hook first"]) {
+  test(`standalone ${provider} quota retry records its turn once whichever of the tick and the hook sees the finished turn first (${order})`, async t => {
+    const f = await standaloneQuotaFixture(t, provider);
+    await f.fail("first");
+    const paused = await stored(f);
+    f.at(paused.quotaPause.nextCheckAt);
+    await f.engine.tick();
+    assert.equal(f.sent.length, 1);
+    const pendingId = (await stored(f)).pending.id;
+    const text = '<paseo-workflow>{"status":"input","summary":"input","next":"x","handoff":"e","checks":[]}</paseo-workflow>';
+    f.agents.get("planner").status = "idle";
+    f.histories.set("planner", { key: "recovered", turnId: "turn-2", failed: null, text, messageIds: [pendingId], messageTurns: { [pendingId]: "turn-2" } });
+    const hook = () => f.engine.ended("planner", "recovered", text, null, "", false, "", false, [pendingId], undefined, undefined, "turn-2");
+    if (order === "tick first") { await f.engine.tick(); await hook(); } else { await f.engine.started("planner"); await hook(); await f.engine.tick(); }
+    await f.engine.tick();
+    const after = await stored(f);
+    assert.equal(after.plan.lastTurnKey, "recovered", "the turn record is left whichever route took the turn");
+    assert.deepEqual(after.processed, ["first", "recovered"], "the turn is taken once");
+    assert.equal(after.pending, null);
+    assert.equal(after.quotaPause, null);
+    assert.equal(after.status, "active");
+    assert.equal(f.sent.length, 1, "nothing is sent again");
+  });
+}
+
 for (const stop of ["manual", "pause", "new turn", "new history", "archived", "permission", "canceled", "auth", "429", "success", "push approval", "disabled"]) {
   test(`standalone quota recovery sends nothing after ${stop}`, async t => {
     const f = await standaloneQuotaFixture(t);
