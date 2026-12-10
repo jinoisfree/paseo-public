@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile, rm, realpath } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { publicPush } from './public-push-fixture.mjs';
 import { developmentHistory, PUBLIC_RANGE_LIMIT } from '../server/public-history.ts';
@@ -203,6 +204,33 @@ test('AT7-03 (a)-(g),(i),(j),(k),(m),(n) a refused public candidate is not appro
     await p.complete({ developmentCommit: dev, commit: pub, verification: [await p.record(p.publicRepository, pub)] });
   });
   assert.equal(cases.length, 0);
+});
+
+test('AT7-03 (k2) a public worktree of the development repository that targets the development remote itself is refused, with the tracked remote named', async t => {
+  const p = await publicPush(t, { kind: 'worktree' });
+  // The development remote counts what it receives, like the public one.
+  const receiptLog = path.join(p.dir, 'development-receipts.log');
+  await mkdir(path.join(p.developmentRemote, 'hooks'), { recursive: true });
+  await writeFile(path.join(p.developmentRemote, 'hooks', 'pre-receive'), `#!/bin/sh\ncat >> '${receiptLog}'\n`, { mode: 0o755 });
+  const developmentReceipts = () => existsSync(receiptLog) ? Number(execFileSync('wc', ['-l', receiptLog], { encoding: 'utf8' }).trim().split(/\s+/)[0]) : 0;
+  // The shared configuration's remote "origin" is the development remote; it also carries the public base on a branch of its own.
+  p.git(p.repository, 'push', '-q', 'origin', p.publicBase + ':refs/heads/public-main');
+  const before = developmentReceipts();
+  const dev = p.mergeAll(), pub = await p.candidate();
+  await press(p, { developmentCommit: dev, commit: pub, target: p.targetOf(pub, dev, { remote: 'origin', branch: 'public-main' }) });
+  await refused(t, p, '(k2) the target remote is the development remote itself', /개발 저장소가 추적하는 개발 원격입니다/, { fix: /별도 원격/ });
+  assert.doesNotMatch((await block(p)).reason, /푸시 주소가 개발 원격\(/, 'the reason must differ from (k)');
+  assert.equal(developmentReceipts(), before, 'the development remote received a write');
+  assert.equal(p.git(p.developmentRemote, 'rev-parse', 'refs/heads/public-main'), p.publicBase);
+});
+
+test('AT7-03 (k3) when the development side tracks no remote the destination cannot be told apart and the candidate is refused', async t => {
+  const p = await publicPush(t, { kind: 'worktree' });
+  p.git(p.repository, 'config', '--unset', 'branch.main.remote');
+  p.git(p.repository, 'config', '--unset', 'branch.main.merge');
+  const dev = p.mergeAll(), pub = await p.candidate();
+  await press(p, { developmentCommit: dev, commit: pub });
+  await refused(t, p, '(k3) no tracked remote for the base branch', /추적 원격이 설정돼 있지 않아/, { fix: /set-upstream-to/ });
 });
 
 test('AT7-03 (f1)/(f2) contract 8, which has no outcome, is refused by the same function with the same reasons', async t => {

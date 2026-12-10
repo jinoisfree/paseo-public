@@ -117,7 +117,8 @@ async function publicIntegrationCheck(w: Workflow, target: PushTarget, probe: Re
 
     // Where it goes and what goes: neither a development remote nor development history.
     const sameCommon = publicRepo.common === plan_.common;
-    const destination = await destinationProblem({development: w.cwd, target: target.repository, remote: target.remote, sameCommon});
+    const destination = await destinationProblem({development: w.cwd, target: target.repository, remote: target.remote, sameCommon,
+      branches: [...new Set([run.baseBranch, w.worktree!.baseBranch, plan_.branch, integration.branch].filter((name): name is string => !!name))]});
     if (destination && "unreadable" in destination) return no("공개 원격 주소를 개발 원격과 비교하지 못했습니다.", "원격 설정을 확인한 뒤 다시 보고하세요.");
     if (destination) return no(destination.reason, destination.fix);
     if (sameCommon && publicRepo.branch === (w.worktree!.baseBranch ?? plan_.branch)) return no("공개 체크아웃의 브랜치가 개발 기준 브랜치와 같습니다.", "공개 후보는 개발 기준 브랜치가 아닌 별도 브랜치에 준비하세요.");

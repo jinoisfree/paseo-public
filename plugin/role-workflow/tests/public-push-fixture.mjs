@@ -25,7 +25,7 @@ export async function publicPush(t, { contract = 9, kind = 'independent', shape 
   const developmentRemote = path.join(dir, 'development.git');
   git(dir, 'init', '-q', '--bare', developmentRemote);
   git(repository, 'remote', 'add', 'origin', developmentRemote);
-  git(repository, 'push', '-q', 'origin', 'main');
+  git(repository, 'push', '-q', '-u', 'origin', 'main');
   // The public side: a bare public remote seeded with one public base commit that shares nothing with the development history.
   const publicRemote = path.join(dir, 'public.git');
   git(dir, 'init', '-q', '--bare', publicRemote);

@@ -165,17 +165,52 @@ export interface DestinationInput {
   target: string;
   remote: string;
   sameCommon: boolean;
+  /** Development-side branches whose tracked remote is a development remote: the base branch first (required), then others. */
+  branches?: string[];
 }
+type Problem = { reason: string; fix: string };
+
+/**
+ * The remote names the development side tracks: branch.<name>.remote (and pushRemote) of its branches. The base branch must
+ * name one that exists, otherwise what counts as the development remote cannot be told and the answer is "unreadable".
+ */
+async function trackedRemotes(development: string, branches: string[], known: Map<string, string[]>): Promise<Set<string> | Problem> {
+  const names = new Set<string>();
+  const base = branches[0];
+  for (const branch of branches) {
+    for (const key of ["remote", "pushRemote"]) {
+      const result = await run(development, ["config", "--get", `branch.${branch}.${key}`]);
+      if (result.code !== 0 && result.code !== 1) return { reason: `개발 기준 브랜치의 추적 원격을 읽지 못했습니다(${branch}).`, fix: "저장소 상태와 Git 오류를 확인한 뒤 다시 보고하세요." };
+      const name = lines(result.stdout)[0];
+      if (name && known.has(name)) names.add(name);
+    }
+    if (branch === base && !names.size)
+      return { reason: `개발 기준 브랜치(${base})의 추적 원격이 설정돼 있지 않아 공개 원격이 개발 원격인지 구별할 수 없습니다.`, fix: `개발 저장소에서 기준 브랜치의 추적 원격을 설정하세요(git branch --set-upstream-to=<원격>/${base} ${base}).` };
+  }
+  return names;
+}
+
 /** Null when the push destination is not a development remote; otherwise the reason. */
-export async function destinationProblem(input: DestinationInput): Promise<{ reason: string; fix: string } | { unreadable: true } | null> {
+export async function destinationProblem(input: DestinationInput): Promise<Problem | { unreadable: true } | null> {
   const dev = await remoteUrls(input.development);
   const pub = input.sameCommon ? dev : await remoteUrls(input.target);
   const push = await pushUrl(input.target, input.remote);
   if (!dev || !pub || !push) return { unreadable: true };
+  // A checkout that shares the development repository's configuration shares its remotes: the development remote is the one
+  // the development side tracks, whatever name the public checkout gives it.
+  let tracked = new Set<string>();
+  if (input.sameCommon) {
+    const found = await trackedRemotes(input.development, input.branches ?? [], dev);
+    if (!(found instanceof Set)) return found;
+    tracked = found;
+    if (tracked.has(input.remote))
+      return { reason: `공개 대상 원격(${input.remote})이 개발 저장소가 추적하는 개발 원격입니다. 같은 저장소의 worktree라도 개발 원격으로는 공개 후보를 보내지 않습니다.`,
+        fix: "공개 후보는 개발 원격과 다른 주소의 별도 원격을 만들어 그 원격으로 보내세요(git remote add <이름> <공개 원격 주소>)." };
+  }
   const devSet = new Map<string, string>();
   for (const [name, urls] of dev) {
-    // The public remote of a checkout that shares the development repository's configuration is not a development remote by itself.
-    if (input.sameCommon && name === input.remote) continue;
+    // Without tracking information, a remote of the shared configuration that carries the target's own name is the public remote.
+    if (input.sameCommon && name === input.remote && !tracked.has(name)) continue;
     for (const url of urls) devSet.set(await normalizedLocation(url), name);
   }
   const destination = await normalizedLocation(push);
