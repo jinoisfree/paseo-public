@@ -204,6 +204,20 @@ test('AT7-03 (a)-(g),(i),(j),(k),(m),(n) a refused public candidate is not appro
   assert.equal(cases.length, 0);
 });
 
+test('AT7-03 (f1)/(f2) contract 8, which has no outcome, is refused by the same function with the same reasons', async t => {
+  for (const [label, why, records] of [
+    ['(f1) contract 8: development-side checks missing', /개발 쪽 필수 검사 기록이 없거나/, async (p, dev, pub) => [await p.record(p.publicRepository, pub)]],
+    ['(f2) contract 8: public-side checks missing', /공개 쪽 필수 검사 기록이 없거나/, async (p, dev, pub) => [await p.record(p.tree, dev)]],
+  ]) {
+    const p = await publicPush(t, { contract: 8 });
+    assert.equal(p.parent.contract, 8);
+    const dev = p.mergeAll(), pub = await p.candidate();
+    await press(p, { developmentCommit: dev, commit: pub, verification: await records(p, dev, pub) });
+    await refused(t, p, label, why);
+    assert.equal((await p.view()).outcome, undefined);
+  }
+});
+
 /** A public candidate that carries development history: the candidate is built in a worktree of the development repository. */
 async function carrying(t, label, why, build) {
   const p = await publicPush(t, { kind: 'worktree' });
@@ -294,7 +308,7 @@ test('AT7-03 the refusals all read differently (no two cases share a reason)', a
   for (const [label, reason] of reasons) {
     const key = reason.replace(/[0-9a-f]{12}|\b[A-Z]\b/g, '#');
     // (f2)/(g)/(l) are different causes of one public-side symptom; their labels stay distinct even if the symptom's wording is shared.
-    if (/^\((g|l|m)\)/.test(label)) continue;
+    if (/^\((g|l|m)\)/.test(label) || /contract 8/.test(label)) continue;
     assert.equal(seen.has(key), false, `${label} repeats the reason of ${seen.get(key)}: ${reason}`);
     seen.set(key, label);
   }
