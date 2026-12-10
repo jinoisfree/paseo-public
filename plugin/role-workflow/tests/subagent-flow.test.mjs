@@ -156,9 +156,26 @@ test('AC5 after three returns the task stops for the user instead of looping', a
     assert.equal((await f.live()).pending?.role, 'execute', `return ${i}`);
   }
   await answerMain(f, 'execute', 'result', {});
-  const w = await f.live();
+  let w = await f.live();
   assert.equal(w.status, 'needs_input');
   assert.match(w.detail, /3회 되돌린 뒤에도/);
+  // The user's resume starts a fresh set of returns and sends the same reasons to the executor, not to the planner.
+  assert.equal(w.asker, null, 'the stop is not a question anybody must answer');
+  // eb4e5c1 recorded the same stop as the planner's question; such a stored task resumes plainly too.
+  w.asker = 'plan';
+  const executor = w.execute.id, plannerBefore = received(f, 'A').length, executorBefore = received(f, executor).length;
+  await f.engine.control(f.id, 'resume');
+  await f.settle();
+  w = await f.live();
+  assert.equal(w.subagents.repairs, 0);
+  assert.equal(w.pending?.role, 'execute');
+  assert.match(w.pending.prompt, /하위 에이전트 대조 실패/);
+  assert.match(w.pending.prompt, /금지 대상이 아니라 의무다/);
+  assert.equal(received(f, executor).length, executorBefore + 1, 'the reasons reached the executor once more');
+  assert.equal(received(f, 'A').length, plannerBefore, 'the planner was not asked to continue');
+  // A matching report after the resume reaches the planner.
+  await answerMain(f, 'execute', 'result', { subagentRuns: branches.map(b => ({ branch: b.id, provider: 'codex', model: 'builder', effort: 'high', files: [] })) });
+  assert.equal((await f.live()).pending?.role, 'plan');
 });
 
 test('AC8 a retired contract 9 parallel task loads read-only: nothing runs, nothing is offered, its files stay byte for byte', async t => {

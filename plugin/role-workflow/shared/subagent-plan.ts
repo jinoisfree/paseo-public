@@ -153,6 +153,15 @@ export function subagentRunProblems(input: {
   return [...new Set(problems)].slice(0, 12);
 }
 
+/** The message that returns a mismatching result to the executor, with every reason. */
+export function subagentReturn(problems: readonly string[]) {
+  return [
+    "[병렬개발 · 하위 에이전트 대조 실패] 결과를 계획 담당에게 넘기지 않았습니다. 아래를 고친 뒤 result를 다시 보고하세요.",
+    ...problems.map(problem => "- " + problem),
+    "갈래용 하위 에이전트 생성은 금지 대상이 아니라 의무다. 배정대로 하위 에이전트를 실행하고, 담당 밖 변경은 되돌리거나 해당 갈래의 하위 에이전트가 다시 처리하게 하며, subagentRuns에는 실제로 실행한 하위 에이전트만 적는다.",
+  ].join("\n");
+}
+
 /** The assignment the executor receives with the plan; the same text goes into the task's handoff record. */
 export function subagentAssignment(plan: SubagentPlan, choices: Record<string, SubagentChoice>, provider: "codex" | "claude") {
   const tool = provider === "claude" ? "Agent 도구(model은 별칭, effort)" : "spawn_agent(model, reasoning_effort)";
@@ -166,6 +175,7 @@ export function subagentAssignment(plan: SubagentPlan, choices: Record<string, S
   return [
     "[병렬개발 · 하위 에이전트 배정]",
     `갈래마다 ${tool}로 하위 에이전트를 반드시 하나 이상 만들어 아래 모델·추론을 그대로 지정한다. 직접 구현으로 대신하지 않는다. 지정할 수 없으면 구현하지 말고 result로 차단을 보고한다.`,
+    "이 하위 에이전트 생성은 자동화 규칙의 '호스트가 관리하는 다른 담당 대화를 직접 실행하지 않는다'는 금지에 해당하지 않는다. 그 금지는 계획·검증 담당 같은 다른 담당 대화에 대한 것이며, 갈래용 하위 에이전트는 이 대화 안에서 만드는 구현 수단이자 의무다.",
     "하위 에이전트는 같은 작업 폴더에서 담당 파일만 고치며 커밋·푸시·수락 기준 수정을 하지 않는다. 전체 diff 확인·전체 검사·커밋은 구현 담당이 한다.",
     ...lines,
     plan.sharedFiles.length ? `구현 담당만 고치는 공유 파일: ${plan.sharedFiles.join(", ")}` : "",

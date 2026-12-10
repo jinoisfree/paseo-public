@@ -54,6 +54,8 @@ export function automationBlock(gated = false, contract = 0): string {
   let instructions = contract >= 7
     ? AUTOMATION_INSTRUCTIONS.replace(LEGACY_FIRST_PLAN_GUIDE, "첫 plan은 호스트가 보관했다가 사용자의 화면 승인이나 미리 한 예약에 따라 전달한다.")
     : AUTOMATION_INSTRUCTIONS;
+  // Contracts with parallel development name exactly what the ban covers: branch sub-agents are the executor's duty.
+  if (contract >= 8) instructions = instructions.replace("너는 다른 에이전트를 직접 실행하거나 메시지를 보내지 않는다.", "너는 호스트가 관리하는 다른 담당 대화(계획·구현·검증 담당)를 직접 실행하거나 그 대화에 메시지를 보내지 않는다. 병렬개발에서 구현 담당이 실행 지시의 배정대로 만드는 갈래용 하위 에이전트는 이 금지에 해당하지 않으며 구현 담당의 의무다.");
   if (contract >= 8) instructions = instructions.replace("</paseo-automation-v1>",
     "병렬개발(진행 방식이 병렬개발인 작업)에서 계획 담당은 구현 전 plan 상태 블록마다 branches([{id,title,files,dependsOn,difficulty}])를 넣는다. 갈래는 2~6개, ID는 대문자로 시작하는 대문자·숫자 1~8자, files는 저장소 기준 상대 경로(파일 또는 디렉터리)이며 갈래끼리 겹치지 않고 dependsOn(선행 갈래)은 최대 하나다. 구현 담당만 고칠 공유 파일은 sharedFiles에 적는다. 모델 이름은 적지 않는다(사용자가 화면에서 갈래별로 고른다). 구현 담당은 전달받은 배정대로 갈래마다 하위 에이전트를 만들어 지정 모델·추론을 그대로 쓰고, result 상태 블록에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. 호스트가 실제 변경 파일과 대조해 맞지 않으면 계획 담당에게 넘기지 않고 구현 담당에게 되돌린다.\n</paseo-automation-v1>");
   if (contract >= 9) instructions = instructions.replace("</paseo-automation-v1>",

@@ -1,5 +1,5 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { MAX_RUN_REPAIRS, defaultChoices, subagentAssignment, subagentPlanProblem, subagentRunProblems, subagentRunSchema, subagentStateSchema, type SubagentPlan } from "../shared/subagent-plan";
+import { MAX_RUN_REPAIRS, defaultChoices, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunSchema, subagentStateSchema, type SubagentPlan } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { removeBranchWorktree, git } from "./git";
@@ -2451,6 +2451,7 @@ export class WorkflowEngine {
     w.planFingerprint = "";
     w.repeatedPlans = 0;
     w.status = "active";
+    this.retrySubagentReturn(w);
     if (w.execute && w.execute.workspaceId === null) await this.executorChoice.restoreExecutor(w);
     return true;
   }
@@ -3536,6 +3537,17 @@ export class WorkflowEngine {
     if (automates(w)) await this.keepMoving(w);
     return w.status;
   }
+  /**
+   * A parallel task stopped after its last sub-agent return: the user's resume grants a fresh set of returns and sends the
+   * same reasons to the executor again, instead of waiting on a planner that has nothing to answer.
+   */
+  private retrySubagentReturn(w: Workflow) {
+    const stopped = w.subagents;
+    if (!stopped?.issue || stopped.repairs <= MAX_RUN_REPAIRS || w.pending || w.inbox || !w.execute) return;
+    stopped.repairs = 0;
+    w.asker = null;
+    this.queue(w, "execute", subagentReturn(stopped.issue.split("\n")), "execute", true);
+  }
   private async prepareResume(w: Workflow, automatic: boolean) {
     if (!automatic) {
       w.recoveryCheck = null;
@@ -3554,6 +3566,7 @@ export class WorkflowEngine {
       if (member?.compaction && !this.compacting.has(member.id)) member.compaction = null;
     }
     w.status = "active";
+    if (!automatic) this.retrySubagentReturn(w);
     if (w.execute && w.execute.workspaceId === null) await this.executorChoice.restoreExecutor(w);
     if (w.planIssue) {
       const issue = w.planIssue;
@@ -3590,7 +3603,9 @@ export class WorkflowEngine {
     }
     if (message && w.pending?.stage === "sending")
       throw new Error("전달 중인 요청이 있습니다. 답변 없이 재개하여 전달 상태를 먼저 확인하세요.");
-    if (!message && w.asker && !w.pending && !w.inbox)
+    // A parallel task stopped after its last sub-agent return (an earlier build recorded it as the planner's question) resumes plainly.
+    const subagentStop = !!w.subagents?.issue && w.subagents.repairs > MAX_RUN_REPAIRS;
+    if (!message && w.asker && !w.pending && !w.inbox && !subagentStop)
       throw new Error(
         "답변을 기다리는 질문이 있습니다. 답변을 입력해 재개하거나 그 대화에 직접 답하세요.",
       );
@@ -4834,16 +4849,13 @@ export class WorkflowEngine {
     state.issue = problems.join("\n");
     state.repairs++;
     if (state.repairs > MAX_RUN_REPAIRS) {
+      // A stop, not a question: nobody owes an answer, so a plain resume sends the reasons to the executor again.
       w.status = "needs_input";
-      w.asker = "plan";
+      w.asker = null;
       this.touch(w, `하위 에이전트 실행 기록이 ${MAX_RUN_REPAIRS}회 되돌린 뒤에도 배정과 맞지 않습니다. 확인 후 재개하세요.\n${state.issue}`);
       return true;
     }
-    this.queue(w, "execute", [
-      "[병렬개발 · 하위 에이전트 대조 실패] 결과를 계획 담당에게 넘기지 않았습니다. 아래를 고친 뒤 result를 다시 보고하세요.",
-      ...problems.map(problem => "- " + problem),
-      "담당 밖 변경은 되돌리거나 해당 갈래의 하위 에이전트가 다시 처리하게 하고, subagentRuns에는 실제로 실행한 하위 에이전트만 적는다.",
-    ].join("\n"), "execute", true);
+    this.queue(w, "execute", subagentReturn(problems), "execute", true);
     this.touch(w, `하위 에이전트 대조 실패로 구현 담당에게 되돌렸습니다 (${state.repairs}/${MAX_RUN_REPAIRS}).`);
     return true;
   }

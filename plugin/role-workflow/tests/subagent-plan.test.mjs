@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  subagentPlanProblem, subagentRunProblems, subagentAssignment, claudeAlias, defaultChoices, missingChoices, within,
+  subagentPlanProblem, subagentRunProblems, subagentAssignment, subagentReturn, claudeAlias, defaultChoices, missingChoices, within,
 } from '../shared/subagent-plan.ts';
+import { automationBlock } from '../server/protocol.ts';
 
 const branch = (id, files, dependsOn = []) => ({ id, title: `${id} 작업`, files, dependsOn, difficulty: '보통' });
 const plan = (branches, sharedFiles) => {
@@ -114,4 +115,20 @@ test('AC3 defaults follow the executor and every branch must end up with a model
   assert.deepEqual(missingChoices(null, {}), []);
   assert.equal(claudeAlias('claude-fable-5-2'), 'fable');
   assert.equal(claudeAlias('gpt-6.2-sol'), null);
+});
+
+test('the ban on running other agents names only the other host-managed conversations; branch sub-agents are a duty', () => {
+  // Contracts before 8 keep their exact bytes; they have no parallel development.
+  assert.match(automationBlock(true, 7), /너는 다른 에이전트를 직접 실행하거나 메시지를 보내지 않는다/);
+  for (const contract of [8, 10]) {
+    const block = automationBlock(true, contract);
+    assert.doesNotMatch(block, /너는 다른 에이전트를 직접 실행하거나 메시지를 보내지 않는다/);
+    assert.match(block, /호스트가 관리하는 다른 담당 대화\(계획·구현·검증 담당\)를 직접 실행하거나/);
+    assert.match(block, /갈래용 하위 에이전트는 이 금지에 해당하지 않으며 구현 담당의 의무다/);
+  }
+  const p = plan([branch('A', ['a']), branch('B', ['b'])]);
+  assert.match(subagentAssignment(p, {}, 'codex'), /금지에 해당하지 않는다/);
+  const back = subagentReturn(['갈래 A를 하위 에이전트로 실행한 기록이 없습니다.']);
+  assert.match(back, /- 갈래 A를 하위 에이전트로 실행한 기록이 없습니다\./);
+  assert.match(back, /금지 대상이 아니라 의무다/);
 });
