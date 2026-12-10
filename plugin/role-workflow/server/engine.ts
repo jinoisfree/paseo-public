@@ -1,12 +1,14 @@
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { MAX_RUN_REPAIRS, defaultChoices, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunSchema, subagentStateSchema, type SubagentPlan } from "../shared/subagent-plan";
+import { MAX_RUN_REPAIRS, defaultChoices, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, type SubagentChoice, type SubagentPlan } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { removeBranchWorktree, git } from "./git";
+import { observeSubagentTiming } from "./subagent-timing";
 import { preserveEvidence } from "./worktree-cleanup";
 import { canonicalDecision, decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
 import { recommendedSettings } from "../shared/recommended";
+import { resolveModelFromCatalog } from "./model-resolution";
 import { unknownData } from "./data-records";
 import { compressionDecision, type ContextUsage } from "../shared/compression";
 import { executorSelectionSchema, selectionStageLabel, type ExecutorSelection, type SelectionStage } from "../shared/executor-selection";
@@ -81,6 +83,10 @@ import { ManagedPushes } from "./managed-pushes";
 import { GeneralMode } from "./general-mode";
 import { PushAudit } from "./push-audit";
 import { Archives } from "./archives";
+
+// Older engines strip evidence when saving. The marker blocks HEAD comparison
+// in older engines and distinguishes the lost baseline from a legacy task.
+const SUBAGENT_EVIDENCE_REQUIRED = "role-workflow:subagent-evidence-v1";
 
 const memberSchema = z.object({
   id: z.string(),
@@ -1279,7 +1285,15 @@ export class WorkflowEngine {
       planAgentId: w.plan?.id,
       executeAgentId: w.execute?.id,
       reviewerAgentId: w.reviewer?.id,
-      ...(w.subagents ? { subagents: w.subagents } : {}),
+      ...(w.subagents ? { subagents: {
+        ...w.subagents,
+        evidence: w.subagents.evidence && {
+          approvalId: w.subagents.evidence.approvalId,
+          planHash: w.subagents.evidence.planHash,
+          comparison: w.subagents.evidence.comparison,
+          timing: w.subagents.evidence.timing,
+        },
+      } } : {}),
     };
     const serializedHandoff = JSON.stringify(handoff);
     if (serializedHandoff !== this.savedHandoffs.get(w.id)) {
@@ -1488,7 +1502,15 @@ export class WorkflowEngine {
         if (plan && !plan.branches.some(branch => branch.id === id)) return { ok: false, detail: `계획에 없는 갈래 ${id}의 모델을 골랐습니다.` };
         if (!pick.model.trim()) return { ok: false, detail: `갈래 ${id}의 모델을 고르세요.` };
       }
-      w.subagents.choices = { ...w.subagents.choices, ...choice.subagents };
+      const picked = { ...w.subagents.choices, ...choice.subagents };
+      if (plan && draft.provider && draft.thinking !== null) {
+        try {
+          await this.checkedSubagentChoices(w, plan, draft.provider, { model: draft.model, thinking: draft.thinking }, picked);
+        } catch (error) {
+          return { ok: false, detail: String(error) };
+        }
+      }
+      w.subagents.choices = picked;
     }
     w.selectionDraft = draft;
     if (choice.placement !== undefined) w.reservedPlacement = choice.placement;
@@ -1530,8 +1552,16 @@ export class WorkflowEngine {
       }
     }
     // Branches the user left at the default run with the executor's own model and reasoning.
-    if (w.subagents?.plan)
-      w.subagents.choices = { ...defaultChoices(w.subagents.plan, { model: draft.model, thinking: draft.thinking ?? "" }), ...w.subagents.choices };
+    if (w.subagents?.plan) {
+      try {
+        w.subagents.choices = await this.checkedSubagentChoices(w, w.subagents.plan, draft.provider, { model: draft.model, thinking: draft.thinking });
+      } catch (error) {
+        w.implementationReserved = false;
+        this.touch(w, String(error));
+        await this.save();
+        return { ok: false, detail: w.detail };
+      }
+    }
     w.selection = structuredClone(draft);
     w.approvedHold = holdId;
     if (capabilities(w).planReview) w.implementationReserved = false;
@@ -4139,9 +4169,9 @@ export class WorkflowEngine {
     pending.budgetCharged = !standalone;
     pending.sourcePendingId ??= pending.id;
     pending.stage = "sending";
-    // The changed files of a contract 10 parallel task are read from the executor folder's HEAD when its instruction left.
-    if (pending.role === "execute" && w.subagents?.plan && !w.subagents.base)
-      w.subagents.base = (await this.probe?.identity?.(workFolder(w)))?.head ?? "";
+    const parallelEvidence = pending.role === "execute" ? w.subagents?.evidence : undefined;
+    if (parallelEvidence && parallelEvidence.baseline === undefined)
+      parallelEvidence.baseline = await this.probe?.captureSubagentBaseline?.(workFolder(w)).catch(() => null) ?? null;
     const tracked = !!channel;
     if (!tracked) await this.save();
     const continuation = "현재 대화의 상태와 이미 끝낸 작업을 확인하고 사용 한도에 막힌 지점부터 이어가세요. 완료한 명령·변경·푸시를 반복하지 말고, 새 질문이나 승인이 필요하면 기다리세요.";
@@ -4645,7 +4675,7 @@ export class WorkflowEngine {
       return;
     }
     if (d?.status === "plan" && role === "plan" && pending.role === "execute" &&
-        (pending.stage !== "queued" || (w.planConflict && w.planConflict.stage !== "resolved")) && d.next !== w.lastInstruction) {
+        (pending.stage !== "queued" || (w.planConflict && w.planConflict.stage !== "resolved")) && !this.sameInstruction(w, d)) {
       const reason = "실행 중인 지시와 새 계획이 충돌합니다. 새 계획은 적용하지 않았습니다. 기존 실행의 결과를 먼저 검토한 뒤 계획 담당이 재확정해야 합니다.";
       if (!w.planConflict || w.planConflict.stage === "resolved") {
         w.planConflict = { pendingId: pending.id, agentId: inbox.agentId, key: inbox.key,
@@ -4680,7 +4710,7 @@ export class WorkflowEngine {
   ): Promise<boolean> {
     const queued = pending.stage === "queued";
     // Repeating the plan that is already out is not a new plan.
-    const revised = d.status === "plan" && d.next !== w.lastInstruction;
+    const revised = d.status === "plan" && !this.sameInstruction(w, d);
     if (d.status === "complete") {
       w.pending = null;
       await this.complete(w, d, "plan");
@@ -4699,6 +4729,12 @@ export class WorkflowEngine {
       w.asker = null;
     } else return false;
     return true;
+  }
+  private sameInstruction(w: Workflow, d: Decision): boolean {
+    if (d.next !== w.lastInstruction) return false;
+    if (!w.subagents?.plan) return true;
+    const checked = subagentPlanProblem(d);
+    return "plan" in checked && canonicalDecision(checked.plan) === canonicalDecision(w.subagents.plan);
   }
   private sideDecision(w: Workflow, role: Role, text: string): Decision | null {
     try {
@@ -4725,11 +4761,10 @@ export class WorkflowEngine {
     }
     try {
       const d = parseDecision(inbox.text);
-      // Contract 10 parallel development: every plan before the executor starts carries the branches it will run.
-      if (w.subagents && role === "plan" && d.status === "plan" && this.firstPlan(w)) {
+      if (w.subagents && role === "plan" && d.status === "plan") {
         const checked = subagentPlanProblem(d);
         if ("problem" in checked) throw new DecisionError(`병렬개발 갈래 계획 오류: ${checked.problem}`);
-        this.adoptSubagentPlan(w, checked.plan, decisionHash(d));
+        if (this.firstPlan(w)) this.adoptSubagentPlan(w, checked.plan, decisionHash(d));
       }
       const assignmentError = this.assignmentError(w, role, d);
       // A correlated review answer settles the proposal even when note retains its existing rejection.
@@ -4812,7 +4847,7 @@ export class WorkflowEngine {
     if (d.status === "result" && !d.planReview) w.lastResult = report;
     return report;
   }
-  /** Keeps the branches of the newest plan before the executor starts; choices of branches that are gone are dropped. */
+  /** Reflects the held first plan on the approval card. */
   private adoptSubagentPlan(w: Workflow, plan: SubagentPlan, hash: string) {
     const state = w.subagents!;
     const ids = new Set(plan.branches.map(branch => branch.id));
@@ -4820,6 +4855,23 @@ export class WorkflowEngine {
     state.plan = plan;
     state.planHash = hash;
     state.issue = "";
+  }
+  private async checkedSubagentChoices(w: Workflow, plan: SubagentPlan, provider: "codex" | "claude", fallback: SubagentChoice,
+    picked = w.subagents?.choices ?? {}) {
+    const models = await this.executorChoice.catalog(w, provider);
+    const choices = defaultChoices(plan, fallback);
+    for (const branch of plan.branches) {
+      const choice = picked[branch.id] ?? choices[branch.id];
+      try {
+        const model = resolveModelFromCatalog({ provider: `${provider}/${choice.model}`, thinkingOptionId: choice.thinking }, models);
+        if (!choice.thinking && models.find(entry => entry.id === model)?.thinkingOptions?.length)
+          throw new Error("지원하는 추론 수준을 확인하세요.");
+      } catch (error) {
+        throw new Error(`갈래 ${branch.id}의 모델·추론 선택을 확인하세요. ${error instanceof Error ? error.message : String(error)}`);
+      }
+      choices[branch.id] = choice;
+    }
+    return choices;
   }
   /**
    * Compares the executor's sub-agent report with the plan, the user's choices and the files that really changed since
@@ -4829,19 +4881,39 @@ export class WorkflowEngine {
   private async returnSubagentResult(w: Workflow, d: Decision): Promise<boolean> {
     const state = w.subagents!;
     const plan = state.plan!;
-    const provider = (w.execute?.config.provider.split("/")[0] ?? "codex") === "claude" ? "claude" as const : "codex" as const;
+    const provider = this.executorProvider(w);
     const folder = workFolder(w);
-    const changed = state.base ? await this.probe?.changedFiles?.(folder, state.base) ?? null : null;
-    const reported = d.subagentRuns;
-    const merged = reported === undefined ? state.runs : [...state.runs, ...reported];
+    const evidence = state.evidence;
+    const exact = !!evidence || state.base === SUBAGENT_EVIDENCE_REQUIRED;
+    const changed = exact
+      ? evidence?.baseline != null && evidence.planHash === state.planHash
+        ? await this.probe?.compareSubagentBaseline?.(folder, evidence.baseline).catch(() => null) ?? null
+        : null
+      : state.base ? await this.probe?.changedFiles?.(folder, state.base) ?? null : null;
+    const reported = d.subagentRuns === undefined ? undefined : subagentRunReportSchema.safeParse(d.subagentRuns);
+    const merged = reported?.success ? replaceSubagentRuns(state.runs, reported.data) : state.runs;
     const root = (await this.probe?.identity?.(folder))?.root ?? folder;
-    const docs = path.relative(root, path.resolve(root, planDocumentFolder(w.id, { next: w.lastInstruction, handoff: "" })));
+    const documentFolder = evidence?.documentFolder ?? planDocumentFolder(w.id, { next: w.lastInstruction, handoff: "" });
+    const docs = path.relative(root, path.resolve(root, documentFolder));
     const problems = subagentRunProblems({ plan, choices: state.choices, provider,
-      runs: merged.length || reported !== undefined ? merged : undefined, changed: changed ?? [], allowed: docs && !docs.startsWith("..") ? [docs] : [] });
-    if (changed === null) problems.push("기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다. 작업 폴더의 Git 상태를 확인하세요.");
+      runs: reported && !reported.success ? d.subagentRuns : merged.length || reported ? merged : undefined,
+      changed, exact, allowed: docs && docs !== ".." && !docs.startsWith(".." + path.sep) && !path.isAbsolute(docs) ? [docs] : [] });
+    if (reported?.success) {
+      const valid = subagentRunReportSchema.safeParse(merged.filter(run => plan.branches.some(branch => branch.id === run.branch)));
+      if (valid.success) state.runs = valid.data;
+    }
+    if (evidence) evidence.comparison = changed === null ? "unavailable" : undefined;
+    if (changed === null) problems.push(exact
+      ? evidence?.baseline != null
+        ? "Git 변경 확인 불가: 현재 작업 폴더의 변경 근거를 읽지 못했습니다. 파일을 보존한 상태에서 Git 상태를 확인하세요."
+        : "Git 변경 확인 불가: 승인 당시 기준이 없습니다. 파일을 보존하고 계획 담당에게 기준을 새로 기록할 실행 계획을 요청하세요."
+      : "기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다. 작업 폴더의 Git 상태를 확인하세요.");
     if (!problems.length) {
-      const parsed = z.array(subagentRunSchema).safeParse(merged);
-      state.runs = parsed.success ? parsed.data.slice(-60) : state.runs;
+      if (evidence) {
+        evidence.comparison = "matched";
+        // The public provider API exposes no verified branch binding plus child lifecycle times.
+        evidence.timing = observeSubagentTiming(plan.branches);
+      }
       state.issue = "";
       state.repairs = 0;
       return false;
@@ -4887,7 +4959,7 @@ export class WorkflowEngine {
     const held = role === "plan" ? w.held : null;
     if (held) w.held = null;
     const proceeds =
-      d.status === "continue" || (d.status === "plan" && d.next === w.lastInstruction);
+      d.status === "continue" || (d.status === "plan" && this.sameInstruction(w, d));
     if (d.status === "complete") await this.complete(w, d, role);
     else if (held && proceeds) w.pending = held;
     else if (d.status === "continue") this.queue(w, role, d.next, w.phase);
@@ -4905,7 +4977,18 @@ export class WorkflowEngine {
     const folder = w.planReview.path ? path.dirname(w.planReview.path)
       : planDocumentFolder(w.id, { next: w.lastInstruction, handoff: w.plan?.handoff ?? "" });
     const instruction = w.contract >= 7 ? REVIEW.replace("작업 문서 폴더에 verdict.md", path.join(folder, "verdict.md")) : REVIEW;
-    this.queue(w, "plan", instruction + (await this.evidence(w)) + conflict, "review");
+    const subagents = w.subagents;
+    let parallel = "";
+    if (subagents?.plan) {
+      const comparison = subagents.evidence?.comparison;
+      const legacy = !subagents.evidence && !!subagents.base && subagents.base !== SUBAGENT_EVIDENCE_REQUIRED;
+      const files = comparison === "matched" ? "승인된 계획의 시작 기준과 일치"
+        : comparison === "unavailable" || subagents.base === SUBAGENT_EVIDENCE_REQUIRED && !subagents.evidence ? "확인 불가"
+          : legacy && !subagents.issue ? "구형 기준(시작 HEAD)으로 검토됨" : "대조 결과 대기";
+      const branches = subagents.plan.branches.map(branch => branch.id).join(", ");
+      parallel = `\n\n병렬개발 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
+    }
+    this.queue(w, "plan", instruction + parallel + (await this.evidence(w)) + conflict, "review");
   }
   private async complete(w: Workflow, d: Decision, role: Role) {
     if (automates(w) && w.contract >= 2 && role === "plan") {
@@ -4993,6 +5076,13 @@ export class WorkflowEngine {
     inbox: NonNullable<Workflow["inbox"]>,
     replaces: boolean,
   ) {
+    const branchPlan = w.subagents ? subagentPlanProblem(d) : null;
+    if (branchPlan && "problem" in branchPlan) {
+      this.touch(w, `병렬개발 갈래 계획 오류: ${branchPlan.problem}`);
+      w.status = "needs_input";
+      w.asker = "plan";
+      return;
+    }
     const settings = await this.startSettings(w.cwd, w.plan?.config.provider ?? "claude");
     if (this.firstPlan(w) && w.heldApproval?.inboxKey !== inbox.key) {
       this.invalidateApproval(w);
@@ -5015,6 +5105,23 @@ export class WorkflowEngine {
       w.asker = "plan";
       this.touch(w, "구현 담당이 정해지지 않았습니다. 구현 에이전트·모델·추론을 선택한 뒤 인계하세요.");
       return;
+    }
+    let subagentChoices: Record<string, SubagentChoice> | undefined;
+    if (branchPlan && w.subagents) {
+      const selected = this.executorChoice.selectedExecutor(w);
+      const provider = this.executorProvider(w);
+      const fallback = {
+        model: w.execute?.config.provider.split("/")[1] ?? selected?.model ?? "",
+        thinking: w.execute?.config.thinkingOptionId ?? selected?.thinking ?? "",
+      };
+      try {
+        subagentChoices = await this.checkedSubagentChoices(w, branchPlan.plan, provider, fallback);
+      } catch (error) {
+        w.status = "needs_input";
+        w.asker = "plan";
+        this.touch(w, String(error));
+        return;
+      }
     }
     if (!replaces && (await this.reassessRepeatedPlan(w, d))) return;
     if (!replaces && w.cycles >= settings.maxCycles) {
@@ -5086,6 +5193,14 @@ export class WorkflowEngine {
         await this.rememberProject(w, true);
       }
       const note = w.resumeNote;
+      if (branchPlan && w.subagents && subagentChoices) {
+        const hash = w.heldApproval?.decisionHash ?? decisionHash(d);
+        this.adoptSubagentPlan(w, branchPlan.plan, hash);
+        Object.assign(w.subagents, {
+          choices: subagentChoices, base: SUBAGENT_EVIDENCE_REQUIRED, runs: [], repairs: 0,
+          evidence: { approvalId: inbox.key, planHash: hash, documentFolder: planDocumentFolder(w.id, d) },
+        });
+      }
       w.limitPlan = "";
       w.selectionPlan = "";
       w.heldApproval = null;

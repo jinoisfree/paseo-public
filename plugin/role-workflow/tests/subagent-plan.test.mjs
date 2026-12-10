@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   subagentPlanProblem, subagentRunProblems, subagentAssignment, subagentReturn, claudeAlias, defaultChoices, missingChoices, within,
+  replaceSubagentRuns, subagentRunReportSchema, subagentStateSchema,
 } from '../shared/subagent-plan.ts';
 import { automationBlock } from '../server/protocol.ts';
 
@@ -93,6 +94,72 @@ test('AC5 a Claude report may name the Agent tool family alias of the chosen ful
   assert.match(subagentRunProblems({ plan: p2(), choices: claude, provider: 'claude', runs: wrong, changed: [] })[0], /모델\(haiku\)/);
   // A Codex model never matches by family.
   assert.match(subagentRunProblems({ plan: p2(), choices, provider: 'codex', runs: [{ ...runs[0], model: 'gpt-5.6' }, runs[1]], changed: [] })[0], /모델/);
+});
+
+test('approval-scoped comparison names omitted changes and report paths without a final change', () => {
+  const input = { plan: p2(), choices, provider: 'codex', runs, changed: ['src/a/y.ts', 'src/b.ts', 'outside.ts'] };
+  assert.deepEqual(subagentRunProblems({ ...input, exact: true }), [
+    '갈래 A가 보고한 src/a/x.ts의 최종 변경이 없습니다. files를 정정하세요.',
+    '갈래 A의 실제 변경 파일 src/a/y.ts이 보고에서 빠졌습니다.',
+    '실제 변경 파일 outside.ts이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다. 변경 원인과 소유 범위를 확인하세요.',
+  ]);
+  assert.equal(subagentRunProblems(input).length, 1);
+  assert.deepEqual(subagentRunProblems({ ...input, exact: true, changed: null }), []);
+  assert.match(subagentRunProblems({ ...input, exact: true, runs: [runs[1]] }).join('\n'), /갈래 A의 실제 변경 파일 src\/a\/y\.ts/);
+});
+
+test('approval-scoped reports must leave effort empty when the approved model has no reasoning options', () => {
+  const reported = { ...runs[0], files: [] };
+  const input = { plan: plan([branch('A', ['src/a'])]), choices: { A: { model: reported.model, thinking: '' } },
+    provider: 'codex', runs: [reported], changed: [] };
+  assert.deepEqual(subagentRunProblems(input), []);
+  assert.match(subagentRunProblems({ ...input, exact: true })[0], /갈래 A의 추론\(low\).*추론 없음/);
+  assert.deepEqual(subagentRunProblems({ ...input, exact: true, runs: [{ ...reported, effort: '' }] }), []);
+});
+
+test('comparison preserves path whitespace, control characters, Korean names, and both sides of a move', () => {
+  const files = ['src/a/ 한글.ts ', 'src/a/이동\t전\n.ts', 'src/a/이동\t후\n.ts'];
+  const reported = [{ ...runs[0], files }, runs[1]];
+  const input = { plan: p2(), choices, provider: 'codex', runs: subagentRunReportSchema.parse(reported), exact: true };
+  assert.deepEqual(input.runs, reported);
+  assert.deepEqual(subagentRunProblems({ ...input, changed: [...files, 'src/b.ts'] }), []);
+  const [overReport, omission] = subagentRunProblems({ ...input, changed: [files[0], `${files[1]} `, files[2], 'src/b.ts'] });
+  assert.ok(overReport.includes(JSON.stringify(files[1])));
+  assert.ok(omission.includes(JSON.stringify(`${files[1]} `)));
+  assert.equal(overReport.includes('\n'), false);
+});
+
+test('an empty branch report and the parent’s permitted paths need no reported files', () => {
+  const input = { plan: plan([branch('A', ['docs']), branch('B', ['src/b.ts'])], ['index.ts']), choices, provider: 'codex', exact: true,
+    runs: [{ ...runs[0], files: [] }, runs[1]], changed: ['index.ts', 'docs/changes/t/impl-report.md', 'src/b.ts'], allowed: ['docs/changes/t'] };
+  assert.deepEqual(subagentRunProblems(input), []);
+  assert.match(subagentRunProblems({ ...input, changed: [...input.changed, 'docs/changes/other/verdict.md'] })[0], /갈래 A의 실제 변경 파일 docs\/changes\/other\/verdict\.md/);
+  assert.match(subagentRunProblems({ ...input, runs: [{ ...runs[0], files: ['index.ts'] }, runs[1]] })[0], /담당 밖 파일 index\.ts/);
+});
+
+test('a correction replaces all records for the resubmitted branch and preserves other branches', () => {
+  const first = [runs[0], { ...runs[0], files: ['src/a/z.ts'] }, runs[1]];
+  const corrected = [{ ...runs[0], files: ['src/a/y.ts'] }, { ...runs[0], files: [] }];
+  const current = replaceSubagentRuns(first, corrected);
+  assert.deepEqual(current, [runs[1], ...corrected]);
+  assert.deepEqual(replaceSubagentRuns(current, corrected), current);
+  assert.deepEqual(subagentRunProblems({ plan: p2(), choices, provider: 'codex', runs: current, exact: true, changed: ['src/a/y.ts', 'src/b.ts'] }), []);
+});
+
+test('state preserves the approval identity, original paths, and distinct Git capture states', () => {
+  const stored = { enabled: true, plan: p2(), planHash: 'plan-hash', choices, base: 'legacy-head',
+    runs: [{ ...runs[0], files: ['src/a/ 한글\t\n.ts '] }] };
+  const roundTrip = value => subagentStateSchema.parse(JSON.parse(JSON.stringify(value)));
+  assert.equal(roundTrip(stored).evidence, undefined);
+  const evidence = { approvalId: 'approved-plan-1', planHash: stored.planHash, documentFolder: 'docs/changes/t' };
+  const snapshots = [undefined, null, { paths: ['src/a/ 한글\t\n.ts '] }];
+  for (const baseline of snapshots) {
+    const state = roundTrip({ ...stored, evidence: { ...evidence, baseline } });
+    assert.deepEqual(state.evidence, baseline === undefined ? evidence : { ...evidence, baseline });
+    assert.deepEqual(state.runs, stored.runs);
+    assert.deepEqual(state.choices, choices);
+  }
+  assert.equal(roundTrip({ ...stored, evidence: { ...evidence, approvalId: 'approved-plan-2' } }).evidence.approvalId, 'approved-plan-2');
 });
 
 test('AC3 the assignment names every branch, its model and reasoning, the Claude alias and the reporting duty', () => {

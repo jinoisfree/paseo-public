@@ -2,7 +2,7 @@ import { gitTestEnvironment } from "./git-test-environment.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile, chmod } from "node:fs/promises";
+import { mkdtemp, rm, writeFile, chmod, lstat, mkdir, readFile, realpath, rename, symlink, truncate, utimes } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { createRepoProbe } from "../server/git.ts";
@@ -208,6 +208,160 @@ async function childRepo(root, name) {
   git(child, "commit", "-qm", "first");
   return child;
 }
+
+test("subagent comparison preserves pre-existing dirty paths and detects independent index, content and mode edits", async t => {
+  const work = await childRepo(await parentFolder(t), "work");
+  for (const name of ["content", "index", "mode", "restored", "unchanged"])
+    await writeFile(path.join(work, name), "base");
+  git(work, "add", "--", ".");
+  git(work, "commit", "-qm", "tracked files");
+
+  for (const name of ["content", "index", "unchanged", "untracked"])
+    await writeFile(path.join(work, name), "left");
+  git(work, "add", "--", "unchanged");
+  await writeFile(path.join(work, "unchanged"), "base");
+  const savedTime = new Date("2025-01-05T00:00:00Z");
+  const content = path.join(work, "content");
+  await utimes(content, savedTime, savedTime);
+  const savedStat = await lstat(content);
+  const probe = createRepoProbe();
+  const capture = await probe.captureSubagentBaseline(work);
+  assert.ok(capture);
+  const baseline = JSON.parse(JSON.stringify(capture));
+  const index = path.join(work, ".git", "index");
+  const originalIndex = await readFile(index);
+  assert.deepEqual(await probe.compareSubagentBaseline(work, baseline), []);
+  assert.deepEqual(await readFile(index), originalIndex);
+
+  await writeFile(content, "edit");
+  await utimes(content, savedTime, savedTime);
+  assert.equal((await lstat(content)).size, savedStat.size);
+  assert.equal((await lstat(content)).mtimeMs, savedStat.mtimeMs);
+  git(work, "add", "--", "index");
+  await chmod(path.join(work, "mode"), 0o755);
+  await writeFile(path.join(work, "restored"), "temporary edit");
+  await writeFile(path.join(work, "restored"), "base");
+  await utimes(path.join(work, "unchanged"), savedTime, savedTime);
+  assert.deepEqual(await probe.compareSubagentBaseline(work, baseline), ["content", "index", "mode"]);
+  assert.equal(await readFile(path.join(work, "untracked"), "utf8"), "left");
+});
+
+test("subagent comparison keeps NUL-delimited paths for committed, staged and untracked moves", async t => {
+  const work = await childRepo(await parentFolder(t), "work \n");
+  const committed = "추적\t변경\n 한글 ";
+  const deleted = " 사라진\n파일 ";
+  const source = " 이동\t전 \n";
+  const destination = " 이동\n후 \t";
+  const untracked = " 구\t미추적\n 이름 ";
+  const renamed = " 새\n미추적\t 이름 ";
+  for (const file of [committed, deleted, source])
+    await writeFile(path.join(work, file), "base");
+  git(work, "add", "--", ".");
+  git(work, "commit", "-qm", "tracked names");
+  await writeFile(path.join(work, deleted), "dirty before");
+  await writeFile(path.join(work, untracked), "to move");
+  const probe = createRepoProbe();
+  const baseline = await probe.captureSubagentBaseline(work);
+  assert.ok(baseline);
+  assert.equal(baseline.root, await realpath(work));
+  await writeFile(path.join(work, committed), "committed change");
+  git(work, "commit", "--only", "-qm", "changed", "--", committed);
+  git(work, "mv", "--", source, destination);
+  await rm(path.join(work, deleted));
+  await rename(path.join(work, untracked), path.join(work, renamed));
+  assert.deepEqual(await probe.compareSubagentBaseline(work, baseline),
+    [committed, deleted, source, destination, untracked, renamed].sort());
+  assert.deepEqual(await probe.changedFiles(work, baseline.head),
+    [committed, deleted, source, destination, renamed].sort());
+});
+
+test("subagent comparison reads link targets as text and leaves files beyond a symlink untouched", async t => {
+  const root = await parentFolder(t);
+  const work = await childRepo(root, "work");
+  const outside = path.join(root, "outside");
+  await mkdir(outside);
+  await writeFile(path.join(outside, "file"), "outside");
+  await mkdir(path.join(work, "dir"));
+  await writeFile(path.join(work, "dir", "file"), "tracked");
+  git(work, "add", "--", ".");
+  git(work, "commit", "-qm", "tracked directory");
+  await symlink(path.join(outside, "file"), path.join(work, "link"));
+  const probe = createRepoProbe();
+  const baseline = await probe.captureSubagentBaseline(work);
+  assert.ok(baseline);
+  await truncate(path.join(outside, "file"), 65 * 1024 * 1024);
+  assert.deepEqual(await probe.compareSubagentBaseline(work, baseline), []);
+
+  await rm(path.join(work, "link"));
+  await symlink(path.join(outside, "missing"), path.join(work, "link"));
+  await rm(path.join(work, "dir"), { recursive: true });
+  await symlink(outside, path.join(work, "dir"));
+  assert.deepEqual(await probe.compareSubagentBaseline(work, baseline), ["dir", "dir/file", "link"]);
+  assert.equal((await lstat(path.join(outside, "file"))).size, 65 * 1024 * 1024);
+});
+
+test("subagent comparison fails closed for over-limit evidence and invalid saved baselines", async t => {
+  const root = await parentFolder(t);
+  const work = await childRepo(root, "work");
+  const another = await childRepo(root, "another");
+  const probe = createRepoProbe();
+  const baseline = await probe.captureSubagentBaseline(work);
+  assert.ok(baseline);
+  assert.equal(await probe.compareSubagentBaseline(another, baseline), null);
+  assert.equal(await probe.compareSubagentBaseline(work, { ...baseline, dirty: [["../outside", "0".repeat(64)]] }), null);
+  const large = path.join(work, "large");
+  await writeFile(large, "");
+  await truncate(large, 65 * 1024 * 1024);
+  assert.equal(await probe.captureSubagentBaseline(work), null);
+  assert.equal(await probe.compareSubagentBaseline(work, baseline), null);
+  assert.equal((await lstat(large)).size, 65 * 1024 * 1024);
+  await rm(large);
+
+  for (let i = 0; i < 401; i++) await writeFile(path.join(work, `file-${i}`), "evidence");
+  assert.equal(await probe.captureSubagentBaseline(work), null);
+  assert.equal(await probe.compareSubagentBaseline(work, baseline), null);
+  assert.equal(await readFile(path.join(work, "file-400"), "utf8"), "evidence");
+  assert.equal(await probe.captureSubagentBaseline(root), null);
+});
+
+test("subagent comparison does not run a repository's configured clean filter", async t => {
+  const work = await childRepo(await parentFolder(t), "work");
+  await writeFile(path.join(work, ".gitattributes"), "a.txt filter=fixture\n");
+  git(work, "add", "--", ".gitattributes");
+  git(work, "commit", "-qm", "attributes");
+  git(work, "config", "filter.fixture.clean", "touch filter-ran; cat");
+  git(work, "config", "filter.fixture.required", "true");
+  await writeFile(path.join(work, "a.txt"), "first change");
+  const probe = createRepoProbe();
+  const baseline = await probe.captureSubagentBaseline(work);
+  assert.ok(baseline);
+  await writeFile(path.join(work, "a.txt"), "next change");
+  assert.deepEqual(await probe.compareSubagentBaseline(work, baseline), ["a.txt"]);
+  await assert.rejects(lstat(path.join(work, "filter-ran")), { code: "ENOENT" });
+});
+
+test("subagent comparison leaves initialized submodules unverified without running their filters", async t => {
+  const root = await parentFolder(t);
+  const child = await childRepo(root, "child");
+  const work = await childRepo(root, "work");
+  await writeFile(path.join(child, ".gitattributes"), "a.txt filter=fixture\n");
+  git(child, "add", "--", ".gitattributes");
+  git(child, "commit", "-qm", "attributes");
+  const probe = createRepoProbe();
+  const baseline = await probe.captureSubagentBaseline(work);
+  assert.ok(baseline);
+
+  git(work, "-c", "protocol.file.allow=always", "submodule", "add", "-q", child, "module");
+  git(work, "commit", "-qm", "submodule");
+  const module = path.join(work, "module");
+  git(module, "config", "filter.fixture.clean", "touch filter-ran; cat");
+  await writeFile(path.join(module, "a.txt"), "dirty submodule");
+  assert.equal(await probe.captureSubagentBaseline(work), null);
+  assert.equal(await probe.compareSubagentBaseline(work, baseline), null);
+  await assert.rejects(lstat(path.join(module, "filter-ran")), { code: "ENOENT" });
+  assert.equal(await readFile(path.join(module, "a.txt"), "utf8"), "dirty submodule");
+});
+
 test("parent baseline separates two repositories and only one changes", async (t) => {
   const root = await parentFolder(t);
   const a = await childRepo(root, "alpha");

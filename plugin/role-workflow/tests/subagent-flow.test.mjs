@@ -13,8 +13,8 @@ const branches = [
   { id: 'B', title: '서버', files: ['src/b.ts'], dependsOn: ['A'], difficulty: '단순' },
 ];
 /** A contract 10 task in a real Git repository; parallel development chosen on the mode card. */
-async function parallelTask(t) {
-  const f = await fixture(t, { contract: 10, mode: 'undecided', probe: createRepoProbe() });
+async function parallelTask(t, probe = createRepoProbe()) {
+  const f = await fixture(t, { contract: 10, mode: 'undecided', probe });
   const repository = path.join(f.dir, 'repository');
   await mkdir(path.join(repository, 'src/a'), { recursive: true });
   const git = (...args) => execFileSync('git', args, { cwd: repository, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -82,19 +82,22 @@ test('AC2 a plan without valid branches goes back to the planner with the reason
 
 test('AC3 the per-branch models are stored, defaulted to the executor, and travel with the executor instruction and the handoff record', async t => {
   const { f, head } = await parallelTask(t);
+  const models = await f.port.models();
+  f.port.models = async () => [...models, { id: 'quick', label: 'Quick', thinkingOptions: [] }];
   await f.say('', 'plan', { branches });
   assert.equal((await start(f, { Z: { model: 'builder', thinking: 'high' } })).ok, false, 'a branch the plan does not have is refused');
-  const started = await start(f, { B: { model: 'builder', thinking: '' } });
+  assert.equal((await start(f, { B: { model: 'builder', thinking: '' } })).ok, false, 'unsupported effort is refused');
+  const started = await start(f, { B: { model: 'quick', thinking: '' } });
   assert.equal(started.ok, true, started.detail);
   const w = await f.live();
-  assert.deepEqual(w.subagents.choices, { A: { model: 'builder', thinking: 'high' }, B: { model: 'builder', thinking: '' } });
-  assert.equal(w.subagents.base, head, 'the comparison base is the executor folder HEAD when the instruction left');
+  assert.deepEqual(w.subagents.choices, { A: { model: 'builder', thinking: 'high' }, B: { model: 'quick', thinking: '' } });
+  assert.equal(w.subagents.evidence.baseline.head, head, 'the comparison includes the executor folder HEAD when the instruction left');
   const executor = w.execute.id;
   const [instruction] = received(f, executor);
   assert.match(instruction.prompt, /진행 방식: 병렬개발/);
   assert.match(instruction.prompt, /\[병렬개발 · 하위 에이전트 배정\]/);
   assert.match(instruction.prompt, /- A 화면: 모델 builder, 추론 high/);
-  assert.match(instruction.prompt, /- B 서버: 모델 builder, 추론 기본 · 선행 A 완료 뒤/);
+  assert.match(instruction.prompt, /- B 서버: 모델 quick, 추론 기본 · 선행 A 완료 뒤/);
   assert.match(instruction.prompt, /spawn_agent\(model, reasoning_effort\)/);
   const handoff = JSON.parse(await readFile(path.join(path.dirname(f.file), 'handoffs', `${f.id}.json`), 'utf8').catch(async () => {
     // The handoff record lives beside the state file under the engine's own naming; find it by content.
@@ -106,7 +109,8 @@ test('AC3 the per-branch models are stored, defaulted to the executor, and trave
     }
     throw new Error('no handoff record with subagents');
   }));
-  assert.deepEqual(handoff.subagents.choices.B, { model: 'builder', thinking: '' });
+  assert.deepEqual(handoff.subagents.choices.B, { model: 'quick', thinking: '' });
+  assert.equal(handoff.subagents.evidence.baseline, undefined);
 });
 
 test('AC5 a result that does not match the assignment goes back to the executor; a matching one reaches the planner', async t => {
@@ -147,6 +151,113 @@ test('AC5 a result that does not match the assignment goes back to the executor;
   assert.ok(received(f, 'A').length > plannerBefore);
 });
 
+const branchRun = (branch, files = []) => ({ branch, files, provider: 'codex', model: 'builder', effort: 'high' });
+
+test('parallel evidence survives correction and restart, and even an identical approved plan has a fresh baseline', async t => {
+  const { f, repository } = await parallelTask(t);
+  const userFile = path.join(repository, 'existing-user-change');
+  const owned = 'src/a/ 한글\t파일\n.ts ';
+  await writeFile(userFile, 'keep');
+  await f.say('', 'plan', { branches });
+  assert.equal((await start(f)).ok, true);
+  const first = structuredClone((await f.live()).subagents.evidence);
+  await writeFile(path.join(repository, owned), 'owned');
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A', ['src/a/old.ts']), branchRun('B')] });
+  assert.match((await f.live()).subagents.issue, /갈래 A/);
+  await f.restart();
+  assert.deepEqual((await f.live()).subagents.evidence, first);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A', [owned])] });
+  let w = await f.live();
+  assert.deepEqual(w.subagents.runs.map(run => run.branch).sort(), ['A', 'B']);
+  assert.equal(w.subagents.evidence.comparison, 'matched');
+  assert.match(w.pending.prompt, /측정 불가/);
+  assert.equal(await readFile(userFile, 'utf8'), 'keep');
+
+  await answerMain(f, 'plan', 'plan', { branches });
+  w = await f.live();
+  assert.equal(w.subagents.planHash, first.planHash);
+  assert.notEqual(w.subagents.evidence.approvalId, first.approvalId);
+  assert.notDeepEqual(w.subagents.evidence.baseline, first.baseline);
+  assert.deepEqual(w.subagents.runs, []);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A'), branchRun('B')] });
+  assert.equal((await f.live()).subagents.evidence.comparison, 'matched');
+
+  await answerMain(f, 'plan', 'plan', { branches: [branches[0]] });
+  w = await f.live();
+  assert.deepEqual(Object.keys(w.subagents.choices), ['A']);
+  assert.deepEqual(w.subagents.runs, []);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('B')] });
+  assert.match((await f.live()).subagents.issue, /갈래 A/);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A')] });
+  assert.equal((await f.live()).subagents.evidence.comparison, 'matched');
+});
+
+test('a lost exact baseline fails closed after a previous-build projection, and a legacy task retains its original comparison', async t => {
+  const { f, head, repository } = await parallelTask(t);
+  await f.say('', 'plan', { branches });
+  assert.equal((await start(f)).ok, true);
+  const exact = JSON.parse(await readFile(f.file, 'utf8'));
+  const rollback = structuredClone(exact);
+  delete rollback.workflows[0].subagents.evidence;
+  const probe = createRepoProbe();
+  assert.equal(await probe.changedFiles(repository, rollback.workflows[0].subagents.base), null);
+  await f.restart(rollback);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A'), branchRun('B')] });
+  assert.match((await f.live()).subagents.issue, /Git 변경 확인 불가/);
+  assert.equal((await f.live()).pending.role, 'execute');
+
+  rollback.workflows[0].subagents.base = head;
+  await f.restart(rollback);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A'), branchRun('B')] });
+  const legacy = await f.live();
+  assert.equal(legacy.pending.role, 'plan');
+  assert.match(legacy.pending.prompt, /구형 기준/);
+  assert.equal(legacy.subagents.evidence, undefined);
+});
+
+test('first-delivery failure and explicit resend keep the stored pre-send baseline', async t => {
+  const { f, repository } = await parallelTask(t);
+  const send = f.port.send;
+  let attempts = 0;
+  f.port.send = async (id, prompt, messageId) => {
+    if (id !== 'A' && ++attempts === 1) throw new Error('fixture send failed before receipt');
+    return send(id, prompt, messageId);
+  };
+  await f.say('', 'plan', { branches });
+  await start(f);
+  const before = await f.state();
+  assert.equal(before.pending.stage, 'sending');
+  const baseline = before.subagents.evidence.baseline;
+  assert.ok(baseline);
+  await writeFile(path.join(repository, 'src/a/one.ts'), 'after failed send');
+  await f.restart();
+  await f.engine.control(f.id, 'resend');
+  const retry = await f.live();
+  assert.equal(retry.pending.id, before.pending.id);
+  assert.deepEqual(retry.subagents.evidence.baseline, baseline);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A'), branchRun('B')] });
+  assert.match((await f.live()).subagents.issue, /src\/a\/one\.ts/);
+});
+
+test('a failed baseline capture remains unavailable on repair, without changing user files', async t => {
+  const probe = createRepoProbe();
+  let captures = 0;
+  probe.captureSubagentBaseline = async () => { captures++; return null; };
+  const { f, repository } = await parallelTask(t, probe);
+  const userFile = path.join(repository, 'user-work');
+  await writeFile(userFile, 'preserve');
+  await f.say('', 'plan', { branches });
+  assert.equal((await start(f)).ok, true);
+  await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A'), branchRun('B')] });
+  const w = await f.live();
+  assert.equal(w.pending.role, 'execute');
+  assert.equal(w.subagents.evidence.baseline, null);
+  assert.equal(w.subagents.evidence.comparison, 'unavailable');
+  assert.match(w.subagents.issue, /Git 변경 확인 불가/);
+  assert.equal(captures, 1);
+  assert.equal(await readFile(userFile, 'utf8'), 'preserve');
+});
+
 test('AC5 after three returns the task stops for the user instead of looping', async t => {
   const { f } = await parallelTask(t);
   await f.say('', 'plan', { branches });
@@ -178,20 +289,20 @@ test('AC5 after three returns the task stops for the user instead of looping', a
   assert.equal((await f.live()).pending?.role, 'plan');
 });
 
-test('AC8 a retired contract 9 parallel task loads read-only: nothing runs, nothing is offered, its files stay byte for byte', async t => {
+for (const [contract, runtimeVersion] of [[8, 2], [9, 3]]) test(`AC8 a retired contract ${contract} parallel task loads read-only: nothing runs, nothing is offered, its files stay byte for byte`, async t => {
   const f = await fixture(t, { contract: 10, mode: 'federated' });
   const snapshot = JSON.parse(await readFile(f.file, 'utf8'));
   const id = 'retired-family';
   const guard = role => ({ ...snapshot.workflows[0].plan, id: `rollback-guard:${id}:${role}` });
-  const retired = { ...structuredClone(snapshot.workflows[0]), id, number: 77, contract: 9, title: '예전 병렬', plan: guard('plan'), execute: null,
+  const retired = { ...structuredClone(snapshot.workflows[0]), id, number: 77, contract, title: '예전 병렬', plan: guard('plan'), execute: null,
     status: 'needs_input', pending: null, inbox: null, detail: '병렬개발 작업은 새 버전에서만 이어집니다', notifiedStatus: 'needs_input' };
-  // A projected parent written by the contract 9 build carries no runtime projection of its own.
+  // A projected parent written by the retired build carries no runtime projection of its own.
   delete retired.planReviewRuntime;
   snapshot.workflows.push(retired);
-  const vault = path.join(path.dirname(f.file), 'parallel-v3');
+  const vault = path.join(path.dirname(f.file), `parallel-v${runtimeVersion}`);
   await mkdir(vault, { recursive: true });
   const familyFile = path.join(vault, `${id}.json`);
-  const familyBytes = JSON.stringify({ parent: { id, parallel: { enabled: true, runtimeVersion: 3 } }, children: [{ id: 'child', parentId: id, status: 'active', pending: { stage: 'sending' } }] });
+  const familyBytes = JSON.stringify({ parent: { id, parallel: { enabled: true, runtimeVersion } }, children: [{ id: 'child', parentId: id, status: 'active', pending: { stage: 'sending' } }] });
   await writeFile(familyFile, familyBytes);
   await f.restart(snapshot);
   const view = (await f.engine.list()).workflows.find(row => row.id === id);

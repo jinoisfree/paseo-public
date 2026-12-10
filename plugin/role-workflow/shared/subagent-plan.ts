@@ -80,6 +80,7 @@ export const subagentRunSchema = z.object({
   files: z.array(fileSchema).max(200),
 }).strict();
 export type SubagentRun = z.infer<typeof subagentRunSchema>;
+export const subagentRunReportSchema = z.array(subagentRunSchema).max(60);
 
 export const subagentStateSchema = z.object({
   enabled: z.literal(true),
@@ -88,14 +89,30 @@ export const subagentStateSchema = z.object({
   planHash: z.string().default(""),
   /** The user's model and reasoning per branch, picked on the approval card; empty until then. */
   choices: z.record(branchIdSchema, subagentChoiceSchema).default({}),
-  /** The executor folder's HEAD when the instruction was sent; the changed files are read from here. */
+  /** Older tasks store their starting HEAD. New tasks retain a marker to detect evidence lost by a rollback. */
   base: z.string().default(""),
-  /** The executor's last report and the host's comparison of it. */
-  runs: z.array(subagentRunSchema).max(60).default([]),
+  /** The current plan's latest report for each branch, including reports returned for correction. */
+  runs: subagentRunReportSchema.default([]),
   issue: z.string().default(""),
   repairs: z.number().int().nonnegative().default(0),
+  /** Tied to a single approval even when a later approval uses the same plan text. */
+  evidence: z.object({
+    approvalId: z.string().min(1),
+    planHash: z.string().min(1),
+    documentFolder: z.string().min(1).optional(),
+    /** Absent before capture, null when capture failed. The Git reader owns the snapshot format. */
+    baseline: z.unknown().optional(),
+    comparison: z.enum(["matched", "unavailable"]).optional(),
+    timing: z.unknown().optional(),
+  }).optional(),
 });
 export type SubagentState = z.infer<typeof subagentStateSchema>;
+
+/** The report for a resubmitted branch replaces every previous run for that branch. */
+export function replaceSubagentRuns(previous: readonly SubagentRun[], reported: readonly SubagentRun[]): SubagentRun[] {
+  const replaced = new Set(reported.map(run => run.branch));
+  return [...previous.filter(run => !replaced.has(run.branch)), ...reported];
+}
 
 const CLAUDE_FAMILIES = ["opus", "sonnet", "haiku", "fable"] as const;
 /** The Agent tool of Claude Code takes a family alias; a full model ID maps to its family. */
@@ -118,39 +135,56 @@ export function missingChoices(plan: SubagentPlan | null, choices: Record<string
   return (plan?.branches ?? []).filter(branch => !choices[branch.id]?.model).map(branch => branch.id);
 }
 
+/** Display path boundaries and control characters without changing the path used for comparison. */
+function pathLabel(file: string) {
+  return /^\s|\s$|[\x00-\x1f\x7f]/.test(file) ? JSON.stringify(file) : file;
+}
+
 /**
  * Compares the executor's report with the plan, the user's choices and the files that really changed.
- * Every reason is one sentence the executor can act on; an empty list means the report matches.
+ * Exact comparison is for plans with the new approval-scoped Git evidence. When that diff is unavailable, the caller
+ * supplies null and handles the missing evidence separately from issues in the report itself.
  */
 export function subagentRunProblems(input: {
   plan: SubagentPlan; choices: Record<string, SubagentChoice>; provider: "codex" | "claude";
-  runs: unknown; changed: readonly string[]; allowed?: readonly string[];
+  runs: unknown; changed: readonly string[] | null; allowed?: readonly string[]; exact?: boolean;
 }): string[] {
   if (input.runs === undefined) return ["결과 상태 블록에 subagentRuns가 없습니다. 갈래마다 하위 에이전트로 구현한 기록을 넣으세요."];
-  const parsed = z.array(subagentRunSchema).max(60).safeParse(input.runs);
+  const parsed = subagentRunReportSchema.safeParse(input.runs);
   if (!parsed.success) return [`subagentRuns 형식 오류: ${parsed.error.issues.slice(0, 3).map(issue => `${issue.path.join(".")} ${issue.message}`).join("; ")}`];
   const runs = parsed.data;
   const problems: string[] = [];
   const branches = new Map(input.plan.branches.map(branch => [branch.id, branch]));
+  const changed = input.changed === null ? null : new Set(input.changed);
+  const parentFiles = [...input.plan.sharedFiles, ...(input.allowed ?? [])];
   for (const run of runs) if (!branches.has(run.branch)) problems.push(`계획에 없는 갈래 ${run.branch}의 실행 기록이 있습니다.`);
   for (const branch of input.plan.branches) {
     const mine = runs.filter(run => run.branch === branch.id);
-    if (!mine.length) { problems.push(`갈래 ${branch.id}를 하위 에이전트로 실행한 기록이 없습니다.`); continue; }
+    if (!mine.length) problems.push(`갈래 ${branch.id}를 하위 에이전트로 실행한 기록이 없습니다.`);
     const choice = input.choices[branch.id];
     for (const run of mine) {
       if (run.provider !== input.provider)
         problems.push(`갈래 ${branch.id}의 하위 에이전트 제품(${run.provider})이 구현 담당 제품(${input.provider})과 다릅니다.`);
       else if (choice && !sameModel(input.provider, choice.model, run.model))
         problems.push(`갈래 ${branch.id}의 모델(${run.model})이 사용자가 고른 ${choice.model}과 다릅니다.`);
-      if (choice?.thinking && run.effort !== choice.thinking)
-        problems.push(`갈래 ${branch.id}의 추론(${run.effort || "없음"})이 사용자가 고른 ${choice.thinking}과 다릅니다.`);
-      for (const file of run.files) if (!branch.files.some(owned => within(owned, file)))
-        problems.push(`갈래 ${branch.id}의 하위 에이전트가 담당 밖 파일 ${file}을 고쳤다고 보고했습니다.`);
+      if (choice && (choice.thinking || input.exact) && run.effort !== choice.thinking)
+        problems.push(`갈래 ${branch.id}의 추론(${run.effort || "없음"})이 사용자가 고른 ${choice.thinking || "추론 없음"}과 다릅니다.`);
+    }
+    const reported = new Set(mine.flatMap(run => run.files));
+    for (const file of reported) {
+      if (!branch.files.some(owned => within(owned, file)))
+        problems.push(`갈래 ${branch.id}의 하위 에이전트가 담당 밖 파일 ${pathLabel(file)}을 고쳤다고 보고했습니다.`);
+      else if (input.exact && changed && !changed.has(file))
+        problems.push(`갈래 ${branch.id}가 보고한 ${pathLabel(file)}의 최종 변경이 없습니다. files를 정정하세요.`);
+    }
+    if (input.exact && changed) for (const file of changed) {
+      if (!reported.has(file) && branch.files.some(owned => within(owned, file)) && !parentFiles.some(owned => within(owned, file)))
+        problems.push(`갈래 ${branch.id}의 실제 변경 파일 ${pathLabel(file)}이 보고에서 빠졌습니다.`);
     }
   }
-  const permitted = [...input.plan.branches.flatMap(branch => branch.files), ...input.plan.sharedFiles, ...(input.allowed ?? [])];
-  for (const file of input.changed) if (!permitted.some(owned => within(owned, file)))
-    problems.push(`실제 변경 파일 ${file}이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다.`);
+  const permitted = [...input.plan.branches.flatMap(branch => branch.files), ...parentFiles];
+  for (const file of changed ?? []) if (!permitted.some(owned => within(owned, file)))
+    problems.push(`실제 변경 파일 ${pathLabel(file)}이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다. 변경 원인과 소유 범위를 확인하세요.`);
   return [...new Set(problems)].slice(0, 12);
 }
 
@@ -159,7 +193,7 @@ export function subagentReturn(problems: readonly string[]) {
   return [
     "[병렬개발 · 하위 에이전트 대조 실패] 결과를 계획 담당에게 넘기지 않았습니다. 아래를 고친 뒤 result를 다시 보고하세요.",
     ...problems.map(problem => "- " + problem),
-    "갈래용 하위 에이전트 생성은 금지 대상이 아니라 의무다. 배정대로 하위 에이전트를 실행하고, 담당 밖 변경은 되돌리거나 해당 갈래의 하위 에이전트가 다시 처리하게 하며, subagentRuns에는 실제로 실행한 하위 에이전트만 적는다.",
+    "갈래용 하위 에이전트 생성은 금지 대상이 아니라 의무다. 배정대로 실행한 하위 에이전트를 보고하세요. 정정하는 갈래의 실행 기록은 전부 다시 적고, files에는 그 갈래의 최종 변경 경로를 적으세요. 원복한 파일은 인계 설명에 적으세요.",
   ].join("\n");
 }
 
@@ -181,6 +215,6 @@ export function subagentAssignment(plan: SubagentPlan, choices: Record<string, S
     "하위 에이전트는 같은 작업 폴더에서 담당 파일만 고치며 커밋·푸시·수락 기준 수정을 하지 않는다. 전체 diff 확인·전체 검사·커밋은 구현 담당이 한다.",
     ...lines,
     plan.sharedFiles.length ? `구현 담당만 고치는 공유 파일: ${plan.sharedFiles.join(", ")}` : "",
-    "result 상태 블록에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. files는 그 하위 에이전트가 실제로 고친 파일이다. 호스트가 실제 변경 파일과 대조하고 맞지 않으면 되돌려 보낸다.",
+    "result 상태 블록에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. files는 해당 하위 에이전트가 작업한 파일 중 최종 변경이 있는 경로만 담는다. 이동은 이전·이후 경로를 각각 적고, 원복한 파일은 인계 설명에 적는다. 호스트가 실제 변경 파일과 대조하고 맞지 않으면 되돌려 보낸다.",
   ].filter(Boolean).join("\n");
 }

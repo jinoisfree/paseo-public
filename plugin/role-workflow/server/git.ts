@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
-import { readdir, lstat, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { constants, type Stats } from "node:fs";
+import { readdir, lstat, open, readlink, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { PushTarget } from "../shared/artifacts";
@@ -16,6 +18,13 @@ export interface Baseline {
   repositories?: { name: string; head: string; dirty: string[] }[];
   incomplete?: boolean;
 }
+
+export interface SubagentBaseline {
+  root: string;
+  head: string;
+  dirty: [file: string, fingerprint: string][];
+}
+
 export interface RepoProbe {
   /** Also probes up to eight direct child directories outside a repository. */
   snapshot(cwd: string): Promise<Baseline | null>;
@@ -51,6 +60,10 @@ export interface RepoProbe {
    * null when Git cannot tell; read-only.
    */
   changedFiles?(cwd: string, base: string): Promise<string[] | null>;
+  /** Pins a plan's starting HEAD and the exact index and worktree state of dirty paths. */
+  captureSubagentBaseline?(cwd: string): Promise<SubagentBaseline | null>;
+  /** Final repository-relative paths that differ from the saved plan baseline. */
+  compareSubagentBaseline?(cwd: string, baseline: unknown): Promise<string[] | null>;
 }
 
 export interface RepoIdentity {
@@ -61,16 +74,18 @@ export interface RepoIdentity {
 }
 
 const execute = promisify(execFile);
-export async function git(cwd: string, args: string[], options: { timeout?: number } = {}): Promise<string> {
+export async function git(cwd: string, args: string[], options: { timeout?: number; evidence?: boolean } = {}): Promise<string> {
   // An agent-written core.fsmonitor would otherwise run as the daemon on every status probe.
   const { stdout } = await execute("git", ["-c", "core.fsmonitor=false", ...args], {
     cwd,
     timeout: options.timeout ?? 5000,
     maxBuffer: 32 * 1024 * 1024,
     // Agents run git in the same folder; a status refresh must not take the index lock.
-    env: gitEnvironment(),
+    env: { ...gitEnvironment(), ...(options.evidence ? { GIT_NO_LAZY_FETCH: "1" } : {}) },
+    encoding: options.evidence ? "buffer" : "utf8",
   });
-  return stdout;
+  // Git paths are bytes. An unrepresentable path must not alias a different file after decoding.
+  return typeof stdout === "string" ? stdout : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(stdout);
 }
 const lines = (text: string, limit: number) => text.split("\n").filter(Boolean).slice(0, limit);
 
@@ -108,6 +123,182 @@ async function dirty(run: typeof git, cwd: string) {
     }),
   );
   return { values, incomplete };
+}
+
+const SUBAGENT_PATH_LIMIT = 400;
+const SUBAGENT_BYTE_LIMIT = 64 * 1024 * 1024;
+const OID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const EVIDENCE = { evidence: true };
+
+function nulRows(output: string): string[] {
+  if (!output) return [];
+  if (!output.endsWith("\0")) throw Error("Git path list is incomplete");
+  return output.slice(0, -1).split("\0");
+}
+
+async function subagentRoot(run: typeof git, cwd: string) {
+  const output = await run(cwd, ["rev-parse", "--show-toplevel"], EVIDENCE);
+  return realpath(output.replace(/\n$/, ""));
+}
+
+function checkSubagentPath(file: string) {
+  if (path.isAbsolute(file) || file.includes("\0") || (path.sep !== "/" && file.includes(path.sep)) ||
+      file.split("/").some(part => !part || part === "." || part === ".."))
+    throw Error("Git path cannot be resolved safely");
+}
+
+function parseSubagentBaseline(value: unknown): SubagentBaseline {
+  if (!value || typeof value !== "object") throw Error("Missing Git baseline");
+  const { root, head, dirty } = value as Partial<SubagentBaseline>;
+  if (typeof root !== "string" || !path.isAbsolute(root) || typeof head !== "string" || !OID.test(head) ||
+      !Array.isArray(dirty) || dirty.length > SUBAGENT_PATH_LIMIT)
+    throw Error("Invalid Git baseline");
+  const files = new Set<string>();
+  for (const row of dirty) {
+    if (!Array.isArray(row) || row.length !== 2 || typeof row[0] !== "string" ||
+        typeof row[1] !== "string" || !/^[a-f0-9]{64}$/.test(row[1]) || files.has(row[0]))
+      throw Error("Invalid Git baseline fingerprint");
+    checkSubagentPath(row[0]);
+    files.add(row[0]);
+  }
+  return { root, head, dirty };
+}
+
+function sameFile(left: Stats, right: Stats) {
+  return left.dev === right.dev && left.ino === right.ino && left.mode === right.mode &&
+    left.size === right.size && left.ctimeMs === right.ctimeMs && left.mtimeMs === right.mtimeMs;
+}
+
+async function present(pathname: string) {
+  return lstat(pathname).catch(error => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  });
+}
+
+async function worktreeParent(root: string, file: string) {
+  checkSubagentPath(file);
+  const parts = file.split("/");
+  let parent = root;
+  for (const part of parts.slice(0, -1)) {
+    parent = path.join(parent, part);
+    // A tracked path can disappear because one of its parents was replaced with a symlink.
+    if (!(await present(parent))?.isDirectory()) return null;
+  }
+  const relativeParent = path.relative(root, await realpath(parent));
+  if (relativeParent === ".." || relativeParent.startsWith(`..${path.sep}`) || path.isAbsolute(relativeParent))
+    throw Error("Worktree parent resolved outside the repository");
+  return parent;
+}
+
+async function worktreeEntry(root: string, file: string, charge: (bytes: number) => void) {
+  if (await worktreeParent(root, file) === null) return "-";
+  const pathname = path.join(root, file);
+  const info = await present(pathname);
+  if (!info || info.isDirectory()) return "-";
+  const hash = createHash("sha256");
+  if (info.isSymbolicLink()) {
+    const target = await readlink(pathname, { encoding: "buffer" });
+    charge(target.length);
+    hash.update(target);
+  } else {
+    if (!info.isFile()) throw Error("Unsupported worktree entry");
+    charge(info.size);
+    const input = await open(pathname, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      if (!sameFile(info, await input.stat())) throw Error("Worktree entry changed before reading");
+      let read = 0;
+      for await (const chunk of input.createReadStream({ autoClose: false })) {
+        read += chunk.length;
+        if (read > info.size) throw Error("Worktree entry grew during reading");
+        hash.update(chunk);
+      }
+      if (read !== info.size || !sameFile(info, await input.stat())) throw Error("Worktree entry changed during reading");
+    } finally {
+      await input.close();
+    }
+  }
+  if (!sameFile(info, await lstat(pathname))) throw Error("Worktree entry was replaced during reading");
+  const mode = info.isSymbolicLink() ? "120000" : info.mode & 0o100 ? "100755" : "100644";
+  return `${mode}:${hash.digest("hex")}`;
+}
+
+async function subagentSnapshot(run: typeof git, cwd: string, previous?: SubagentBaseline) {
+  const root = await subagentRoot(run, cwd);
+  if (previous && previous.root !== root)
+    throw Error("Saved Git baseline is unavailable for this repository");
+  const headArgs = ["rev-parse", "--verify", "HEAD^{commit}"];
+  const head = (await run(root, headArgs, EVIDENCE)).trim();
+  if (!OID.test(head)) throw Error("Invalid Git HEAD");
+
+  // Status can run configured clean filters. Disable them while collecting raw worktree evidence.
+  const config = await run(root, ["config", "--null", "--name-only", "--list"], EVIDENCE);
+  const drivers = new Set(nulRows(config).flatMap(key => {
+    const match = /^filter\.([\s\S]+)\.(?:clean|process)$/.exec(key);
+    return match ? [match[1]] : [];
+  }));
+  const filterOptions = [...drivers].flatMap(driver => [
+    "-c", `filter.${driver}.clean=`, "-c", `filter.${driver}.process=`, "-c", `filter.${driver}.required=false`,
+  ]);
+  const statusArgs = [
+    ...filterOptions, "-c", "core.filemode=true", "-c", "core.trustctime=true", "-c", "core.checkStat=default",
+    // Recursive status could execute a submodule's own clean filters.
+    "status", "--porcelain=v2", "-z", "--no-renames", "--untracked-files=all", "--ignore-submodules=dirty",
+  ];
+  const indexArgs = ["ls-files", "--stage", "-v", "-z"];
+  const view = () => Promise.all([run(root, statusArgs, EVIDENCE), run(root, indexArgs, EVIDENCE)]);
+  const [status, index] = await view();
+  const dirty = new Map<string, boolean>();
+  for (const row of nulRows(status)) {
+    const match = /^(1(?: [^ ]+){7}|u(?: [^ ]+){9}|\?) ([\s\S]+)$/.exec(row);
+    if (!match) throw Error("Unsupported Git status entry");
+    const [, state, file] = match;
+    checkSubagentPath(file);
+    if (/^[1u] [^ ]+ S/.test(state)) throw Error("Dirty submodule state is outside the file comparison");
+    // An intent-to-add entry has an index object but is not staged yet.
+    dirty.set(file, dirty.get(file) || state.startsWith("1 .A "));
+  }
+  const committed = previous && previous.head !== head
+    ? nulRows(await run(root, ["diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv",
+        "--ignore-submodules=none", previous.head, head, "--"], EVIDENCE))
+    : [];
+  const candidates = new Set([...dirty.keys(), ...(previous?.dirty ?? []).map(([file]) => file)]);
+  if (new Set([...candidates, ...committed]).size > SUBAGENT_PATH_LIMIT) throw Error("Git evidence path limit exceeded");
+
+  const stages = new Map<string, string[]>();
+  const gitlinks = new Set<string>();
+  for (const row of nulRows(index)) {
+    const match = /^H ([0-7]{6} [a-f0-9]+ [0-3])\t([\s\S]+)$/.exec(row);
+    // Skip-worktree and assume-unchanged can conceal a worktree edit; an unmerged entry uses M.
+    const entry = match ?? /^M ([0-7]{6} [a-f0-9]+ [1-3])\t([\s\S]+)$/.exec(row);
+    if (!entry) throw Error("Git index has unsupported or hidden entries");
+    const [, stage, file] = entry;
+    if (stage.startsWith("160000 ")) gitlinks.add(file);
+    if (candidates.has(file)) {
+      const existing = stages.get(file) ?? [];
+      existing.push(stage);
+      stages.set(file, existing);
+    }
+  }
+  let bytes = 0;
+  const fingerprints = new Map<string, string>();
+  for (const file of candidates) {
+    const worktree = await worktreeEntry(root, file, size => {
+      bytes += size;
+      if (bytes > SUBAGENT_BYTE_LIMIT) throw Error("Git evidence byte limit exceeded");
+    });
+    const value = JSON.stringify([stages.get(file) ?? [], dirty.get(file) === true, worktree]);
+    fingerprints.set(file, createHash("sha256").update(value).digest("hex"));
+  }
+  const [nextStatus, nextIndex] = await view();
+  if (status !== nextStatus || index !== nextIndex || head !== (await run(root, headArgs, EVIDENCE)).trim())
+    throw Error("Git evidence changed during collection");
+  for (const file of gitlinks) {
+    const metadata = `${file}/.git`;
+    if (await worktreeParent(root, metadata) && await present(path.join(root, metadata)))
+      throw Error("Initialized submodule state is outside the file comparison");
+  }
+  return { root, head, fingerprints, committed };
 }
 
 export function createRepoProbe(run: typeof git = git): RepoProbe {
@@ -224,16 +415,37 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
   const noChanges =
     "실행 전과 비교해 달라진 파일이 감지되지 않았다. 보고된 변경이 실제로 있는지 확인할 것.";
   return {
+    async captureSubagentBaseline(cwd) {
+      try {
+        const { root, head, fingerprints } = await subagentSnapshot(run, cwd);
+        return { root, head, dirty: [...fingerprints] };
+      } catch {
+        return null;
+      }
+    },
+    async compareSubagentBaseline(cwd, baseline) {
+      try {
+        const previous = parseSubagentBaseline(baseline);
+        const { fingerprints, committed } = await subagentSnapshot(run, cwd, previous);
+        const before = new Map(previous.dirty);
+        const changed = new Set(committed);
+        for (const [file, fingerprint] of fingerprints) {
+          if (before.get(file) !== fingerprint) changed.add(file);
+        }
+        return [...changed].sort();
+      } catch {
+        return null;
+      }
+    },
     async changedFiles(cwd, base) {
       try {
-        const root = (await run(cwd, ["rev-parse", "--show-toplevel"])).trim();
-        const lines = (text: string) => text.split("\n").map(line => line.trim()).filter(Boolean);
+        const root = await subagentRoot(run, cwd);
         const [committed, worktree, untracked] = await Promise.all([
-          run(root, ["diff", "--name-only", "--no-renames", `${base}..HEAD`]),
-          run(root, ["diff", "--name-only", "--no-renames", "HEAD"]),
-          run(root, ["ls-files", "--others", "--exclude-standard"]),
+          run(root, ["diff", "--name-only", "-z", "--no-renames", `${base}..HEAD`], EVIDENCE),
+          run(root, ["diff", "--name-only", "-z", "--no-renames", "HEAD"], EVIDENCE),
+          run(root, ["ls-files", "-z", "--others", "--exclude-standard"], EVIDENCE),
         ]);
-        return [...new Set([...lines(committed), ...lines(worktree), ...lines(untracked)])].sort();
+        return [...new Set([committed, worktree, untracked].flatMap(nulRows))].sort();
       } catch {
         return null;
       }

@@ -4,7 +4,7 @@ import { gitTestEnvironment } from "../plugin/role-workflow/tests/git-test-envir
 // Manual end-to-end check: an isolated Paseo daemon (temporary PASEO_HOME, random port) loads this
 // checkout's role-workflow and talks to a fake Claude model, so no real account or quota is used.
 // The harness shape follows babo-jeonguk/paseo-usage-auto-resume (MIT).
-// usage: node e2e/run.mjs [--paseo <cli>] [--keep]
+// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--keep]
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -193,6 +193,7 @@ async function step(name, fn) {
   if (followUpOnly && !/plugin installs|follow-up review/.test(name)) return;
   if (!followUpOnly && /follow-up review/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
+  if (argv.includes("--parallel-only") && !/plugin installs|C10 parallel development|the plugin logged/.test(name)) return;
   const started = Date.now();
   try {
     await fn();
@@ -1026,7 +1027,7 @@ try {
 
   // Contract 10 parallel development in the real daemon: branches in the plan, a model per branch on the card, the
   // assignment in the executor instruction, a mismatching report sent back to the executor and a matching one reviewed.
-  await step("C10 parallel development: sub-agent assignment, a returned mismatch and a matching report in the isolated daemon", async () => {
+  await step("C10 parallel development: exact result comparison survives a daemon restart", async () => {
     const model = (await rpc("workflow.models", { provider: "claude" })).models[0];
     assert(model, "Claude executor catalog unavailable");
     const thinking = model.thinkingOptions.find(o => o.isDefault)?.id ?? model.thinkingOptions[0]?.id ?? "";
@@ -1035,12 +1036,19 @@ try {
       { id: "B", title: "서버", files: ["subagent-b"], dependsOn: ["A"], difficulty: "단순" },
     ];
     const status = body => `<paseo-workflow>${JSON.stringify({ summary: body.status, next: "", handoff: "e2e", checks: [], ...body })}</paseo-workflow>`;
-    const runs = branches.map(b => ({ branch: b.id, provider: "claude", model: model.id, effort: thinking, files: [] }));
+    const repository = join(root, "subagent-parallel");
+    const cloned = await run("git", ["clone", work, repository]);
+    assert(cloned.code === 0, cloned.stderr);
+    const userFile = join(repository, "기존 사용자 변경");
+    writeFileSync(userFile, "preserve");
+    const owned = "subagent-a/ 한글\t파일\n ";
+    branches[0].files = ["subagent-a"];
+    const runs = branches.map(b => ({ branch: b.id, provider: "claude", model: model.id, effort: thinking, files: b.id === "A" ? [owned] : [] }));
     writeFileSync(control, JSON.stringify({ mode: "role", scenario: "subagent-parallel",
       plan: [workflowBlock("note", ""), status({ status: "plan", next: "갈래별로 구현", branches }), workflowBlock("input", "검토 끝")],
-      execute: [status({ status: "result" }), status({ status: "result", subagentRuns: runs })] }));
+      execute: [status({ status: "result" }), workflowBlock("input", "재시작 시험 대기"), status({ status: "result", subagentRuns: runs })] }));
     try {
-      const planner = await runAgent("병렬개발");
+      const planner = await runAgent("병렬개발", "claude", repository);
       let flow = await waitFor("parallel development chosen", async () => state().workflows.find(w => w.plan?.id === planner && w.mode === "federated" && w.subagents?.enabled));
       assert(flow.contract === 10 && !flow.execute, "parallel development is not a contract 10 federated task");
       await cli("send", planner, "갈래 계획을 확정해줘.");
@@ -1051,13 +1059,28 @@ try {
       const started = await rpc("workflow.select-executor", { id: flow.id, holdId: flow.heldApproval.id, provider: "claude", model: model.id, thinking,
         review: { enabled: false }, start: true, placement: "worktree", subagents: { B: { model: model.id, thinking } } });
       assert(started.ok, started.detail);
-      flow = await waitFor("planner reviews the matching report", async () => state().workflows.find(w => w.id === flow.id && w.subagents?.runs?.length === 2), 120000);
+      flow = await waitFor("executor waits after the rejected report", async () => state().workflows.find(w => w.id === flow.id && w.subagents?.repairs === 1 && w.asker === "execute"), 120000);
+      const beforeRestart = JSON.stringify(flow.subagents.evidence);
+      assert(flow.subagents.evidence?.baseline?.head, "the Git baseline was not stored before first delivery");
+      await mkdir(dirname(join(repository, owned)), { recursive: true });
+      writeFileSync(join(repository, owned), "new");
+      await client?.close();
+      client = null;
+      await stop(daemon);
+      await startDaemon();
+      await waitFor("parallel plugin ready after restart", async () => (await readyCount()) >= 1);
+      await rpc("workflow.status", {});
+      assert(JSON.stringify(state().workflows.find(w => w.id === flow.id).subagents.evidence) === beforeRestart, "restart replaced the plan baseline");
+      const corrected = await cli("send", flow.execute.id, "최종 갈래 보고를 정정하세요.");
+      assert(corrected.code === 0, corrected.stderr);
+      flow = await waitFor("planner reviews the matching report", async () => state().workflows.find(w => w.id === flow.id && w.subagents?.evidence?.comparison === "matched"), 120000);
       const rows = readFileSync(modelLog, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.mode === "role" && row.role === "execute" && row.last?.length);
       const assigned = rows.filter(row => row.last.includes("[병렬개발 · 하위 에이전트 배정]"));
       const returned = rows.filter(row => row.last.includes("하위 에이전트 대조 실패"));
       assert(assigned.length >= 1 && /- B 서버: 모델 /.test(assigned[0].last), "the executor instruction did not carry the sub-agent assignment");
       assert(returned.length === 1 && returned[0].last.includes("subagentRuns가 없습니다"), "the mismatching report was not returned to the executor exactly once");
-      assert(flow.subagents.repairs === 0 && flow.subagents.issue === "" && flow.subagents.base, "the matching report was not accepted against a recorded base");
+      assert(flow.subagents.repairs === 0 && flow.subagents.issue === "" && flow.subagents.runs[0].files[0] === owned, "the matching report lost the original file name");
+      assert(readFileSync(userFile, "utf8") === "preserve", "the user's pre-existing change was modified");
       assert(flow.subagents.choices.A?.model === model.id && flow.subagents.choices.B?.model === model.id, "the per-branch models were not stored");
       writeFileSync(join(root, "subagent-parallel-evidence.json"), JSON.stringify({ workflowId: flow.id, subagents: flow.subagents, assigned: assigned.length, returned: returned.length }, null, 2));
       await rpc("workflow.control", { id: flow.id, action: "pause" });
