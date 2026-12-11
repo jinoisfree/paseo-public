@@ -450,6 +450,8 @@ const authoritySchema = z.object({
   ended: followUpSchema.optional(),
 }).strict().refine(record => !!record.runtime === !!record.marker && !!record.runtime !== !!record.ended, "권위 파일은 진행 기록 또는 종료 기록 중 하나여야 합니다");
 type FollowUpAuthority = z.infer<typeof authoritySchema>;
+const authorityPredecessorSchema = z.object({ replacements: z.array(z.string()).max(2), record: authoritySchema }).strict();
+const authorityDigest = (record: FollowUpAuthority) => createHash("sha256").update(JSON.stringify(authoritySchema.parse(record))).digest("hex");
 /** Written into `detail`, a field every build keeps, so a missing authority file is never mistaken for no generation. */
 const FOLLOW_UP_SENTINEL = /\[후속검토:(\d+)\]/;
 const guardId = (id: string, role: Role) => `rollback-guard:${id}:${role}`;
@@ -750,6 +752,8 @@ export class WorkflowEngine {
     vault: () => path.join(path.dirname(this.store.file), "follow-up"),
     deliver: (w, f) => this.deliver(w, f),
     lastTurn: (w, pending) => this.lastTurn(w, pending as Pending),
+    now: () => this.now(),
+    deferReview: (w, reason) => this.deferFollowUpReview(w, reason),
     failed: (w, f, turn, kind) => this.followUpFailed(w, f, turn, kind),
     resend: (w, f) => this.followUpResend(w, f),
     scopeProblems: (w, d) => this.followUpScope(w, d),
@@ -849,6 +853,7 @@ export class WorkflowEngine {
     settings: () => this.settings(),
     touch: (w, detail) => this.touch(w, detail),
     resume: (w, message, automatic) => this.resume(w, message, automatic),
+    followUpBeforeRetry: (w) => this.followUpBeforeRetry(w),
     limitDetail: (w) => this.limitDetail(w),
     compacting: (agentId) => this.compacting.has(agentId),
   });
@@ -888,6 +893,7 @@ export class WorkflowEngine {
     );
   }
   private readonly savedAuthorityIds = new Set<string>();
+  private readonly savedAuthorities = new Map<string, FollowUpAuthority>();
 
   private async db(): Promise<Database> {
     // A failed load (transient I/O, a bad file being repaired) is retried on the next call.
@@ -971,6 +977,16 @@ export class WorkflowEngine {
     if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("작업 ID 오류");
     return new JsonStore<FollowUpAuthority | null>(path.join(this.followUpVault(), id + ".json"), () => null, value => authoritySchema.parse(value));
   }
+  private authorityPredecessorStore(id: string) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(id)) throw new Error("작업 ID 오류");
+    return new JsonStore<z.infer<typeof authorityPredecessorSchema> | null>(path.join(this.followUpVault(), id, "authority-previous.json"),
+      () => null, value => authorityPredecessorSchema.parse(value));
+  }
+  private sameFollowUpMarker(w: Workflow, record: FollowUpAuthority) {
+    const m = record.marker;
+    return !!m && w.status === "needs_input" && !w.pending && !w.inbox && m.lastInstruction === w.lastInstruction &&
+      m.processedLast === (w.processed.at(-1) ?? "") && m.executeId === (w.execute?.id ?? "") && m.turns === w.turns && m.cycles === w.cycles;
+  }
   /** A general job whose follow-up review is running keeps its runtime in the authority file only. */
   private followUpRuntime(w: Workflow) {
     return capabilities(w).followUpReview && !retiredParallel(w) && !!w.followUp && FOLLOW_UP_ACTIVE.includes(w.followUp.stage);
@@ -1008,6 +1024,12 @@ export class WorkflowEngine {
       let record: FollowUpAuthority | null = null;
       try {
         record = await this.authorityStore(w.id).read();
+        if (record?.id === w.id && sentinel && !this.sameFollowUpMarker(w, record)) {
+          const predecessor = await this.authorityPredecessorStore(w.id).read();
+          if (predecessor?.replacements.includes(authorityDigest(record)) && predecessor.record.id === w.id &&
+              String(predecessor.record.generation) === sentinel && this.sameFollowUpMarker(w, predecessor.record))
+            record = predecessor.record;
+        }
       } catch (error) {
         stop = `후속 검토 기록을 읽지 못했습니다(${error instanceof Error ? error.message.slice(0, 120) : "형식 오류"}). 파일은 그대로 보존했습니다.`;
       }
@@ -1019,15 +1041,13 @@ export class WorkflowEngine {
         // so an earlier build that dropped the key cannot make the next generation reuse a number.
         if (record.id !== w.id || record.generation !== record.ended.generation) stop = "후속 검토 종료 기록의 작업 ID 또는 세대가 맞지 않습니다.";
         else if (sentinel) stop = "종료된 후속 검토 기록이 있으나 작업 기록은 진행 중 상태로 남아 있습니다.";
-        else { w.followUp = record.ended; this.savedAuthorityIds.add(w.id); continue; }
+        else { w.followUp = record.ended; this.savedAuthorityIds.add(w.id); this.savedAuthorities.set(w.id, structuredClone(record)); continue; }
       } else if (!stop && record?.runtime && record.marker) {
         if (!FOLLOW_UP_ACTIVE.includes(record.runtime.followUp.stage)) continue;
-        const m = record.marker;
         if (record.id !== w.id) stop = "후속 검토 기록의 작업 ID가 다릅니다.";
         else if (record.generation !== record.runtime.followUp.generation || record.hash !== (record.runtime.followUp.version?.hash ?? ""))
           stop = "후속 검토 기록의 세대 또는 버전 지문이 맞지 않습니다.";
-        else if (w.status !== "needs_input" || w.pending || w.inbox || m.lastInstruction !== w.lastInstruction || m.processedLast !== (w.processed.at(-1) ?? "") ||
-          m.executeId !== (w.execute?.id ?? "") || m.turns !== w.turns || m.cycles !== w.cycles)
+        else if (!this.sameFollowUpMarker(w, record))
           stop = "이전 버전이 실행되는 동안 작업이 진행되어 후속 검토 기록과 맞지 않습니다.";
       }
       if (stop) {
@@ -1043,6 +1063,7 @@ export class WorkflowEngine {
         asker: runtime.asker, quotaPause: runtime.quotaPause, transientPause: runtime.transientPause, selectionPlan: runtime.selectionPlan,
         detail: runtime.detail, followUp: runtime.followUp });
       this.savedAuthorityIds.add(w.id);
+      this.savedAuthorities.set(w.id, structuredClone(record!));
     }
     return db;
   }
@@ -1101,7 +1122,7 @@ export class WorkflowEngine {
     if (!w.quotaPause && !turn.canceled) await this.recovery.recordTransient(view, role, turn.failed ?? "", kind, turn.failureCode, failed as unknown as Pending);
     const recovery = w.quotaPause ?? w.transientPause;
     // A send that failed may still have arrived: its message stays as it is and the engine settles it from the conversation.
-    if (kind === "turn") f.pending = { ...failed, id: randomUUID(), stage: "queued", retry: true, deliveryHash: undefined,
+    if (kind === "turn" && (failed.purpose !== "review" || !this.port.readDeliveryTurn)) f.pending = { ...failed, id: randomUUID(), stage: "queued", retry: true, deliveryHash: undefined,
       budgetCharged: recovery ? recoveryCharged(recovery) : true, sourcePendingId: recovery?.sourcePendingId ?? failed.sourcePendingId ?? failed.id };
     if (!recovery) return "user";
     w.status = "paused";
@@ -1242,10 +1263,21 @@ export class WorkflowEngine {
     if (serialized !== this.savedDatabase) {
       try {
         for (const [id, record] of Object.entries(authorities)) {
+          const previous = this.savedAuthorities.get(id);
+          // If the state write fails, its old marker still selects this predecessor.
+          if (previous?.marker && JSON.stringify(previous.marker) !== JSON.stringify(record.marker)) {
+            const onDisk = await this.authorityStore(id).read();
+            await this.authorityPredecessorStore(id).write({ replacements: [authorityDigest(record), ...(onDisk ? [authorityDigest(onDisk)] : [])], record: previous });
+          }
           await this.authorityStore(id).write(record);
           this.savedAuthorityIds.add(id);
         }
         await this.store.write(persisted as Database);
+        for (const [id, record] of Object.entries(authorities)) {
+          this.savedAuthorities.set(id, structuredClone(record));
+          await rm(this.authorityPredecessorStore(id).file, { force: true })
+            .catch(error => console.error("role-workflow: follow-up checkpoint cleanup:", error));
+        }
         for (const staged of stagedDeliveries) {
           if (!this.resultJournal.commit(staged)) continue;
           if (staged.ended) {
@@ -1260,6 +1292,7 @@ export class WorkflowEngine {
             await rm(this.authorityStore(id).file, { force: true });
             await rm(path.join(this.followUpVault(), id), { recursive: true, force: true });
             this.savedAuthorityIds.delete(id);
+            this.savedAuthorities.delete(id);
           }
         }
       } catch (error) {
@@ -2176,8 +2209,15 @@ export class WorkflowEngine {
   deliveryEnded(agentId: string, ended?: DeliveryQuery["ended"], failure?: DeliveryFailure) {
     return this.serial(async () => {
       if (this.stopped || !this.port.readDeliveryTurn) return false;
-      const w = (await this.db()).workflows.find(row => row.execute?.id === agentId);
+      const w = (await this.db()).workflows.find(row => row.execute?.id === agentId || row.reviewer?.id === agentId);
       if (!w || retiredParallel(w)) return false;
+      if (w.reviewer?.id === agentId) {
+        if (!(await this.planReviewGate.followUpDeliveryEnded(w, agentId, ended, failure))) return false;
+        await this.planReviewGate.followUpStep(w);
+        if (w.status === "active") await this.advance(w);
+        await this.save();
+        return true;
+      }
       return this.handleDeliveryEnded(w, ended, failure);
     });
   }
@@ -3715,6 +3755,7 @@ export class WorkflowEngine {
     if (message && !w.planIssue) this.redirect(w, message);
     this.touch(w, "자동 작업을 재개합니다.");
     await this.save();
+    if (automatic && recovery?.followUp) await this.planReviewGate.followUpStep(w, true);
     await this.advance(w);
     if (automates(w)) await this.keepMoving(w);
     return w.status;
@@ -3920,7 +3961,34 @@ export class WorkflowEngine {
     }
     await this.recovery.retryQuota(w);
     await this.recovery.retryTransient(w);
+    const followUpStage = w.followUp?.stage;
+    if (w.status === "needs_input" && !w.asker && !w.held && !w.heldApproval && !w.pushApprovalPending &&
+        (!w.recoveryCheck || w.recoveryCheck.nextCheckAt <= this.now()) && (followUpStage === "saved" || followUpStage === "reviewing")) {
+      const observed = await this.planReviewGate.followUpRecoverReview(w);
+      if (observed.kind === "handled") await this.planReviewGate.followUpStep(w);
+      if (observed.kind === "waiting") this.deferFollowUpReview(w, observed.reason);
+    }
     return w.status === "active" && (automates(w) || (capabilities(w).standalone && !!(w.pending || w.inbox)));
+  }
+  private deferFollowUpReview(w: Workflow, reason: string) {
+    if (reason === "running") return;
+    if (w.recoveryCheck && w.recoveryCheck.nextCheckAt > this.now()) return;
+    const detail = `후속 검토 원본 확인 대기 (${reason})`;
+    if ((w.recoveryCheck?.attempts ?? 0) >= 4 && !w.quotaPause && !w.transientPause) {
+      w.status = "needs_input";
+      w.asker = "reviewer";
+      this.touch(w, `${detail}. 대화의 전달 내역을 확인한 뒤 후속 검토 재시도를 사용하세요.`);
+      return;
+    }
+    this.deferObservation(w, detail);
+  }
+  private async followUpBeforeRetry(w: Workflow) {
+    const protectedReview = this.port.readDeliveryTurn && w.followUp?.pending?.purpose === "review";
+    const observed = await this.planReviewGate.followUpRecoverReview(w, true);
+    if (observed.kind === "handled") await this.planReviewGate.followUpStep(w);
+    if (observed.kind === "retry") this.planReviewGate.followUpRetryReviewDelivery(w);
+    if (observed.kind === "waiting") this.deferFollowUpReview(w, observed.reason);
+    return observed.kind === "retry" || (observed.kind === "none" && !protectedReview);
   }
   private deferObservation(w: Workflow, reason: string) {
     const attempts = (w.recoveryCheck?.attempts ?? 0) + 1;
@@ -5005,9 +5073,11 @@ export class WorkflowEngine {
       const channel = w.followUp?.pending && FOLLOW_UP_ACTIVE.includes(w.followUp.stage) ? w.followUp.pending : null;
       const own = (pending: { stage: string; role: Role } | null | undefined) => !!pending && pending.stage !== "queued" && w[pending.role]?.id === agentId;
       const automatic = w.status === "active" && (own(w.pending) || own(channel));
-      if (!automatic) w.transientPause = null;
+      // The start hook lacks a delivery ID. Only a matched review can clear its recovery.
+      const reviewPending = this.port.readDeliveryTurn && channel?.purpose === "review";
+      if (!automatic && !(reviewPending && w.transientPause?.followUp && w.transientPause.role === "reviewer")) w.transientPause = null;
       const quotaInFlight = (w.pending?.retry && own(w.pending)) || (channel?.retry && own(channel));
-      if (!automatic && !quotaInFlight && w.quotaPause) {
+      if (!automatic && !quotaInFlight && w.quotaPause && !(reviewPending && w.quotaPause.followUp && w.quotaPause.role === "reviewer")) {
         this.recovery.stopQuota(w);
         if (capabilities(w).standalone && w.status === "paused") w.status = "active";
       }

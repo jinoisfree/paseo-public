@@ -13,7 +13,7 @@ const block = payload => `<paseo-workflow>${JSON.stringify({ summary: payload.st
  * the fake model really received. The three rollback cases swap the plugin to the previous build
  * while one follow-up request is held in flight, then bring the new build back and release it.
  */
-export async function followUpReview({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases, restart, paseo, publicConfig, env, detached }) {
+export async function followUpReview({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases, restart, timeline, paseo, publicConfig, env, detached }) {
   const rows = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
   const stateFile = join(home, "role-workflow", "state.json");
   const main = () => JSON.parse(readFileSync(stateFile, "utf8")).workflows;
@@ -83,6 +83,7 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
   const settled = (id, stage) => async () => main().find(w => w.id === id && w.followUp?.stage === stage);
   const finishAndCount = async ({ flow, from }, label) => {
     const done = await waitFor(`${label}: follow-up delivered`, settled(flow.id, "delivered"), 120000);
+    await waitFor(`${label}: executor receives C`, () => requests(from, "execute", "C 지시").length > 0, 60000);
     const reviewer = requests(from, "reviewer", "planHash");
     const follow = reviewer.filter(row => row.request.includes("후속 계획을 읽기 전용으로 검증하세요"));
     assert(follow.length === 2, `${label}: reviewer follow-up receipts ${follow.length}`);
@@ -160,6 +161,124 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       await new Promise(done => setTimeout(done, ms));
       assert(rows().length === before, `${label}: model traffic during a quiet period`);
     };
+
+    if (cases.includes("receipt-recovery")) {
+      const instruction = "수신 복구 시험 지시";
+      const gate = join(root, "follow-up-release-receipt-recovery");
+      const ctx = await begin("receipt-recovery", { on: "review", file: gate }, { ...standard,
+        plan: [standard.plan[0], standard.plan[1], submission(instruction), block({ status: "note" }), block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED")] });
+      const authority = join(home, "role-workflow", "follow-up", `${ctx.flow.id}.json`);
+      const readAuthority = () => JSON.parse(readFileSync(authority, "utf8"));
+      const held = await waitFor("follow-up request persisted and received", () => {
+        const record = readAuthority();
+        const f = record.runtime?.followUp;
+        return f?.stage === "reviewing" && f.pending?.stage === "sent" &&
+          sentToReviewer(ctx.from, instruction).length === 1 && record;
+      }, 120000);
+      const { generation, round, pending, version } = held.runtime.followUp;
+      const reviewer = ctx.flow.reviewer.id;
+      const plannerReceipts = () => requests(ctx.from, "plan", "후속 계획 검증 결과를");
+      const verdictText = `"planHash":"${version.hash}","verdict":"APPROVED"`;
+      assert(round === 1 && pending.deliveryHash && pending.hash === version.hash, "the original review is not identified");
+      const original = sentToReviewer(ctx.from, instruction)[0];
+      assert(original.request.includes(`\n전달 ID: ${pending.id}`), "the reviewer received a different delivery");
+      const readReviewTurn = async () => {
+        const page = await timeline(reviewer);
+        if (page.projection !== "projected" || !page.agent || page.agent.activeTurn) return null;
+        const receiptIndex = page.entries.findIndex(({ item }) => item.type === "user_message" &&
+          (item.clientMessageId === pending.id || item.messageId === pending.id ||
+            createHash("sha256").update(item.text).digest("hex") === pending.deliveryHash));
+        if (receiptIndex < 0) return null;
+        const nextRequest = page.entries.findIndex((entry, index) => index > receiptIndex && entry.item.type === "user_message");
+        const final = page.entries.slice(receiptIndex + 1, nextRequest < 0 ? undefined : nextRequest)
+          .findLast(({ item }) => item.type === "assistant_message");
+        if (!final?.item.text.includes(verdictText)) return null;
+        // An adjacent response can still be shown after rehydration drops the provider's turn IDs.
+        return { receiptTurnId: page.entries[receiptIndex].turnId ?? null, responseTurnId: final.turnId ?? null, turnMetrics: final.turnMetrics ?? null };
+      };
+
+      // Let the daemon finish the real provider turn while the workflow hook is unloaded.
+      await status(ctx.flow.id);
+      const disabled = await cli("plugin", "disable", "role-workflow");
+      assert(disabled.code === 0, disabled.stderr || disabled.stdout);
+      await waitFor("workflow plugin disabled", async () => {
+        const result = await cli("plugin", "ls", "--json");
+        return result.code === 0 && JSON.parse(result.stdout).some(row => row.id === "role-workflow" && row.status === "disabled");
+      });
+      writeFileSync(gate, "go");
+      const idle = await cli("wait", reviewer, "--timeout", "60");
+      assert(idle.code === 0, idle.stderr || idle.stdout);
+      const beforeRestart = await waitFor("the reviewer's original response before restart", readReviewTurn, 60000);
+      assert(beforeRestart.receiptTurnId && beforeRestart.receiptTurnId === beforeRestart.responseTurnId,
+        "the original receipt and response were not shown in the same provider turn");
+      assert(plannerReceipts().length === 0, "the planner received the verdict before restart");
+
+      await restart(undefined, () => {
+        const checkpoint = readAuthority();
+        const f = checkpoint.runtime?.followUp;
+        assert(f?.generation === generation && f.round === round && f.pending?.id === pending.id && f.verdict === null,
+          "the original verdict was processed while the hook was unloaded");
+        // Reproduce the interrupted sender's queued checkpoint without changing the delivered bytes.
+        f.pending.stage = "queued";
+        writeFileSync(authority, JSON.stringify(checkpoint));
+        const configFile = join(home, "config.json");
+        const config = JSON.parse(readFileSync(configFile, "utf8"));
+        const registration = config.plugins?.["role-workflow"];
+        assert(registration?.enabled === false, "the isolated plugin registration is not disabled");
+        registration.enabled = true;
+        writeFileSync(configFile, JSON.stringify(config));
+      });
+
+      const afterRestart = await waitFor("the same delivered review in the timeline after restart", readReviewTurn, 60000);
+      const observation = { deliveryId: pending.id, generation, round, hash: version.hash, beforeRestart, afterRestart };
+      const sameReview = current => current?.generation === generation && current.round === round && current.hash === version.hash;
+      const plannerTimelineReceipts = async () => (await timeline(ctx.planner)).entries.filter(({ item }) =>
+        item.type === "user_message" && item.text.includes("후속 계획 검증 결과를") && item.text.includes(verdictText)).length;
+      if (afterRestart.receiptTurnId && afterRestart.receiptTurnId === afterRestart.responseTurnId &&
+          Array.isArray(afterRestart.turnMetrics) && afterRestart.turnMetrics.length > 0 && afterRestart.turnMetrics.every(metric =>
+            typeof metric?.label === "string" && metric.label.trim() && typeof metric.value === "string" && metric.value.trim())) {
+        const delivered = await waitFor("the recovered verdict completes the same generation", async () => {
+          const current = await view(ctx.flow.id);
+          return current?.stage === "delivered" && current;
+        }, 120000);
+        assert(sameReview(delivered), "recovery changed the generation, review round, or plan");
+        await waitFor("executor receives the recovered plan", () => sentToExecutor(ctx.from, instruction).length === 1, 60000);
+        const verdict = readAuthority().ended?.verdict;
+        assert(verdict?.verdict === "APPROVED" && verdict.planHash === version.hash, "the original verdict was not persisted");
+        await waitFor("executor settles after the recovered plan", async () => (await status(ctx.flow.id))?.status === "needs_input", 60000);
+        await restart();
+        await waitFor("delivered review survives a second restart", async () => (await view(ctx.flow.id))?.stage === "delivered", 60000);
+        await quietFor(5000, ctx.from, "recovered review after second restart");
+        const forwards = plannerReceipts();
+        assert(forwards.length === 1 && forwards[0].request.includes(verdictText) && await plannerTimelineReceipts() === 1,
+          `the planner did not receive the original verdict exactly once: ${forwards.length} model receipts`);
+        assert(sentToExecutor(ctx.from, instruction).length === 1, "recovery forwarded the reviewed plan again");
+        evidence.receiptRecovery = { ...observation, outcome: "recovered", receipts: { reviewer: 1, planner: 1, executor: 1 } };
+      } else {
+        // A displayed answer can lack the turn identity and terminal footer needed after a lost hook.
+        const waiting = await waitFor("completion-unproven wait", async () => {
+          const current = await status(ctx.flow.id);
+          return current?.detail.includes("completion-unproven") && current.followUp;
+        }, 60000);
+        const retryCheck = main().find(w => w.id === ctx.flow.id)?.recoveryCheck;
+        assert(sameReview(waiting) && waiting.stage === "reviewing" && retryCheck?.nextCheckAt > retryCheck.lastCheckedAt,
+          "the original review or scheduled history check was lost");
+        await restart();
+        await waitFor("unproven receipt remains pending after a second restart", async () => (await view(ctx.flow.id))?.stage === "reviewing", 60000);
+        await quietFor(5000, ctx.from, "unproven review after second restart");
+        const saved = readAuthority().runtime?.followUp;
+        assert(saved?.pending?.id === pending.id && saved.pending.stage === "queued" && saved.verdict === null,
+          "recovery changed the unproven delivery or accepted a verdict");
+        assert(plannerReceipts().length === 0 && await plannerTimelineReceipts() === 0 && sentToExecutor(ctx.from, instruction).length === 0,
+          "an unproven review reached the planner or executor");
+        evidence.receiptRecovery = { ...observation, outcome: "completion-unproven", receipts: { reviewer: 1, planner: 0, executor: 0 } };
+        const canceled = await act(ctx.flow.id, "cancel");
+        assert(canceled.ok, canceled.detail);
+      }
+      assert(sentToReviewer(ctx.from).length === 1, "recovery invoked the reviewer again");
+      console.log(`follow-up receipt recovery ${JSON.stringify(evidence.receiptRecovery)}`);
+    }
 
     if (cases.includes("cancel")) {
       // AT6-05 (reviewing): the user cancels while the reviewer holds the request; a late APPROVED and a restart change nothing.

@@ -3,7 +3,7 @@ import { copyFile, readFile, readdir } from "node:fs/promises";
 import path from "node:path";
 import test from "node:test";
 import contribute from "../index.server.ts";
-import { answerCoordination } from "../shared/contracts.ts";
+import { answerCoordination, status } from "../shared/contracts.ts";
 import {
   coordinationAckSchema,
   coordinationAnswerSchema,
@@ -19,7 +19,7 @@ import {
   hasPendingCoordination,
   transitionCoordination,
 } from "../server/executor-coordination.ts";
-import { choice, fixture } from "./brainstorm-fixture.mjs";
+import { block, choice, fixture } from "./brainstorm-fixture.mjs";
 
 const key = { workflowId: "workflow", approvalId: "approval-1", instructionId: "instruction-1", itemId: "q1" };
 const scope = {
@@ -85,23 +85,29 @@ test("strict tool and RPC inputs carry choices and never accept a claimed role, 
   assert.equal(coordinationAckSchema.safeParse({ itemId: "q1", deliveryId: "same-id", receiptId: "claimed" }).success, false);
 });
 
-test("the registered RPC rejects a valid answer without trusted provenance and preserves the open question", async t => {
+test("duplicate and replayed RPC answers without trusted provenance leave the question open and the executor idle", async t => {
   const f = await fixture(t, { contract: 9 });
   f.port.readDeliveryTurn = async () => ({ kind: "waiting", reason: "running" });
+  f.port.showCoordinationCard = async () => {};
   await f.say("", "plan");
   const holdId = (await f.live()).heldApproval.id;
   await f.engine.selectPlanReview(f.id, { enabled: false, holdId });
   assert.equal((await f.engine.selectExecutor(f.id, { ...choice, holdId })).ok, true);
   await f.settle();
-  const executorId = (await f.live()).execute.id;
+  const { execute: { id: executorId }, pending: { id: deliveryId } } = await f.live();
   const itemId = "format";
-  const submitted = await f.engine.coordinationSubmit(executorId, { itemId, targets: ["main"], payload: question });
-  assert.equal(submitted.ok, true, submitted.detail);
+  const turnId = "format-question";
+  const text = block("input", { coordination: { kind: "register", submit: { itemId, targets: ["main"], payload: question } } });
+  f.port.readDeliveryTurn = async () => ({ kind: "settled", receiptId: deliveryId, turnId, outcome: "completed",
+    history: { key: turnId, text, failed: null, messageIds: [deliveryId] } });
+  f.agents.get(executorId).status = "idle";
+  await f.engine.deliveryEnded(executorId, { turnId, outcome: "completed" });
   await f.settle();
   const item = (await f.engine.list()).workflows.find(row => row.id === f.id).coordination[0];
   assert.equal(item.stage, "open");
   assert.equal(item.answer, null);
   assert.equal(item.deliveryId, null);
+  assert.equal(f.sent.length, 1);
   const generation = /\[result-delivery:v1:([1-9][0-9]*):[a-f0-9]{64}\]$/.exec((await f.state()).detail)?.[1];
   assert.ok(generation);
   await f.engine.close();
@@ -111,23 +117,45 @@ test("the registered RPC rejects a valid answer without trusted provenance and p
   const generations = path.join(f.dir, "result-delivery", f.id);
   const record = path.join(generations, `${generation}.json`);
   const initial = await Promise.all([readFile(state), readFile(record), readdir(generations)]);
+  const { workflowId, approvalId, instructionId } = item;
+  const input = answerCoordination.input.parse({ workflowId, approvalId, instructionId, itemId,
+    replyId: "unverified-reply", value: { optionId: "csv" } });
+  const send = t.mock.fn(async () => {});
+  const context = { paseo: {
+    agents: { ref: id => ({
+      refresh: async () => ({ agent: { ...f.agents.get(id), provider: "codex", pendingPermissions: [] } }),
+      send,
+    }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ projectId: "project" }) }) },
+  } };
   const previousStateDir = process.env.PASEO_ROLE_WORKFLOW_STATE_DIR;
   process.env.PASEO_ROLE_WORKFLOW_STATE_DIR = f.dir;
-  const handlers = new Map();
-  const stop = contribute({
-    addHook: () => () => {},
-    handle: (contract, handler) => handlers.set(contract.name, handler),
-  });
   try {
-    const { workflowId, approvalId, instructionId } = item;
-    const input = answerCoordination.input.parse({ workflowId, approvalId, instructionId, itemId,
-      replyId: "unverified-reply", value: { optionId: "csv" } });
-    const result = answerCoordination.output.parse(await handlers.get(answerCoordination.name)(input, { paseo: {} }));
-    assert.equal(result.ok, false);
-    assert.match(result.detail, /사용자 출처를 확인할 수 없/);
-    assert.deepEqual(await Promise.all([readFile(state), readFile(record), readdir(generations)]), initial);
+    // Repeat the same click concurrently, then replay it after the plugin reloads the journal.
+    for (const attempts of [[input, input], [input]]) {
+      const handlers = new Map();
+      const stop = contribute({
+        addHook: () => () => {},
+        handle: (contract, handler) => handlers.set(contract.name, handler),
+      });
+      try {
+        const listQuestions = async () => (await handlers.get(status.name)({}, context))
+          .workflows.find(row => row.id === f.id).coordination;
+        assert.deepEqual(await listQuestions(), [item]);
+        const results = await Promise.all(attempts.map(reply => handlers.get(answerCoordination.name)(reply, context)));
+        for (const reply of results) {
+          const result = answerCoordination.output.parse(reply);
+          assert.equal(result.ok, false);
+          assert.match(result.detail, /사용자 출처를 확인할 수 없/);
+        }
+        assert.deepEqual(await listQuestions(), [item]);
+      } finally {
+        await stop();
+      }
+      assert.equal(send.mock.callCount(), 0);
+      assert.deepEqual(await Promise.all([readFile(state), readFile(record), readdir(generations)]), initial);
+    }
   } finally {
-    await stop();
     if (previousStateDir === undefined) delete process.env.PASEO_ROLE_WORKFLOW_STATE_DIR;
     else process.env.PASEO_ROLE_WORKFLOW_STATE_DIR = previousStateDir;
   }

@@ -41,6 +41,7 @@ export class PlanReviewGate {
   constructor(private readonly host: PlanReviewHost) {
     this.followUps = new FollowUpReview({
       ...host,
+      get readDeliveryTurn() { return host.port().readDeliveryTurn; },
       reviewPath: (w, d) => w.planReview.path || path.join(planDocumentFolder(w.id, d), "plan-review.md"),
       validateReviewer: w => this.validate(w, w.reviewSelection),
       prepareReviewer: async w => { this.ensureReviewer(w, await this.validate(w, w.reviewSelection)); await host.prepareMember(w, "reviewer"); },
@@ -52,7 +53,10 @@ export class PlanReviewGate {
     return this.followUps.hold(w, d, inbox, !!(w.execute || w.lastInstruction));
   }
   followUpEnded(...args: Parameters<FollowUpReview["ended"]>) { return this.followUps.ended(...args); }
-  followUpStep(w: Workflow) { return capabilities(w).followUpReview ? this.followUps.step(w) : Promise.resolve(); }
+  followUpDeliveryEnded(...args: Parameters<FollowUpReview["reviewDeliveryEnded"]>) { return this.followUps.reviewDeliveryEnded(...args); }
+  followUpRecoverReview(...args: Parameters<FollowUpReview["recoverReview"]>) { return this.followUps.recoverReview(...args); }
+  followUpRetryReviewDelivery(w: Workflow) { return this.followUps.retryReviewDelivery(w); }
+  followUpStep(w: Workflow, reviewRetry = false) { return capabilities(w).followUpReview ? this.followUps.step(w, reviewRetry) : Promise.resolve(); }
   followUpAct(...args: Parameters<FollowUpReview["act"]>) { return this.followUps.act(...args); }
   followUpActive(w: Workflow) { return capabilities(w).followUpReview && !!this.followUps.active(w); }
   /** Selects (or re-selects) the reviewer after the first plan, e.g. when the first plan skipped verification. */

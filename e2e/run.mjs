@@ -184,19 +184,19 @@ const runAgent = async (prompt, provider = "claude", cwd = work) => {
 };
 let client = null;
 let rpcCount = 0;
+const connectClient = async () => client ??= await waitFor("daemon client connection", async () => {
+  const candidate = new DaemonClient({ url: `ws://${target}/ws`, clientId: "rw-e2e", clientType: "cli", reconnect: { enabled: false } });
+  try {
+    await candidate.connect();
+    return candidate;
+  } catch {
+    await candidate.close().catch(() => {});
+    return null;
+  }
+});
 const rpc = async (method, input = {}) => {
   rpcCount++;
-  client ??= await waitFor("plugin RPC connection", async () => {
-    const candidate = new DaemonClient({ url: `ws://${target}/ws`, clientId: "rw-e2e", clientType: "cli", reconnect: { enabled: false } });
-    try {
-      await candidate.connect();
-      return candidate;
-    } catch {
-      await candidate.close().catch(() => {});
-      return null;
-    }
-  });
-  return client.invokePluginRpc("role-workflow", method, input);
+  return (await connectClient()).invokePluginRpc("role-workflow", method, input);
 };
 const workflowBlock = (status, next) =>
   `<paseo-workflow>${JSON.stringify({ status, summary: status, next, handoff: "e2e", checks: [] })}</paseo-workflow>`;
@@ -257,13 +257,15 @@ try {
     assert(git.code === 0, git.stderr);
     const evidence = await followUpReview({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--follow-up-cases") ?? "roundtrip,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain,noreviewer,official-general").split(","),
-      restart: async extraPath => {
+      cases: (option("--follow-up-cases") ?? "roundtrip,receipt-recovery,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain,noreviewer,official-general").split(","),
+      restart: async (extraPath, whileStopped) => {
         await client?.close();
         client = null;
         await stop(daemon);
+        await whileStopped?.();
         await startDaemon(extraPath);
       },
+      timeline: async agentId => createPaseoApi(await connectClient()).agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 200 }),
       paseo, publicConfig, env, detached,
     });
     writeFileSync(join(root, "follow-up-evidence.json"), JSON.stringify(evidence, null, 2));

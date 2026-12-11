@@ -1,10 +1,118 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile, readFile } from 'node:fs/promises';
-import { world, answerMain, answerFollow, document, verdict, received, containing, sha256, choice, general } from './follow-up-fixture.mjs';
+import { world, answerMain, answerFollow, document, verdict, received, containing, sha256, choice, general, block } from './follow-up-fixture.mjs';
 
 // Contract 8·9 parallel parents are retired; the follow-up review runs on the federated job only.
 const KINDS = ['general'];
+
+async function reviewReceipt(t, stage) {
+  const x = await world('general', t), { f } = x;
+  await x.submit([], '영수증 복구');
+  const w = await f.live(), pending = w.followUp.pending, reviewer = w.reviewer.id;
+  pending.stage = stage;
+  const turnId = 'current-reviewer-turn';
+  const read = {
+    kind: 'settled', receiptId: pending.id, turnId, outcome: 'completed',
+    history: { key: 'current-reviewer-result', turnId, text: block('result', { planReview: verdict(pending.hash) }),
+      failed: null, messageIds: [pending.id], messageTurns: { [pending.id]: turnId } },
+  };
+  f.agents.get(reviewer).status = 'idle';
+  return { ...x, w, pending, reviewer, turnId, read };
+}
+
+for (const stage of ['queued', 'sending']) {
+  for (const source of ['hook', 'history after restart']) {
+    test(`exact reviewer receipt recovers ${stage} through ${source} once`, async t => {
+      const { f, w, pending, reviewer, planner, turnId, read } = await reviewReceipt(t, stage);
+      const seen = [];
+      f.port.readDeliveryTurn = async query => { seen.push(query); return read; };
+      if (source !== 'hook') {
+        // Old versions could leave this marker without ever accepting the verdict.
+        w.processed.push(read.history.key);
+        await f.engine.save();
+        await f.restart();
+      } else {
+        w.status = 'needs_input'; w.asker = 'reviewer';
+        if (stage === 'queued') {
+          pending.counted = undefined;
+          w.followUp.round = 0; w.followUp.reviewed = []; w.followUp.stage = 'saved'; w.followUp.step = 0;
+        }
+      }
+      const before = [received(f, reviewer).length, received(f, planner).length];
+      if (source === 'hook') assert.equal(await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' }), true);
+      else await f.engine.tick();
+      const state = await f.live(), nextId = state.followUp.pending.id;
+      assert.equal(state.status, 'active');
+      assert.equal(state.followUp.verdict?.verdict, 'APPROVED');
+      assert.equal(state.followUp.round, 1);
+      assert.equal(state.followUp.pending.purpose, 'record');
+      assert.equal(state.processed.filter(key => key === read.history.key).length, 1);
+      assert.ok(seen.some(query => query.agentId === reviewer && query.deliveryId === pending.id && query.deliveryHash === pending.deliveryHash));
+      await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+      await f.restart(); await f.engine.tick();
+      assert.equal((await f.live()).followUp.pending.id, nextId);
+      assert.deepEqual([received(f, reviewer).length, received(f, planner).length], [before[0], before[1] + 1]);
+    });
+  }
+}
+
+test('a foreign same-plan turn does not consume the reviewer request, inbox, or reservation', async t => {
+  const { f, w, pending, reviewer, read } = await reviewReceipt(t, 'queued');
+  w.inbox = { key: 'planner-inbox', agentId: w.plan.id, text: 'unrelated planner turn', failed: null,
+    compacted: false, canceled: false, reviewerViolation: '', resumed: false, answers: false };
+  w.transientPause = { followUp: true, role: 'reviewer', phase: w.phase, sourcePendingId: pending.id, kind: 'error',
+    failure: 'network error', prompt: pending.prompt, instruction: false, budgetCharged: true,
+    lastCheckedAt: null, attempts: 0, checksFailed: 0, firstAt: 0, nextCheckAt: 60_000 };
+  const inbox = w.inbox, reservation = w.transientPause;
+  const old = { ...read, receiptId: 'earlier-delivery', turnId: 'earlier-turn', history: { ...read.history,
+    key: 'earlier-result', turnId: 'earlier-turn', messageIds: ['earlier-delivery', pending.id],
+    messageTurns: { 'earlier-delivery': 'earlier-turn', [pending.id]: read.turnId } } };
+  f.port.readDeliveryTurn = async () => old;
+  await f.engine.planReviewGate.followUpDeliveryEnded(w, reviewer, { turnId: 'earlier-turn', outcome: 'completed' });
+  assert.equal(w.followUp.pending.id, pending.id);
+  assert.equal(w.followUp.verdict, null);
+  assert.equal(w.inbox, inbox);
+  assert.equal(w.transientPause, reservation);
+  assert.ok(!w.processed.includes('earlier-result'));
+});
+
+test('a newer plan waits behind a queued reviewer receipt without sending the first review again', async t => {
+  const x = await reviewReceipt(t, 'queued'), { f, pending, reviewer, turnId, read } = x;
+  f.port.readDeliveryTurn = async () => ({ kind: 'waiting', reason: 'running' });
+  await x.unsolicited([], '다음 버전');
+  const held = await x.follow();
+  assert.equal(held.pending.id, pending.id);
+  assert.equal(held.queued?.instruction, '다음 버전');
+  assert.equal(containing(f, reviewer, '영수증 복구').length, 1);
+  f.port.readDeliveryTurn = async query => query.deliveryId === pending.id ? read : { kind: 'waiting', reason: 'receipt-missing' };
+  await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+  const state = await x.follow();
+  assert.equal(state.round, 2);
+  assert.equal(state.version.instruction, '다음 버전');
+  assert.equal(containing(f, reviewer, '영수증 복구').length, 1);
+  assert.equal(containing(f, reviewer, '다음 버전').length, 1);
+});
+
+test('a failed verdict save defers the planner receipt until restart commits the exact result', async t => {
+  const { f, w, pending, reviewer, planner, turnId, read } = await reviewReceipt(t, 'sending');
+  f.port.readDeliveryTurn = async () => read;
+  await f.engine.save();
+  const before = [received(f, reviewer).length, received(f, planner).length];
+  f.engine.store.write = async () => { throw new Error('injected main state write failure'); };
+  await assert.rejects(f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' }), /injected main state write failure/);
+  assert.equal(w.followUp.pending.id, pending.id);
+  assert.equal(w.followUp.verdict, null);
+  assert.ok(!w.processed.includes(read.history.key));
+  assert.deepEqual([received(f, reviewer).length, received(f, planner).length], before);
+  await f.restart(); await f.engine.tick();
+  const state = await f.live();
+  assert.equal(state.followUp.verdict?.verdict, 'APPROVED');
+  assert.equal(state.processed.filter(key => key === read.history.key).length, 1);
+  await f.restart(); await f.engine.tick();
+  assert.equal((await f.live()).followUp.pending.id, state.followUp.pending.id);
+  assert.deepEqual([received(f, reviewer).length, received(f, planner).length], [before[0], before[1] + 1]);
+});
 
 for (const kind of KINDS) {
   test(`AT6-01 [${kind}] B blocked, C approved: reviewer sees B and C once, executor only C`, async t => {

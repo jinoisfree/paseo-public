@@ -29,6 +29,7 @@ export interface RecoveryHost {
   settings(): Promise<Settings>;
   touch(w: Workflow, detail: string): void;
   resume(w: Workflow, message: string, automatic: boolean): Promise<Workflow["status"]>;
+  followUpBeforeRetry?(w: Workflow): Promise<boolean>;
   limitDetail(w: Workflow): string;
   /** True while a conversation's compaction is still running. */
   compacting(agentId: string): boolean;
@@ -120,6 +121,7 @@ export class Recovery {
         this.describeQuota(w, "대화 또는 전달 상태 확인 대기"); return;
       }
       if (record.retryAt !== null && now < record.retryAt) return;
+      if (record.followUp && this.host.followUpBeforeRetry && !(await this.host.followUpBeforeRetry(w))) return;
       record.checksFailed = 0;
       record.attempts++;
       record.nextCheckAt = now + quotaDelay(record.attempts + 1);
@@ -241,6 +243,7 @@ export class Recovery {
         record.nextCheckAt = this.host.now() + delay(Math.max(record.attempts, record.checksFailed));
         this.describeTransient(w); return;
       }
+      if (record.followUp && this.host.followUpBeforeRetry && !(await this.host.followUpBeforeRetry(w))) return;
       record.checksFailed = 0;
       record.attempts++;
       record.nextCheckAt = this.host.now() + delay(record.attempts);
