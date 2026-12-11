@@ -26,6 +26,8 @@ const current = {
     { id: 'json', label: 'JSON', impact: '데이터의 중첩 구조가 유지됩니다.' },
   ] },
 };
+const filterQuestion = { ...current, itemId: 'filter-format', targets: ['FILTER'],
+  payload: { ...current.payload, text: '필터 형식을 선택하세요.' } };
 const old = { ...current, approvalId: 'approval-1', instructionId: 'instruction-1', stage: 'cancelled',
   payload: { ...current.payload, text: '이전 승인 질문' } };
 const supplement = { ...current, itemId: 'keep-order', stage: 'ready', sourceRole: 'plan', sourceAgentId: 'planner',
@@ -43,21 +45,24 @@ const unmatched = [{ ...key, workflowId: 'other' }, { ...key, approvalId: 'other
   { ...key, instructionId: 'other-instruction' }, { ...key, itemId: 'other-item' }];
 window.calls = [];
 window.publication = 'pending';
+const questions = () => window.includeFilterQuestion ? [filterQuestion, current] : [current];
 window.rpc = {
   'workflow.status': async () => status.output.parse({ ...state, error: window.readError || null,
-    workflows: [{ ...workflow, coordination: [old, current, supplement],
+    workflows: [{ ...workflow, coordination: [old, ...questions(), supplement],
       coordinationCardPending: [...unmatched, ...(window.publication ? [key] : [])],
       coordinationCardFailed: [...unmatched, ...(window.publication === 'failed' ? [key] : [])],
     }, state.workflows[1]],
   }),
   'workflow.answer-coordination': async input => {
     window.calls.push(structuredClone(input));
+    const question = questions().find(item => Object.keys(key).every(field => item[field] === input[field]));
+    if (!question) throw new Error('답변과 일치하는 질문이 없습니다.');
     if (window.replyMode === 'rejected') return { ok: false, detail: '현재 승인 회차를 확인하세요.' };
     if (window.replyMode === 'uncertain') throw new Error('연결 끊김');
-    if (window.replyMode === 'delayed') await new Promise(resolve => { window.release = resolve; });
-    current.answer = { replyId: input.replyId, value: input.value };
-    current.stage = 'ready';
-    current.deliveryId = 'delivery';
+    if (window.replyMode === 'delayed' && question === current) await new Promise(resolve => { window.release = resolve; });
+    question.answer = { replyId: input.replyId, value: input.value };
+    question.stage = 'ready';
+    question.deliveryId = 'delivery-' + question.itemId;
     return { ok: true, detail: '답변을 기록했습니다.' };
   },
 };
@@ -134,6 +139,7 @@ createRoot(document.getElementById('root')).render(<App />);
 
   const stage = page.getByTestId("executor-coordination-stage");
   const publication = page.getByTestId("executor-coordination-publication");
+  const updateGuidance = page.getByTestId("executor-coordination-update-guidance");
   const option = page.getByRole("button", { name: "CSV", exact: true });
   const sendText = page.getByRole("button", { name: "직접 입력 답변 보내기" });
   const recorded = page.getByText("기록된 답변 · CSV", { exact: true });
@@ -141,6 +147,7 @@ createRoot(document.getElementById('root')).render(<App />);
   await page.getByText("사용자 답변 대기", { exact: true }).waitFor();
   assert.equal(await publication.textContent(), "질문 카드 표시 대기");
   assert.equal(await stage.count(), 1);
+  assert.match(await updateGuidance.textContent(), /업데이트가 보류됩니다.*이 카드에서 답변을 제출하세요/);
   assert.ok(await page.getByText("스프레드시트에서 열 수 있습니다.").isVisible());
   assert.ok(await page.getByText("데이터의 중첩 구조가 유지됩니다.").isVisible());
 
@@ -183,11 +190,15 @@ createRoot(document.getElementById('root')).render(<App />);
   for (const [value, label] of [["ready", "전달 대기"], ["sent", "전송됨"], ["received", "담당 수신"], ["applied", "반영됨"]]) {
     await page.evaluate(value => window.setStage(value), value);
     await page.getByText(label, { exact: true }).waitFor();
+    assert.equal(await option.count(), 0);
+    if (value === "applied") assert.equal(await updateGuidance.count(), 0);
+    else assert.match(await updateGuidance.textContent(), /답변 처리 중에는 업데이트가 보류됩니다.*다시 시도하세요/);
   }
   await page.evaluate(() => window.showOld());
   await page.getByText("이전 승인 질문", { exact: true }).waitFor();
   assert.equal(await stage.textContent(), "취소됨");
   assert.equal(await option.count(), 0);
+  assert.equal(await updateGuidance.count(), 0);
   await page.evaluate(() => window.showMissing());
   await page.getByText("이 조율 항목을 찾을 수 없습니다.").waitFor();
   assert.equal(await stage.count(), 0);
@@ -228,5 +239,58 @@ createRoot(document.getElementById('root')).render(<App />);
   await sendText.click();
   await page.getByText("기록된 답변 · TSV", { exact: true }).waitFor();
   assert.deepEqual((await calls()).slice(2).map(call => call.value), [{ text: "TSV" }, { text: "TSV" }]);
+
+  await t.test("simultaneous questions keep each choice, reply and card stage independent", async () => {
+    const previousCallCount = (await calls()).length;
+    await page.evaluate(() => {
+      window.resetQuestion();
+      window.includeFilterQuestion = true;
+      window.replyMode = "delayed";
+      window.openDashboard();
+    });
+    const cards = dashboard.getByTestId("executor-coordination-card");
+    const exportCard = cards.filter({ hasText: "내보내기 형식을 선택하세요." });
+    const filterCard = cards.filter({ hasText: "필터 형식을 선택하세요." });
+    const exportChoice = exportCard.getByRole("button", { name: "CSV", exact: true });
+    const filterChoice = filterCard.getByRole("button", { name: "JSON", exact: true });
+    const draft = card => card.getByRole("textbox", { name: "직접 입력 답변" });
+    await exportCard.getByText("사용자 답변 대기", { exact: true }).waitFor();
+    await filterCard.getByText("사용자 답변 대기", { exact: true }).waitFor();
+    assert.equal(await dashboard.getByTestId("executor-coordination-update-guidance").count(), 2);
+    await draft(exportCard).fill("내보내기 답변 초안");
+    await draft(filterCard).fill("필터 답변 초안");
+    assert.equal(await draft(exportCard).inputValue(), "내보내기 답변 초안");
+    assert.equal(await draft(filterCard).inputValue(), "필터 답변 초안");
+
+    await exportChoice.click();
+    await exportCard.getByText("답변 저장 중…").waitFor();
+    assert.equal(await exportChoice.isEnabled(), false);
+    assert.equal(await filterChoice.isEnabled(), true);
+    await filterChoice.click();
+    await filterCard.getByText("기록된 답변 · JSON", { exact: true }).waitFor();
+    assert.equal(await filterChoice.count(), 0);
+    assert.equal(await filterCard.getByTestId("executor-coordination-stage").textContent(), "전달 대기");
+    assert.match(await filterCard.getByTestId("executor-coordination-update-guidance").textContent(), /답변 처리 중/);
+    assert.equal(await exportCard.getByTestId("executor-coordination-stage").textContent(), "사용자 답변 대기");
+    assert.equal(await draft(exportCard).inputValue(), "내보내기 답변 초안");
+
+    const submitted = (await calls()).slice(previousCallCount);
+    assert.deepEqual(submitted.map(({ replyId, ...request }) => request), [
+      { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "format", value: { optionId: "csv" } },
+      { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "filter-format", value: { optionId: "json" } },
+    ]);
+    assert.ok(submitted.every(({ replyId }) => replyId));
+    assert.notEqual(submitted[0].replyId, submitted[1].replyId);
+
+    await page.evaluate(() => window.release());
+    await exportCard.getByText("기록된 답변 · CSV", { exact: true }).waitFor();
+    await page.evaluate(() => window.setStage("applied"));
+    await exportCard.getByText("반영됨", { exact: true }).waitFor();
+    assert.equal(await exportChoice.count(), 0);
+    assert.equal(await exportCard.getByTestId("executor-coordination-update-guidance").count(), 0);
+    assert.equal(await filterCard.getByTestId("executor-coordination-stage").textContent(), "전달 대기");
+    assert.equal(await filterChoice.count(), 0);
+    assert.equal((await calls()).length, previousCallCount + 2);
+  });
   assert.deepEqual(errors, []);
 });

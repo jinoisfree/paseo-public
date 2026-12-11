@@ -1,8 +1,7 @@
 import { appendTimelineCard, eventItems, type OperationalApi } from "./server/timeline-cards";
 import { SCREEN_SELECTION_PROMPT } from "./server/executor-selection";
-import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
-import { z } from "zod";
-import { coordinationAckSchema, coordinationSubmitSchema } from "./shared/executor-coordination";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { createCoordinationTools } from "./server/executor-coordination";
 import type { PaseoApi, PaseoAgentConfig } from "@getpaseo/client";
 import { randomUUID } from "node:crypto";
 import { paseoHome, ownerPolicyPath, legacyPublicConfigs } from "./server/paths";
@@ -116,32 +115,7 @@ export default function contribute(server: PluginServerContext) {
     fatal = error instanceof Error ? error.message : String(error);
     console.error("role-workflow:", fatal);
   };
-  async function coordinationTool(run: () => Promise<unknown>) {
-    try {
-      const result = await run();
-      return { text: JSON.stringify(result), structuredContent: result };
-    } catch (error) {
-      return { text: error instanceof Error ? error.message : String(error), isError: true };
-    }
-  }
-  const coordinationSubmitTool = defineAgentTool({
-    name: "coordination_submit",
-    description: "승인 범위 안 보완·결과 요청 또는 사용자 선택 질문을 등록합니다. 항목을 저장하면 바로 반환합니다.",
-    input: coordinationSubmitSchema,
-    execute: (input, context) => coordinationTool(() => engine.coordinationSubmit(context.agent.id, input)),
-  });
-  const coordinationCheckpointTool = defineAgentTool({
-    name: "coordination_checkpoint",
-    description: "진행 중인 작업의 경계에서 도착한 지시와 선택 답변을 확인합니다.",
-    input: z.object({}).strict(),
-    execute: (_input, context) => coordinationTool(() => engine.coordinationCheckpoint(context.agent.id)),
-  });
-  const coordinationAckTool = defineAgentTool({
-    name: "coordination_ack",
-    description: "받은 항목의 수신을 확인합니다. 실제 반영 뒤에는 applied=true로 그 결과를 기록합니다.",
-    input: coordinationAckSchema,
-    execute: (input, context) => coordinationTool(() => engine.coordinationAck(context.agent.id, input)),
-  });
+  const { submit, checkpoint, ack } = createCoordinationTools(engine);
   const removers = [
     server.addHook("agent.create.before", async ({ request }, context) => {
       attach(context.paseo);
@@ -231,8 +205,8 @@ export default function contribute(server: PluginServerContext) {
         ? await engine.coordinationRole(request.agentId).catch(() => null) ?? (seed && request.reason === "create" && seed.mode !== "general" ? "plan" : null)
         : null;
       const candidates = role === "execute"
-        ? [coordinationSubmitTool, coordinationCheckpointTool, coordinationAckTool]
-        : role === "plan" ? [coordinationSubmitTool] : [];
+        ? [submit, checkpoint, ack]
+        : role === "plan" ? [submit] : [];
       const existingTools = request.tools ?? [];
       const additions = candidates.filter(tool => !existingTools.some(current => current.name === tool.name));
       // Re-applied on every open, so resumed and reloaded sessions keep the guard too.

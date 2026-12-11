@@ -440,3 +440,201 @@ test("timeline card publication failure and retry refer to the same durable ques
   assert.deepEqual((await view()).coordinationCardFailed, []);
   for (const card of cards) assert.deepEqual(card, { agentId: "A", key: before.coordinationCardPending[0] });
 });
+
+test("plain product input receives one structured repair and waits across restart", async t => {
+  const { f, executor, deliveryId, observations, later } = await start(t);
+  const body = "書き出し形式は CSV と JSON のどちらにしますか？";
+  const input = `${body}\n${block("input", { summary: "input", next: "" })}`;
+  observations.set(deliveryId, matched(deliveryId, input, "language-independent-input"));
+  f.agents.get(executor).status = "idle";
+  await f.engine.deliveryEnded(executor, { turnId: "language-independent-input", outcome: "completed" });
+  assert.equal(f.sent.length, 2);
+  const repair = f.sent[1];
+  assert.match(repair.prompt, /구조화.*coordination_submit/);
+  const first = await f.live();
+  assert.equal(first.status, "active");
+  assert.equal(first.asker, null);
+  assert.equal(first.pending.id, deliveryId);
+
+  const previous = await previousBuild("c19f6275868e99c12a620171895b68378c163dc3");
+  t.after(() => previous.dispose());
+  const { file, bytes } = await generation(f);
+  await f.restart(undefined, previous.WorkflowEngine);
+  await f.engine.tick();
+  assert.equal(f.sent.length, 2);
+  assert.deepEqual(await readFile(file), bytes);
+
+  await f.restart();
+  observations.set(repair.messageId, matched(repair.messageId, input, "still-plain-input"));
+  f.agents.get(executor).status = "idle";
+  await f.engine.deliveryEnded(executor, { turnId: "still-plain-input", outcome: "completed" });
+  await f.restart();
+  later();
+  await f.engine.tick();
+  const waiting = await f.live();
+  assert.equal(waiting.status, "active");
+  assert.equal(waiting.asker, null);
+  assert.match(waiting.detail, /구조화된.*등록을 기다립니다/);
+  assert.equal(f.sent.length, 2);
+});
+
+test("a new tool-registered question resolves the repair budget while a duplicate does not", async t => {
+  const { f, executor, deliveryId, observations } = await start(t);
+  f.port.showCoordinationCard = async () => {};
+  const plain = text => block("input", { summary: "input", next: text });
+  const finish = async (id, text, turnId) => {
+    observations.set(id, matched(id, text, turnId));
+    f.agents.get(executor).status = "idle";
+    await f.engine.deliveryEnded(executor, { turnId, outcome: "completed" });
+  };
+  await finish(deliveryId, plain("CSV or JSON?"), "unstructured-format");
+  assert.equal(f.sent.length, 2);
+  const repair = f.sent[1];
+  assert.equal((await f.engine.coordinationSubmit(executor, question)).ok, true);
+  await finish(repair.messageId, block("input", { coordination: { kind: "checkpoint" } }), "registered-format");
+
+  const item = (await f.engine.list()).workflows[0].coordination[0];
+  const { approvalId, instructionId, itemId } = item;
+  assert.equal((await f.engine.coordinationAnswer(f.id, {
+    approvalId, instructionId, itemId, replyId: "format-answer", value: { optionId: "csv" },
+  })).ok, true);
+  await f.engine.tick();
+  assert.equal(f.sent.length, 3);
+  const ack = { itemId, deliveryId: f.sent[2].messageId };
+  assert.equal((await f.engine.coordinationAck(executor, ack)).ok, true);
+  assert.equal((await f.engine.coordinationAck(executor, { ...ack, applied: true })).ok, true);
+  const layout = plain("Wide or compact?");
+  await finish(ack.deliveryId, layout, "unstructured-layout");
+  assert.equal(f.sent.length, 4);
+  assert.match(f.sent[3].prompt, /구조화/);
+
+  assert.equal((await f.engine.coordinationSubmit(executor, question)).ok, true);
+  await finish(f.sent[3].messageId, layout, "still-unstructured-layout");
+  await f.engine.tick();
+  assert.equal(f.sent.length, 4);
+  assert.match((await f.live()).detail, /구조화된.*등록을 기다립니다/);
+});
+
+for (const legacy of [
+  { name: "empty legacy input", text: block("input", { summary: "input", next: "" }) },
+  { name: "plugin push approval", text: block("input", {
+    summary: "Review the approved target", next: "/push",
+    pushTargets: [{ repository: "/repo", remote: "origin", branch: "main", commit: "a".repeat(40) }],
+  }) },
+  { name: "provider permission", permission: true, text: block("input", { next: "Allow this operation?" }) },
+]) {
+  test(`a structured repair leaves ${legacy.name} on its original input path`, async t => {
+    const { f, executor, deliveryId, observations } = await start(t);
+    observations.set(deliveryId, matched(deliveryId, legacy.text));
+    f.agents.get(executor).status = "idle";
+    f.agents.get(executor).permission = !!legacy.permission;
+    await f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
+    const w = await f.live();
+    assert.equal(w.asker, "execute");
+    assert.equal(w.status, "needs_input");
+    assert.equal(f.sent.length, 1);
+  });
+}
+
+test("distinct question continuations, their replies, and the original result survive restart independently", async t => {
+  const { f, executor, deliveryId, observations, later } = await start(t);
+  const cards = [];
+  f.port.showCoordinationCard = async (_agentId, key) => cards.push(key.itemId);
+  const second = { ...question, itemId: "layout", payload: { ...question.payload, text: "레이아웃 선택" } };
+  const register = submit => block("input", { coordination: { kind: "register", submit, continueIndependent: true } });
+  const list = async () => (await f.engine.list()).workflows.find(row => row.id === f.id).coordination;
+  const answer = async id => {
+    const { approvalId, instructionId, itemId } = (await list()).find(item => item.itemId === id);
+    const reply = { approvalId, instructionId, itemId, replyId: `answer-${id}`, value: { optionId: "csv" } };
+    assert.equal((await f.engine.coordinationAnswer(f.id, reply)).ok, true);
+    assert.equal((await f.engine.coordinationAnswer(f.id, reply)).ok, true);
+    await f.settle();
+  };
+  const finish = async (id, text, turnId) => {
+    observations.set(id, matched(id, text, turnId));
+    f.agents.get(executor).status = "idle";
+    await f.engine.deliveryEnded(executor, { turnId, outcome: "completed" });
+    await f.settle();
+  };
+
+  await finish(deliveryId, register(question), "ask-format");
+  assert.equal(f.sent.length, 2);
+  const firstContinue = f.sent[1].messageId;
+  await f.restart();
+  await f.engine.deliveryEnded(executor, { turnId: "ask-format", outcome: "completed" });
+  assert.equal(f.sent.length, 2);
+  await finish(firstContinue, register(second), "ask-layout");
+  assert.equal(f.sent.length, 3);
+  assert.deepEqual(cards, ["format", "layout"]);
+  const secondContinue = f.sent[2].messageId;
+
+  await answer("format");
+  assert.equal(f.sent.length, 3);
+  // A replay of the same question in a different lifecycle turn does not queue more work.
+  await finish(secondContinue, register(question), "repeat-format");
+  const [format, layout] = await list();
+  assert.equal(f.sent.length, 4);
+  assert.equal(f.sent[3].messageId, format.deliveryId);
+  assert.deepEqual(cards, ["format", "layout"]);
+  const formatAck = { kind: "ack", ack: { itemId: format.itemId, deliveryId: format.deliveryId, applied: true } };
+  await finish(format.deliveryId, block("input", { coordination: formatAck }), "apply-format");
+
+  await f.restart();
+  later();
+  // WAIT and duplicate lifecycle notifications preserve the open second question.
+  await f.engine.deliveryEnded(executor, { turnId: "apply-format", outcome: "completed" });
+  await f.engine.tick();
+  assert.equal(f.sent.length, 4);
+  assert.deepEqual((await list()).map(item => item.stage), ["applied", "open"]);
+  assert.equal((await f.live()).pending.id, deliveryId);
+  assert.equal((await f.live()).asker, null);
+
+  await answer(layout.itemId);
+  const reply = f.sent[4];
+  assert.equal(reply.messageId, (await list())[1].deliveryId);
+  const layoutAck = { kind: "ack", ack: { itemId: layout.itemId, deliveryId: reply.messageId, applied: true } };
+  await finish(reply.messageId, block("result", { summary: "검증된 실제 구현", coordination: layoutAck }), "actual-result");
+  await f.restart();
+  await f.engine.tick();
+  assert.equal(f.sent.filter(row => row.id === executor).length, 5);
+  assert.equal(reviews(f).length, 1);
+  assert.match((await f.live()).lastResult, /검증된 실제 구현/);
+  assert.deepEqual((await list()).map(item => item.stage), ["applied", "applied"]);
+  const previous = await previousBuild("c19f6275868e99c12a620171895b68378c163dc3");
+  t.after(() => previous.dispose());
+  await f.restart(undefined, previous.WorkflowEngine);
+  assert.deepEqual((await list()).map(item => item.stage), ["applied", "applied"]);
+});
+
+test("a reply's pending receipt can settle while another question continuation is running", async t => {
+  const { f, executor, deliveryId, observations } = await start(t);
+  const steered = [];
+  f.port.steer = async (_agentId, _prompt, id) => { steered.push(id); return "uncertain"; };
+  assert.equal((await f.engine.coordinationSubmit(executor, question)).ok, true);
+  const list = async () => (await f.engine.list()).workflows.find(row => row.id === f.id).coordination;
+  const { approvalId, instructionId, itemId } = (await list())[0];
+  const answer = { approvalId, instructionId, itemId, replyId: "first-answer", value: { optionId: "csv" } };
+  assert.equal((await f.engine.coordinationAnswer(f.id, answer)).ok, true);
+  await f.engine.tick();
+  const [replyId] = steered;
+  assert.ok(replyId);
+  assert.equal((await list())[0].stage, "ready");
+
+  const next = block("input", { coordination: { kind: "register", continueIndependent: true,
+    submit: { ...question, itemId: "layout" } } });
+  observations.set(deliveryId, matched(deliveryId, next, "independent-question"));
+  f.agents.get(executor).status = "idle";
+  await f.engine.deliveryEnded(executor, { turnId: "independent-question", outcome: "completed" });
+  assert.equal(f.sent.length, 2);
+  assert.equal(f.agents.get(executor).status, "running");
+  const history = f.port.history;
+  f.port.history = async (agentId, id) => id === replyId
+    ? { text: "", key: "", failed: null, messageIds: [replyId] } : history(agentId, id);
+  await f.restart();
+  await f.engine.tick();
+  const [resolved] = await list();
+  assert.equal(resolved.stage, "sent");
+  assert.equal(resolved.receiptId, replyId);
+  assert.deepEqual(steered, [replyId]);
+  assert.equal(f.sent.length, 2);
+});

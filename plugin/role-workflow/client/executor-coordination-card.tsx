@@ -56,6 +56,14 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, ca
   const { workflowId, approvalId, instructionId, itemId, payload } = item;
   const open = payload.kind === "question" && item.stage === "open";
   const actionable = canAnswer && open && !accepted;
+  const answerPending = payload.kind === "question" && (
+    (open && accepted) || item.stage === "ready" || item.stage === "sent" || item.stage === "received"
+  );
+  const updateGuidance = answerPending
+    ? "답변 처리 중에는 업데이트가 보류됩니다. 모든 미결 질문과 답변 처리가 끝나면 다시 시도하세요."
+    : actionable
+      ? "이 질문에 답변할 때까지 업데이트가 보류됩니다. 이 카드에서 답변을 제출하세요."
+      : null;
   const recorded = item.answer?.value;
   const recordedLabel = recorded && ("text" in recorded ? recorded.text :
     (payload.kind === "question" && payload.options.find(option => option.id === recorded.optionId)?.label) || recorded.optionId);
@@ -101,6 +109,9 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, ca
       <Text selectable style={text}>{payload.text}</Text>
       <Text selectable style={muted}>{`항목 ${itemId} · 대상 ${item.targets.join(", ")}`}</Text>
       <Text accessibilityLiveRegion="polite" testID="executor-coordination-stage" style={muted}>{stages[item.stage]}</Text>
+      {updateGuidance && (
+        <Text accessibilityLiveRegion="polite" testID="executor-coordination-update-guidance" style={muted}>{updateGuidance}</Text>
+      )}
       {publication && (
         <Text accessibilityLiveRegion="polite" testID="executor-coordination-publication"
           style={publication === "failed" ? { color: statusDanger } : muted}>

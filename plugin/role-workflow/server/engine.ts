@@ -946,6 +946,10 @@ export class WorkflowEngine {
         const history = await this.resultJournal.history(w.id);
         this.coordinationHistory.set(w.id, history.filter(record => record.generation < staged.pointer.generation).flatMap(record => record.coordination.items));
         this.resultJournal.commit(staged);
+        // Older records tracked a single boundary for the instruction. Existing questions
+        // may already have received that continuation, so only new IDs can request one.
+        delivery.continuedQuestions ??= delivery.coordinationBoundary
+          ? delivery.coordination.items.filter(item => item.payload.kind === "question").map(item => item.itemId) : [];
         this.resultDeliveries.set(w.id, delivery);
         db.workflows[i] = restored;
       } catch (error) {
@@ -4042,7 +4046,8 @@ export class WorkflowEngine {
     const delivery: ResultDelivery = {
       format: 1, workflowId: w.id, agentId: w.execute!.id, deliveryId: pending.id, deliveryHash: pending.deliveryHash,
       resultMessageId: null, receiptId: null, turnId: null, turnKey: null, outcome: null, phase: "awaiting", reviewDeliveryId: null,
-      coordination: emptyCoordination(), coordinationAttempts: {}, failedCards: [], coordinationBoundary: false, continuation: null, endings: [],
+      coordination: emptyCoordination(), coordinationAttempts: {}, failedCards: [], coordinationBoundary: false,
+      continuedQuestions: [], continuation: null, endings: [],
     };
     this.resultDeliveries.set(w.id, delivery);
     return delivery;
@@ -4122,6 +4127,9 @@ export class WorkflowEngine {
     if (delivery.phase === "forwarding" && (w.pending?.id !== delivery.reviewDeliveryId || w.pending?.stage !== "sent")) return;
     // A phase with a planner delivery must be durable in its own right before clearing the rollback guard.
     await this.save();
+    // Closed records keep question history readable by builds that cannot recover the live continuation fields.
+    delete delivery.continuedQuestions;
+    delete delivery.coordinationRepairRequested;
     delivery.ended = true;
     await this.save();
   }
@@ -4185,6 +4193,7 @@ export class WorkflowEngine {
     }
     delivery ??= this.startResultDelivery(w, pending!);
     if (!this.coordinationEvent(w, delivery, caller, event, input)) return { ok: false as const, detail: "항목을 등록하지 못했습니다." };
+    if (role === "execute") delete delivery.coordinationRepairRequested;
     return { ok: true as const, itemId: item.itemId, detail: "항목을 등록했습니다." };
   }
   private scheduleCoordination(w: Workflow) {
@@ -4260,34 +4269,60 @@ export class WorkflowEngine {
     let decision: Decision;
     try { decision = parseDecision(history.text); } catch { return false; }
     const event = decision.coordination;
-    const choiceAsked = /(?:선택|결정)(?:해\s*주|해\s*달|이\s*필요|을\s*부탁)|어느[^\n]*[?？]|골라\s*(?:주|달)|\b(?:please choose|please decide|which option)\b/i.test(`${decision.next}\n${decision.summary}`);
-    const coordinationPending = hasPendingCoordination(delivery.coordination);
-    if (!event && (decision.status !== "input" || (!choiceAsked && !coordinationPending) || pushPending(history.text))) return false;
+    let asksForInput = false;
+    if (!event) {
+      if (decision.status !== "input" || decision.pushTargets?.length ||
+          pushPending(`${history.text}\n${decision.next}\n${decision.summary}`)) return false;
+      const summary = decision.summary.trim();
+      const body = history.text.slice(0, history.text.lastIndexOf("<paseo-workflow>")).trim();
+      asksForInput = !!(decision.next.trim() || (summary && summary !== decision.status) || body);
+      if ((!asksForInput && !hasPendingCoordination(delivery.coordination)) ||
+          (await this.port.inspect(delivery.agentId).catch(() => null))?.permission) return false;
+    }
     const resultTurn = decision.status === "result";
     if (!resultTurn) {
       this.seen(w, history.key);
       if (delivery.phase === "awaiting" && w.inbox?.agentId === delivery.agentId) w.inbox = null;
+      w.asker = null;
     }
-    const alreadyAtBoundary = delivery.coordinationBoundary;
     delivery.coordinationBoundary = true;
     if (event?.kind === "register") {
       const result = this.registerCoordination(w, delivery.agentId, event.submit);
-      this.touch(w, result.ok ? "구현 담당 질문을 등록했습니다. 답에 의존하지 않는 작업은 계속할 수 있습니다." : result.detail);
-      if (!resultTurn && (event.continueIndependent || !result.ok) && !alreadyAtBoundary)
-        this.queueCoordinationContinuation(delivery, history.key, result.ok ? "답에 의존하지 않는 작업을 계속하세요." : result.detail);
+      if (result.ok) {
+        const continued = delivery.continuedQuestions ??= [];
+        if (!resultTurn && event.continueIndependent && !continued.includes(result.itemId)) {
+          continued.push(result.itemId);
+          this.queueCoordinationContinuation(delivery, `question:${result.itemId}`, "답에 의존하지 않는 작업을 계속하세요.");
+          this.touch(w, "구현 담당 질문을 등록했습니다. 답에 의존하지 않는 작업은 계속할 수 있습니다.");
+        } else if (!resultTurn) this.touch(w, "구현 담당이 작업 경계에서 미결 항목을 기다리고 있습니다.");
+      } else if (!resultTurn) this.requestCoordinationRepair(w, delivery, history.key, result.detail);
     } else if (event?.kind === "ack") {
+      const before = delivery.coordination;
       const received = this.acknowledgeCoordination(w, delivery, delivery.agentId, { ...event.ack, applied: false });
       const applied = received && (!event.ack.applied || this.acknowledgeCoordination(w, delivery, delivery.agentId, event.ack));
-      if (!resultTurn && delivery.phase !== "captured") this.queueCoordinationContinuation(delivery, history.key,
-        applied ? "현재 지시의 나머지 작업을 마치면 구현 결과를 제출하세요." : "현재 지시의 조정 항목과 실제 전달 ID를 다시 확인하세요.");
-    } else if (!event && !alreadyAtBoundary && !coordinationPending) {
-      this.queueCoordinationContinuation(delivery, history.key,
-        "사용자 결정이 필요하면 조정 질문의 대상 작업, 질문, 선택지별 ID·표시 이름·영향을 구조화해서 등록하세요.");
+      if (!resultTurn && delivery.phase !== "captured" && applied && delivery.coordination !== before &&
+          (!event.ack.applied || !hasPendingCoordination(delivery.coordination)))
+        this.queueCoordinationContinuation(delivery, history.key, "현재 지시의 나머지 작업을 마치면 구현 결과를 제출하세요.");
+      if (!resultTurn) this.touch(w, applied ? "구현 담당이 작업 경계에서 조정 항목을 확인했습니다."
+        : "현재 지시의 조정 항목과 실제 전달 ID를 다시 확인하세요.");
+    } else if (asksForInput) {
+      this.requestCoordinationRepair(w, delivery, history.key);
     } else {
       this.touch(w, "구현 담당이 작업 경계에서 미결 항목을 기다리고 있습니다.");
     }
     if (!resultTurn) await this.save();
     return !resultTurn;
+  }
+  private requestCoordinationRepair(w: Workflow, delivery: ResultDelivery, key: string, problem = "") {
+    if (delivery.coordinationRepairRequested) {
+      this.touch(w, "구조화된 사용자 결정 질문의 등록을 기다립니다.");
+      return;
+    }
+    delivery.coordinationRepairRequested = true;
+    this.queueCoordinationContinuation(delivery, `repair:${key}`, (problem ? `${problem}\n` : "") +
+      "방금 요청한 사용자 결정의 질문 ID, 대상 작업, 질문, 선택지별 ID·표시 이름·영향을 구조화하세요. coordination_submit 또는 상태 블록의 coordination({kind:\"register\",submit:{itemId,targets,payload}})로 등록하세요. " +
+      "제품 결정은 사용자가 답하기 전까지 가정하지 마세요. 답에 의존하지 않는 작업을 계속하고 이미 질문을 등록했다면 기존 질문 ID를 사용하세요.");
+    this.touch(w, "구현 담당에게 사용자 결정 질문의 구조화 보완을 요청했습니다.");
   }
   private queueCoordinationContinuation(delivery: ResultDelivery, key: string, instruction: string) {
     const id = `coordination-${createHash("sha256").update(JSON.stringify([delivery.deliveryId, key])).digest("hex")}`;
@@ -4312,8 +4347,16 @@ export class WorkflowEngine {
     }
     const continuation = delivery.continuation;
     if (w.status !== "active" || w.pending?.stage !== "sent") return;
+    // A continuation and a previously attempted reply can both have independent receipt evidence.
+    for (const item of delivery.coordination.items) {
+      const id = item.deliveryId;
+      if (item.stage !== "ready" || !id || delivery.coordinationAttempts[id] !== "sending") continue;
+      const history = await this.port.history(delivery.agentId, id).catch(() => null);
+      const receipt = history && this.deliveryReceipt({ id, deliveryHash: continuation?.id === id ? continuation.hash : undefined }, history);
+      if (receipt) await this.recordCoordinationSent(w, delivery, item, id, receipt);
+    }
     const ready = delivery.coordination.items.find(item => item.stage === "ready" && item.deliveryId &&
-      delivery.coordinationAttempts[item.deliveryId] !== "sent");
+      delivery.coordinationAttempts[item.deliveryId] !== "sent" && delivery.coordinationAttempts[item.deliveryId] !== "sending");
     if (!ready && continuation?.stage !== "queued") return;
     const snapshot = await this.port.inspect(delivery.agentId).catch(() => null);
     if (!snapshot || snapshot.archived || snapshot.permission) return;
@@ -4329,45 +4372,46 @@ export class WorkflowEngine {
     }
     if (!ready || continuation) return;
     const id = ready.deliveryId!;
-    const { workflowId, approvalId, instructionId, itemId } = ready;
+    const wake = idle && (delivery.coordinationBoundary || delivery.phase === "captured");
+    const attempt = delivery.coordinationAttempts[id];
+    if (origin === "observe" && (!wake || attempt !== "ready" && attempt !== "unsupported")) return;
+    if (idle && !wake || !idle && (!this.port.steer || attempt === "unsupported")) return;
+    const answer = ready.answer?.value;
+    const option = answer && "optionId" in answer && ready.payload.kind === "question"
+      ? ready.payload.options.find(choice => choice.id === answer.optionId) : undefined;
+    const answerText = answer ? ("text" in answer ? answer.text : option?.label ?? answer.optionId) : "";
+    const prompt = `승인 범위 안의 조정 항목을 확인하세요. 현재 승인·파일·권한·푸시 범위는 그대로 적용합니다.\n대상 작업: ${ready.targets.join(", ")}\n조정 항목 ID: ${ready.itemId}\n${ready.payload.text}` +
+      (answerText ? `\n사용자 답변: ${answerText}` : "") +
+      `\ncoordination_ack로 수신을 기록하고, 실제 반영 후 applied=true를 기록하세요. 도구가 없으면 상태 블록의 coordination({kind:"ack",ack:{itemId,deliveryId,applied}})를 사용하세요.\n전달 ID: ${id}`;
+    delivery.coordinationAttempts[id] = "sending";
+    if (wake) delivery.continuation = { id, prompt, hash: createHash("sha256").update(prompt).digest("hex"), stage: "sending" };
+    await this.save();
     let submitted = false;
-    if (delivery.coordinationAttempts[id] === "sending") {
-      const history = await this.port.history(delivery.agentId, id).catch(() => null);
-      submitted = !!history && !!this.deliveryReceipt({ id }, history);
-      if (!submitted) return;
-    } else {
-      const wake = idle && (delivery.coordinationBoundary || delivery.phase === "captured");
-      const attempt = delivery.coordinationAttempts[id];
-      if (origin === "observe" && (!wake || attempt !== "ready" && attempt !== "unsupported")) return;
-      if (idle && !wake || !idle && (!this.port.steer || delivery.coordinationAttempts[id] === "unsupported")) return;
-      const answer = ready.answer?.value;
-      const option = answer && "optionId" in answer && ready.payload.kind === "question"
-        ? ready.payload.options.find(choice => choice.id === answer.optionId) : undefined;
-      const answerText = answer ? ("text" in answer ? answer.text : option?.label ?? answer.optionId) : "";
-      const prompt = `승인 범위 안의 조정 항목을 확인하세요. 현재 승인·파일·권한·푸시 범위는 그대로 적용합니다.\n대상 작업: ${ready.targets.join(", ")}\n조정 항목 ID: ${itemId}\n${ready.payload.text}` +
-        (answerText ? `\n사용자 답변: ${answerText}` : "") +
-        `\ncoordination_ack로 수신을 기록하고, 실제 반영 후 applied=true를 기록하세요.\n전달 ID: ${id}`;
-      delivery.coordinationAttempts[id] = "sending";
-      if (wake) delivery.continuation = { id, prompt, hash: createHash("sha256").update(prompt).digest("hex"), stage: "sending" };
-      await this.save();
-      try {
-        if (wake) { await this.port.send(delivery.agentId, prompt, id); submitted = true; }
-        else {
-          const result = await this.port.steer!(delivery.agentId, prompt, id);
-          if (result === "unsupported") {
-            delivery.coordinationAttempts[id] = "unsupported";
-            await this.save();
-            return;
-          }
-          submitted = result === "submitted";
+    try {
+      if (wake) { await this.port.send(delivery.agentId, prompt, id); submitted = true; }
+      else {
+        const result = await this.port.steer!(delivery.agentId, prompt, id);
+        if (result === "unsupported") {
+          delivery.coordinationAttempts[id] = "unsupported";
+          await this.save();
+          return;
         }
-      } catch { /* A stored attempt can only be resolved with receipt evidence or an explicit acknowledgment. */ }
-      if (!submitted) { this.touch(w, "조정 항목 전달 확인을 기다립니다."); await this.save(); return; }
+        submitted = result === "submitted";
+      }
+    } catch { /* A stored attempt can only be resolved with receipt evidence or an explicit acknowledgment. */ }
+    if (!submitted) {
+      this.touch(w, "조정 항목 전달 확인을 기다립니다.");
+      await this.save();
+      return;
     }
+    await this.recordCoordinationSent(w, delivery, ready, id, id);
+  }
+  private async recordCoordinationSent(w: Workflow, delivery: ResultDelivery, item: CoordinationItem, id: string, receiptId: string) {
+    const { workflowId, approvalId, instructionId, itemId } = item;
     if (delivery.continuation?.id === id) delivery.continuation.stage = "sent";
     delivery.coordinationAttempts[id] = "sent";
     this.coordinationEvent(w, delivery, { kind: "host" }, { workflowId, approvalId, instructionId, itemId,
-      kind: "sent", eventId: `sent:${id}`, deliveryId: id, receiptId: id });
+      kind: "sent", eventId: `sent:${id}`, deliveryId: id, receiptId });
     await this.save();
   }
   /** The addressee's latest turn, once it is idle and the instruction is known to have arrived. */
@@ -4490,6 +4534,8 @@ export class WorkflowEngine {
         await this.save();
         return;
       }
+      if (delivery?.coordinationBoundary && !delivery.continuation && w.pending?.id === delivery.deliveryId &&
+          w.pending.stage === "sent") return;
       if (capabilities(w).standalone) {
         await this.deliver(w);
         return;

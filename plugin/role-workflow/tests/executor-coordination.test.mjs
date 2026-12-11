@@ -10,6 +10,7 @@ import {
 import {
   authorizeCoordinationEvent,
   completeCoordinationEffect,
+  createCoordinationTools,
   emptyCoordination,
   hasPendingCoordination,
   transitionCoordination,
@@ -74,6 +75,42 @@ test("strict tool and RPC inputs carry choices and never accept a claimed role, 
   assert.equal(coordinationAckSchema.safeParse({ itemId: "q1", deliveryId: "same-id", receiptId: "claimed" }).success, false);
 });
 
+test("the coordination tools delegate with the authenticated agent ID and preserve tool replies", async () => {
+  const calls = [];
+  const reply = (method, ...args) => {
+    calls.push([method, ...args]);
+    return { ok: true, method };
+  };
+  const tools = createCoordinationTools({
+    async coordinationSubmit(...args) { return reply("submit", ...args); },
+    async coordinationCheckpoint(agentId) {
+      if (agentId === "unavailable") throw new Error("기록을 읽을 수 없습니다.");
+      return reply("checkpoint", agentId);
+    },
+    async coordinationAck(...args) { return reply("ack", ...args); },
+  });
+  assert.deepEqual(Object.values(tools).map(tool => tool.name), [
+    "coordination_submit", "coordination_checkpoint", "coordination_ack",
+  ]);
+  const submit = { itemId: "q1", targets: ["A"], payload: question };
+  const ack = { itemId: "q1", deliveryId: "delivery-1", applied: true };
+  for (const [method, input] of [["submit", submit], ["checkpoint", {}], ["ack", ack]]) {
+    const tool = tools[method];
+    assert.equal(tool.input.safeParse({ ...input, agentId: "claimed" }).success, false);
+    const result = { ok: true, method };
+    assert.deepEqual(await tool.execute(tool.input.parse(input), { agent: { id: "authenticated" } }), {
+      text: JSON.stringify(result), structuredContent: result,
+    });
+  }
+  assert.deepEqual(calls, [
+    ["submit", "authenticated", submit], ["checkpoint", "authenticated"], ["ack", "authenticated", ack],
+  ]);
+
+  assert.deepEqual(await tools.checkpoint.execute({}, { agent: { id: "unavailable" } }), {
+    text: "기록을 읽을 수 없습니다.", isError: true,
+  });
+});
+
 test("the current approval, instruction, actor, targets, and owned files limit all caller mutations", () => {
   const supplement = register({ kind: "supplement", text: "A의 CSV 헤더를 바로잡으세요." });
   assert.equal(authorizeCoordinationEvent(scope, planner, supplement, { repository: "/approved", files: ["src/a/headers.ts"] }), true);
@@ -136,6 +173,25 @@ test("two independent questions retain their individual choices and reject a rep
   assert.deepEqual(both.items.map(item => item.answer.value), [{ optionId: "csv" }, { text: "TSV" }]);
   assert.notEqual(both.items[0].deliveryId, both.items[1].deliveryId);
   assert.deepEqual(both.outbox.map(effect => effect.kind), ["deliver", "deliver"]);
+});
+
+test("restored registration is idempotent by item but a distinct item publishes its own card", () => {
+  const initial = append(emptyCoordination(), register());
+  const published = completeCoordinationEffect(initial, initial.outbox[0].id);
+  const restored = coordinationSchema.parse(JSON.parse(JSON.stringify(published)));
+  assert.equal(append(restored, register()), restored);
+  assert.equal(append(restored, { ...register(), eventId: "register-q1-from-other-turn" }), restored);
+  const changed = { ...question, text: "다른 형식을 선택하세요." };
+  assert.equal(append(restored, { ...register(changed), eventId: "conflicting-register-q1" }), restored);
+
+  const second = { ...register(changed, { itemId: "q2" }), eventId: "register-q2" };
+  const both = append(restored, second);
+  assert.deepEqual(both.items.map(({ itemId, payload }) => [itemId, payload.text]), [
+    ["q1", question.text], ["q2", changed.text],
+  ]);
+  assert.deepEqual(both.outbox.map(({ kind, itemId }) => [kind, itemId]), [["show_card", "q2"]]);
+  assert.notEqual(both.outbox[0].id, initial.outbox[0].id);
+  assert.equal(append(both, { ...second, eventId: "register-q2-from-other-turn" }), both);
 });
 
 test("send, receipt, and application advance independently and require the original delivery ID", () => {

@@ -1,8 +1,48 @@
 import { createHash } from "node:crypto";
-import type {
-  Coordination, CoordinationSubmit, Effect, Event, Item, Key, Transition,
+import { defineAgentTool } from "@getpaseo/plugin/server";
+import {
+  coordinationAckSchema, coordinationCheckpointSchema, coordinationSubmitSchema,
+  type Coordination, type CoordinationAck, type CoordinationSubmit, type Effect, type Event, type Item, type Key, type Transition,
 } from "../shared/executor-coordination";
 import { within } from "../shared/subagent-plan";
+
+type CoordinationToolHandlers = {
+  coordinationSubmit(agentId: string, input: CoordinationSubmit): Promise<unknown>;
+  coordinationCheckpoint(agentId: string): Promise<unknown>;
+  coordinationAck(agentId: string, input: CoordinationAck): Promise<unknown>;
+};
+
+async function coordinationTool(run: () => Promise<unknown>) {
+  try {
+    const result = await run();
+    return { text: JSON.stringify(result), structuredContent: result };
+  } catch (error) {
+    return { text: error instanceof Error ? error.message : String(error), isError: true };
+  }
+}
+
+export function createCoordinationTools(handlers: CoordinationToolHandlers) {
+  return {
+    submit: defineAgentTool({
+      name: "coordination_submit",
+      description: "승인 범위 안 보완·결과 요청 또는 사용자 선택 질문을 등록합니다. 항목을 저장하면 바로 반환합니다.",
+      input: coordinationSubmitSchema,
+      execute: (input, { agent }) => coordinationTool(() => handlers.coordinationSubmit(agent.id, input)),
+    }),
+    checkpoint: defineAgentTool({
+      name: "coordination_checkpoint",
+      description: "진행 중인 작업의 경계에서 도착한 지시와 선택 답변을 확인합니다.",
+      input: coordinationCheckpointSchema,
+      execute: (_input, { agent }) => coordinationTool(() => handlers.coordinationCheckpoint(agent.id)),
+    }),
+    ack: defineAgentTool({
+      name: "coordination_ack",
+      description: "받은 항목의 수신을 확인합니다. 실제 반영 뒤에는 applied=true로 그 결과를 기록합니다.",
+      input: coordinationAckSchema,
+      execute: (input, { agent }) => coordinationTool(() => handlers.coordinationAck(agent.id, input)),
+    }),
+  };
+}
 
 export type CoordinationScope = Omit<Key, "itemId"> & {
   planAgentId: string;

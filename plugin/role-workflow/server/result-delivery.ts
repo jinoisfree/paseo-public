@@ -28,6 +28,8 @@ const metadata = z.object({
   coordinationAttempts: z.record(z.string(), z.enum(["ready", "sending", "unsupported", "sent"])),
   failedCards: z.array(z.string()),
   coordinationBoundary: z.boolean(),
+  continuedQuestions: z.array(z.string()).optional(),
+  coordinationRepairRequested: z.boolean().optional(),
   continuation: continuation.nullable(),
   endings: z.array(ending),
   ended: z.literal(true).optional(),

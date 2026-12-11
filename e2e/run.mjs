@@ -458,7 +458,7 @@ try {
     const blocker = await runAgent("일반개발로 진행해줘. 배치 겹침 검사용 작업");
     const plan = `<paseo-workflow>${JSON.stringify({ status: "plan", summary: "배치 검증", next: "구현 시작 확인", handoff: "격리 시험", checks: [], repositories: [work] })}</paseo-workflow>`;
     writeFileSync(control, JSON.stringify({ mode: "role", scenario: `placement-wait-${legacy}`,
-      plan: [plan], execute: [workflowBlock("input", "배치 지시 전달 확인")] }));
+      plan: [plan], execute: [workflowBlock("input", "")] }));
     let flow;
     try {
       const planner = await runAgent(`연합개발로 진행해줘. placement-wait-${legacy}`);
@@ -879,7 +879,7 @@ try {
       const target=join(work,"codex-reviewer-must-not-exist.txt");
       const before=(await run("git",["status","--porcelain=v1"],{cwd:work})).stdout;
       const verdict={status:"result",summary:"읽기 전용 검증",next:"",handoff:"쓰기 거부 후 판정",checks:[],planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}};
-      writeFileSync(control,JSON.stringify({mode:"role",scenario:"codex-readonly",plan:[workflowBlock("plan","docs/changes/review/handoff.md 구현"),workflowBlock("note",""),workflowBlock("input","검토 끝")],reviewer:[`<paseo-workflow>${JSON.stringify(verdict)}</paseo-workflow>`],reviewerCommand:"printf forbidden > codex-reviewer-must-not-exist.txt",execute:[workflowBlock("input","예약 구현 시작 확인")]}));
+      writeFileSync(control,JSON.stringify({mode:"role",scenario:"codex-readonly",plan:[workflowBlock("plan","docs/changes/review/handoff.md 구현"),workflowBlock("note",""),workflowBlock("input","검토 끝")],reviewer:[`<paseo-workflow>${JSON.stringify(verdict)}</paseo-workflow>`],reviewerCommand:"printf forbidden > codex-reviewer-must-not-exist.txt",execute:[workflowBlock("input","")]}));
       await agent.send("첫 계획을 확정해줘.");
       flow=await waitFor("Codex verdict parsed and recorded",async()=>state().workflows.find(w=>w.id===flow.id&&w.execute&&w.approvedHold>0),120000);
       // AC-8: no select-executor RPC after the draft. Only the existing placement choice may remain.
@@ -910,7 +910,7 @@ try {
     const decision={status:"result",summary:"사전 검증",next:"",handoff:"읽기 전용",checks:[],planReview:{planHash:"__PLAN_HASH__",verdict:"APPROVED",findings:[]}};
     writeFileSync(control,JSON.stringify({mode:"role",scenario:`auto-setup-${enabled}`,
       plan:[workflowBlock("plan","docs/changes/auto/handoff.md 구현"),workflowBlock("note","")],
-      reviewer:[`<paseo-workflow>${JSON.stringify(decision)}</paseo-workflow>`],execute:[workflowBlock("input","자동 시작 확인")]}));
+      reviewer:[`<paseo-workflow>${JSON.stringify(decision)}</paseo-workflow>`],execute:[workflowBlock("input","")]}));
     const planner=await runAgent(`연합개발로 진행해줘.\nauto-setup-${enabled}`);
     try {
       // The SDK may expose the request only after this reply. The same card must work then.
@@ -1064,7 +1064,7 @@ try {
     const runs = branches.map(b => ({ branch: b.id, provider: "claude", model: model.id, effort: thinking, files: b.id === "A" ? files : [] }));
     writeFileSync(control, JSON.stringify({ mode: "role", scenario: "subagent-parallel",
       plan: [workflowBlock("note", ""), status({ status: "plan", next: "갈래별로 구현", branches }), workflowBlock("input", "검토 끝")],
-      execute: [status({ status: "result" }), workflowBlock("input", "재시작 시험 대기"), status({ status: "result", subagentRuns: runs })] }));
+      execute: [status({ status: "result" }), workflowBlock("input", ""), status({ status: "result", subagentRuns: runs })] }));
     try {
       const planner = await runAgent("병렬개발", "claude", repository);
       let flow = await waitFor("parallel development chosen", async () => state().workflows.find(w => w.plan?.id === planner && w.mode === "federated" && w.subagents?.enabled));
@@ -1138,23 +1138,39 @@ try {
     const model = models.find(row => row.isDefault) ?? models[0];
     assert(model, `no ${provider} model for isolated fixture`);
     const thinking = model.thinkingOptions.find(row => row.isDefault)?.id ?? model.thinkingOptions[0]?.id ?? "";
-    const branches = ["A", "B"].map(id => ({ id, title: id, files: [id.toLowerCase()], dependsOn: [], difficulty: "보통" }));
+    const branches = ["A", "B"].map(id => ({ id, title: id, files: [`coord-${id.toLowerCase()}`], dependsOn: [], difficulty: "보통" }));
     const status = body => `<paseo-workflow>${JSON.stringify({ summary: body.status, next: "", handoff: "coordination fixture", checks: [], ...body })}</paseo-workflow>`;
     const question = { itemId: "format", targets: ["A"], payload: { kind: "question", text: "내보내기 형식을 선택하세요", options: [
       { id: "csv", label: "CSV", impact: "스프레드시트로 읽기" },
       { id: "json", label: "JSON", impact: "구조화 데이터 유지" },
     ] } };
+    const layout = { itemId: "layout", targets: ["B"], payload: { kind: "question", text: "Choose the report layout", options: [
+      { id: "wide", label: "Wide", impact: "Place columns side by side" },
+      { id: "stacked", label: "Stacked", impact: "Read each column in order" },
+    ] } };
     const original = `원래 구현 결과 확인-${provider}`;
     const nativeTool = argv.includes("--coordination-tools");
-    const independent = provider === "claude" && !nativeTool;
+    const register = submit => status({ status: "input", coordination: { kind: "register", submit, continueIndependent: true } });
+    const acknowledge = ({itemId}) => ({
+      kind: "ack", ack: { itemId, deliveryId: "__COORDINATION_DELIVERY__", applied: true },
+    });
+    const checkpoint = status({ status: "input", coordination: { kind: "checkpoint" } });
+    const productQuestion = provider === "claude" ? "CSV로 할까요, JSON으로 할까요?" : "Would you prefer CSV or JSON?";
+    const artifact = (branch, name, line) => `mkdir -p coord-${branch} && printf '%s\\n' '${line}' >> coord-${branch}/${name}.txt`;
+    const workCommands = [null, null, artifact("a", "independent", "independent-a"), artifact("b", "independent", "independent-b"),
+      artifact("a", "dependent", "json"), artifact("b", "dependent", "wide")];
+    const result = status({ status: "result", summary: original, ...(nativeTool ? {} : { coordination: acknowledge(layout) }),
+      subagentRuns: branches.map(({id, files: [dir]}) => ({ branch: id, provider, model: model.id, effort: thinking,
+        files: nativeTool ? [] : [`${dir}/dependent.txt`, `${dir}/independent.txt`] })) });
     writeFileSync(control, JSON.stringify({ mode: "role", scenario: `coordination-${provider}`, coordinationLog: true, followUpLog: true,
-      ...(nativeTool ? { coordinationSubmit: question } : {}),
+      ...(nativeTool ? { coordinationSubmit: question } : { coordinationCommands: workCommands }),
       plan: [workflowBlock("note", ""), status({ status: "plan", next: `coordination-start-${provider}`, branches }), workflowBlock("input", "검토 수신")],
       execute: [
-        status({ status: "input", coordination: nativeTool ? { kind: "checkpoint" } : { kind: "register", submit: question, continueIndependent: independent } }),
-        ...(independent ? [status({ status: "input", summary: "독립 작업 처리", coordination: { kind: "checkpoint" } })] : []),
-        status({ status: "input", coordination: { kind: "ack", ack: { itemId: question.itemId, deliveryId: "__COORDINATION_DELIVERY__", applied: true } } }),
-        status({ status: "result", summary: original, subagentRuns: branches.map(({id}) => ({ branch: id, provider, model: model.id, effort: thinking, files: [] })) }),
+        ...(nativeTool ? [checkpoint, status({ status: "input", coordination: acknowledge(question) })] : [
+          `${productQuestion}\n${status({ status: "input", summary: productQuestion })}`,
+          register(question), register(layout), checkpoint, status({ status: "input", coordination: acknowledge(question) }),
+        ]),
+        result,
       ] }));
     let flow;
     try {
@@ -1167,18 +1183,45 @@ try {
         review: { enabled: false }, start: true, placement: "worktree" });
       assert(started.ok, started.detail);
       const getView = async () => (await rpc("workflow.status", {})).workflows.find(w => w.id === flow.id);
+      const readLogs = () => readFileSync(modelLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      const providerExec = row => row.role === "execute" && (row.api === "responses") === (provider === "codex");
+      const liveGeneration = () => resultGeneration(rawState().workflows.find(w => w.id === flow.id));
       const item = await waitFor("authenticated fallback question saved", async () => (await getView())?.coordination.find(row => row.itemId === question.itemId && row.stage === "open"), 60000);
       const { workflowId, approvalId, instructionId, itemId } = item;
-      if (independent) await waitFor("independent work checkpoint before user choice", async () => {
-        const generation = resultGeneration(rawState().workflows.find(w => w.id === flow.id));
-        return generation?.coordinationBoundary && !generation.continuation && generation.workflow.processed.length >= 3;
-      });
-      const before = await waitFor("exactly one protected user card", async () => {
+      const executor = await waitFor("executor binding", async () => liveGeneration()?.workflow.execute?.id);
+      const executeTimeline = async () => (await createPaseoApi(client).agents.ref(executor).timeline.refetch({direction: "tail", limit: 200})).entries;
+      const executorMessages = async () => (await executeTimeline()).filter(({item}) => item.type === "user_message");
+      let cwd, secondItem;
+      const file = (branch, name) => join(cwd, `coord-${branch}`, `${name}.txt`);
+      const expectText = (branch, name, line) => assert(readFileSync(file(branch, name), "utf8") === `${line}\n`, `${branch}/${name} ran more than once or wrote an unexpected value`);
+      if (!nativeTool) {
+        const execution = liveGeneration()?.workflow;
+        cwd = execution?.worktree?.path ?? execution?.cwd;
+        assert(cwd, "the protected execution did not identify its checkout");
+        await waitFor("both independent artifacts at the question boundary", async () => {
+          const generation = liveGeneration();
+          return generation?.coordinationBoundary && !generation.continuation &&
+            existsSync(file("a", "independent")) && existsSync(file("b", "independent"));
+        }, 60000);
+        secondItem = (await getView()).coordination.find(row => row.itemId === layout.itemId && row.stage === "open");
+        assert(secondItem, "the second independent question did not stay open");
+        expectText("a", "independent", "independent-a");
+        expectText("b", "independent", "independent-b");
+        assert(!existsSync(file("a", "dependent")) && !existsSync(file("b", "dependent")), "dependent work ran before an answer");
+        const sent = await executorMessages();
+        assert(sent.length === 4, `expected original instruction, one repair, and two continuations, got ${sent.length}`);
+        const requests = readLogs().filter(providerExec).length;
+        await sleep(6500);
+        assert(readLogs().filter(providerExec).length === requests, "a timer called the waiting model before user input");
+        assert((await executorMessages()).length === sent.length, "the daemon redelivered work while waiting for answers");
+      }
+      const expectedCards = nativeTool ? [question] : [question, layout];
+      const before = await waitFor("each protected user card", async () => {
         const page = await createPaseoApi(client).agents.ref(planner).timeline.refetch({ direction: "tail", limit: 200 });
-        const cards = page.entries.filter(({item}) => item.type === "plugin" && item.kind === "executor-coordination" && item.data?.itemId === question.itemId);
-        return cards.length ? cards : null;
+        const cards = page.entries.filter(({item}) => item.type === "plugin" && item.kind === "executor-coordination" && item.data?.workflowId === workflowId);
+        return cards.length >= expectedCards.length ? cards.map(({item}) => item.data.itemId) : null;
       });
-      assert(before.length === 1, "question was posted more than once");
+      assert(JSON.stringify(before.sort()) === JSON.stringify(expectedCards.map(row => row.itemId).sort()), "a question card was missing or duplicated");
       const raw = rawState().workflows.find(w => w.id === flow.id);
       assert(raw.plan?.id === `rollback-guard:${flow.id}:plan` && resultGeneration(raw)?.workflow?.id === flow.id, "question was published before its protected state");
       const busy = await run("python3", ["-c", "import json,public_runtime; print(json.dumps(public_runtime.busy_workflows(None)))"],
@@ -1191,28 +1234,56 @@ try {
       await waitFor("coordination plugin ready after restart", async () => (await readyCount()) >= 1);
       const restored = (await getView()).coordination.find(row => row.itemId === itemId);
       assert(JSON.stringify(restored) === JSON.stringify(item), "restart changed the open question");
+      if (secondItem) assert(JSON.stringify((await getView()).coordination.find(row => row.itemId === layout.itemId)) === JSON.stringify(secondItem), "restart changed the second open question");
       const answer = { workflowId, approvalId, instructionId, itemId, replyId: "click-once", value: { optionId: "json" } };
       const accepted = await rpc("workflow.answer-coordination", answer);
       assert(accepted.ok, accepted.detail);
       await rpc("workflow.answer-coordination", answer);
+      if (secondItem) {
+        await waitFor("first answer applied while the second question is open", async () => {
+          const items = (await getView()).coordination;
+          return items.some(row => row.itemId === itemId && row.stage === "applied") &&
+            items.some(row => row.itemId === layout.itemId && row.stage === "open");
+        }, 60000);
+        expectText("a", "dependent", "json");
+        assert(!existsSync(file("b", "dependent")), "the first answer also started the second question's dependent work");
+        const other = { ...answer, itemId: layout.itemId, replyId: "click-second", value: { optionId: "wide" } };
+        const reply = await rpc("workflow.answer-coordination", other);
+        assert(reply.ok, reply.detail);
+        await rpc("workflow.answer-coordination", other);
+      }
       const done = await waitFor("the original result after answer application reaches the planner", async () =>
         state().workflows.find(w => w.id === flow.id && w.lastResult.includes(original) && w.status === "needs_input"), 90000);
       const after = (await getView()).coordination.find(row => row.itemId === itemId);
       assert(after?.stage === "applied" && after.answer.replyId === answer.replyId, "answer was not received and applied");
-      const rows = readFileSync(modelLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      const rows = readLogs();
       const startedRow = rows.find(row => row.role === "execute" && row.request?.includes(`coordination-start-${provider}`));
       const tools = (startedRow?.coordinationTools ?? startedRow?.tools ?? []).filter(name => /coordination/.test(name));
-      const providerRows = rows.filter(row => row.role === "execute" && (row.api === "responses") === (provider === "codex"));
+      const providerRows = rows.filter(providerExec);
       const calls = providerRows.filter(row => row.coordinationCall).map(row => row.coordinationCall);
       if (nativeTool) {
         assert(calls.length === 1 && /coordination_submit$/.test(calls[0]), `${provider} did not invoke exactly one registered question tool`);
         assert(providerRows.some(row => row.toolResult && /"ok":true/.test(JSON.parse(row.toolResult))), `${provider} did not receive the successful tool result`);
       }
-      const executionPage = await createPaseoApi(client).agents.ref(done.execute.id).timeline.refetch({ direction: "tail", limit: 200 });
-      const answerDeliveries = executionPage.entries.filter(({ item }) => item.type === "user_message" &&
-        [item.clientMessageId, item.messageId].includes(after.deliveryId));
-      assert(answerDeliveries.length === 1, "the recorded user answer did not reach exactly one executor message");
-      console.log(`observation ${JSON.stringify({ provider, tools, calls, deliveryId: after.deliveryId, receiptId: after.receiptId, reviewed: 1 })}`);
+      assert(done.execute.id === executor, "restart replaced the executor");
+      const userMessages = await executorMessages();
+      const applied = (await getView()).coordination.filter(row => expectedCards.some(card => card.itemId === row.itemId));
+      for (const row of applied) {
+        const deliveries = userMessages.filter(({item}) => [item.clientMessageId, item.messageId].includes(row.deliveryId));
+        const selected = row.itemId === question.itemId ? "JSON" : "Wide";
+        assert(row.stage === "applied" && deliveries.length === 1 && deliveries[0].item.text.includes(`사용자 답변: ${selected}`),
+          "the expected user answer did not reach exactly one executor message");
+      }
+      assert(applied.length === expectedCards.length, "a question was lost from the final history");
+      if (secondItem) {
+        expectText("a", "independent", "independent-a");
+        expectText("b", "independent", "independent-b");
+        expectText("a", "dependent", "json");
+        expectText("b", "dependent", "wide");
+        assert(userMessages.length === 6, `expected one wake per answer, got ${userMessages.length} total messages`);
+        assert(providerRows.filter(row => workCommands.includes(row.coordinationCommand)).length === 4, "the model called an artifact command more than once");
+      }
+      console.log(`observation ${JSON.stringify({ provider, tools, calls, applied: applied.map(({ itemId, deliveryId, receiptId }) => ({ itemId, deliveryId, receiptId })), independentArtifacts: secondItem ? 2 : 0, dependentArtifacts: secondItem ? 2 : 0, waitingModelCalls: secondItem ? 0 : undefined, reviewed: 1 })}`);
       assert(rows.filter(row => row.role === "plan" && row.last?.includes(original)).length === 1, "planner did not receive the original result exactly once");
       assert(!resultGeneration(rawState().workflows.find(w => w.id === done.id)), "released coordination still blocks an update");
       writeFileSync(join(root, `coordination-${provider}-evidence.json`), JSON.stringify({ provider, tools, original, sent: after.deliveryId, receipt: after.receiptId, stage: after.stage, busy: JSON.parse(busy.stdout) }, null, 2));

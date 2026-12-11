@@ -933,6 +933,84 @@ test("delivery history uses the exact transmitted hash for rehydrated IDs", asyn
   assert.deepEqual(await read({ deliveryHash }), { kind: "waiting", reason: "receipt-missing" });
 });
 
+test("successive question and continuation receipts stay bound to their own turns after restart", async () => {
+  const turns = [
+    { id: "execute", turnId: "turn-1", reply: "첫 질문 등록" },
+    { id: "continue-1", turnId: "turn-2", reply: "독립 작업 진행 및 둘째 질문 등록" },
+    { id: "continue-2", turnId: "turn-3", reply: "두 질문과 독립인 작업 완료" },
+  ].map((turn) => ({ ...turn, prompt: `승인된 작업을 진행하세요.\n전달 ID: ${turn.id}` }));
+  const unrelatedTurn = "turn-4";
+  const rows = [
+    ...turns.flatMap(({ id, turnId, prompt, reply }) => [
+      { item: { type: "user_message", text: prompt, clientMessageId: id }, turnId },
+      { item: { type: "plugin" } },
+      { item: { type: "assistant_message", text: reply }, turnId },
+    ]),
+    {
+      item: { type: "user_message", text: `이 문장을 확인해 주세요.\n${turns[2].prompt}`, messageId: "later" },
+      turnId: unrelatedTurn,
+    },
+    {
+      item: { type: "assistant_message", text: "무관한 후속 답변" },
+      turnId: unrelatedTurn,
+      turnMetrics: [{ label: "Model", value: "later model" }],
+    },
+  ];
+  const sizes = [2, 2, 3, 3, 1];
+  for (const { id, turnId, prompt, reply } of turns) {
+    const query = { deliveryId: id, deliveryHash: createHash("sha256").update(prompt).digest("hex") };
+    const read = (overrides) => historicalPort(historicalPages(rows, sizes)).delivery({ ...query, ...overrides });
+    const ended = { turnId, outcome: "completed" };
+    const result = await read({ ended });
+    assert.equal(result.kind, "settled");
+    assert.equal(result.receiptId, id);
+    assert.equal(result.turnId, turnId);
+    assert.equal(result.outcome, "completed");
+    assert.equal(result.history.text, reply);
+    assert.deepEqual(result.history.messageTurns, { [id]: turnId });
+    assert.deepEqual(await read({ ended: { ...ended, turnId: unrelatedTurn } }), {
+      kind: "waiting", reason: "turn-ambiguous",
+    });
+    assert.deepEqual(await read(), { kind: "waiting", reason: "completion-unproven" });
+
+    // A fresh port only sees persisted timeline rows, including rehydrated message IDs.
+    const restarted = structuredClone(rows);
+    const request = restarted.find(({ turnId: source, item }) => source === turnId && item.type === "user_message");
+    const restoredId = `restored-${id}`;
+    delete request.item.clientMessageId;
+    request.item.messageId = restoredId;
+    const final = restarted.findLast((row) => row.turnId === turnId);
+    final.turnMetrics = [{ label: "Model", value: "original model" }];
+    const recovered = await historicalPort(historicalPages(restarted, sizes)).delivery(query);
+    assert.equal(recovered.kind, "settled");
+    assert.equal(recovered.receiptId, restoredId);
+    assert.equal(recovered.turnId, turnId);
+    assert.equal(recovered.outcome, "completed");
+    assert.equal(recovered.history.text, reply);
+    assert.deepEqual(recovered.history.messageTurns, { [restoredId]: turnId });
+  }
+});
+
+test("duplicate continuation receipts across history pages cannot settle either turn", async () => {
+  const id = "continue-2";
+  const prompt = `독립 작업을 계속하세요.\n전달 ID: ${id}`;
+  const rows = [
+    { item: { type: "user_message", text: prompt, clientMessageId: id }, turnId: "turn-2" },
+    { item: { type: "assistant_message", text: "original" }, turnId: "turn-2" },
+    { item: { type: "user_message", text: prompt, messageId: "rehydrated" }, turnId: "turn-3" },
+    {
+      item: { type: "assistant_message", text: "duplicate" },
+      turnId: "turn-3", turnMetrics: [{ label: "Model", value: "later model" }],
+    },
+  ];
+  const query = { deliveryId: id, deliveryHash: createHash("sha256").update(prompt).digest("hex") };
+  for (const ended of [undefined, { turnId: "turn-2", outcome: "completed" }, { turnId: "turn-3", outcome: "completed" }]) {
+    const fixture = historicalPort(historicalPages(rows, [2, 2]));
+    assert.deepEqual(await fixture.delivery({ ...query, ended }), { kind: "waiting", reason: "turn-ambiguous" });
+    assert.equal(fixture.calls.length, 2);
+  }
+});
+
 test("delivery history reports waiting when receipt, active turn, or page evidence is uncertain", async () => {
   const { rows } = historicalFixture();
   const ended = { turnId: "turn-1", outcome: "completed" };

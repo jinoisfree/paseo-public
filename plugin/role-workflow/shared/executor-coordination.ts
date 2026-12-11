@@ -89,6 +89,7 @@ export const coordinationSubmitSchema = z.strictObject({
   files: z.array(fileSchema.refine(file => !file.includes("\0"))).max(60).refine(unique).optional(),
 });
 export type CoordinationSubmit = z.infer<typeof coordinationSubmitSchema>;
+export const coordinationCheckpointSchema = z.strictObject({});
 
 // Only the authenticated user surface uses this schema.
 export const coordinationAnswerSchema = coordinationKeySchema.omit({ workflowId: true }).extend(answer.shape);
@@ -97,3 +98,4 @@ export const coordinationAckSchema = z.strictObject({
   deliveryId: identifier,
   applied: z.boolean().optional(),
 });
+export type CoordinationAck = z.infer<typeof coordinationAckSchema>;

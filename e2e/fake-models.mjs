@@ -41,7 +41,7 @@ async function responses(parsed, res) {
   const input = Array.isArray(parsed.input) ? parsed.input : [];
   const lastUser = input.filter((item) => item.role === "user").at(-1);
   const currentInput = input.slice(input.lastIndexOf(lastUser) + 1);
-  const toolOutput = (settings.coordinationSubmit ? currentInput : input).findLast((item) => item.type === "function_call_output" || item.type === "custom_tool_call_output");
+  const toolOutput = (settings.coordinationSubmit || settings.coordinationCommands ? currentInput : input).findLast((item) => item.type === "function_call_output" || item.type === "custom_tool_call_output");
   const last = textOf(lastUser?.content?.map?.(part => ({ text: part.text ?? part.input_text })) ?? lastUser?.content);
   const instructions = `${parsed.instructions ?? ""}${JSON.stringify(input.filter((item) => item.role === "developer" || item.role === "system"))}`;
   const role = instructions.includes("당신은 계약7 첫 계획의") ? "reviewer" : instructions.includes("당신은 이 사용자의 구현 역할이다") ? "execute" : "plan";
@@ -57,11 +57,14 @@ async function responses(parsed, res) {
   const submit = !toolOutput && initialCoordination && (namespace ? "coordination_submit" : provided);
   const search = !toolOutput && initialCoordination && !submit && !discovered.length;
   const shell = ["exec", "shell", "exec_command", "shell_command"].find((name) => tools.includes(name));
-  const callsTool = !toolOutput && !!shell && (mode === "tool" || (mode === "role" && role === "reviewer" && !!settings.reviewerCommand));
+  const coordinationCommand = role === "execute" && settings.coordinationCommands?.[turns.execute];
+  const callsTool = !toolOutput && !!shell && (mode === "tool" || !!coordinationCommand || (mode === "role" && role === "reviewer" && !!settings.reviewerCommand));
   if (mode === "role" && role === "reviewer") command = settings.reviewerCommand ?? "";
+  if (coordinationCommand) command = coordinationCommand;
   if (mode === "role") {
     const list = settings[role] ?? [text];
-    const reply = search || submit ? turns[role] : toolOutput && !settings.coordinationSubmit ? Math.max(0, turns[role] - 1) : turns[role]++;
+    const reply = search || submit || (coordinationCommand && callsTool) ? turns[role]
+      : toolOutput && !settings.coordinationSubmit && !settings.coordinationCommands ? Math.max(0, turns[role] - 1) : turns[role]++;
     text = list[Math.min(reply, list.length - 1)];
   }
   text = replacePlaceholders(text, last);
@@ -80,6 +83,7 @@ async function responses(parsed, res) {
       ...(settings.followUpLog && tools.length ? { request: textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content).slice(0, 40000) } : {}),
       toolResult: toolOutput ? JSON.stringify(toolOutput.output).slice(0, 4000) : undefined,
       callsTool,
+      ...(coordinationCommand && callsTool ? { coordinationCommand } : {}),
       ...(submit ? { coordinationCall: namespace ? `${namespace.name}__${submit}` : submit } : {}),
     }) + "\n",
   );
@@ -173,13 +177,19 @@ createServer((req, res) => {
     const submit = settings.coordinationSubmit && role === "execute" && last.includes("coordination-start-") && !toolResult
       ? (parsed.tools ?? []).find(tool => /(?:^|__)coordination_submit$/.test(tool.name))?.name
       : undefined;
+    const coordinationCommand = role === "execute" && settings.coordinationCommands?.[turns.execute];
+    const coordinationShell = coordinationCommand && !toolResult && (parsed.tools ?? []).some(tool => tool.name === "Bash");
+    if (coordinationCommand) command = coordinationCommand;
     if (mode === "role" && (parsed.tools ?? []).length) {
       const list = settings[role] ?? [text];
-      text = list[Math.min(submit ? turns[role] : turns[role]++, list.length - 1)];
+      text = list[Math.min(submit || coordinationShell ? turns[role] : turns[role]++, list.length - 1)];
     }
-    text = replacePlaceholders(text, last);
+    const received = coordinationCommand && toolResult && (parsed.messages ?? [])
+      .filter(message => message.role === "user").map(message => textOf(message.content))
+      .findLast(message => /\n전달 ID: [^\s]+/.test(message));
+    text = replacePlaceholders(text, received || last);
     const questionCall = mode === "question" && !toolResult && (parsed.tools ?? []).some(tool => tool.name === "AskUserQuestion");
-    const callsTool = questionCall || (mode === "tool" && !toolResult && (parsed.tools ?? []).some((tool) => tool.name === "Bash"));
+    const callsTool = !!coordinationShell || questionCall || (mode === "tool" && !toolResult && (parsed.tools ?? []).some((tool) => tool.name === "Bash"));
     appendFileSync(
       logFile,
       JSON.stringify({
@@ -192,6 +202,7 @@ createServer((req, res) => {
         ...(settings.followUpLog && (parsed.tools ?? []).length ? { request: last.slice(0, 40000) } : {}),
         toolResult: toolResult ? JSON.stringify(toolResult.content).slice(0, 4000) : undefined,
         callsTool,
+        ...(coordinationShell ? { coordinationCommand } : {}),
         ...(submit ? { coordinationCall: submit } : {}),
         ...(settings.coordinationLog ? { coordinationTools: (parsed.tools ?? []).map(tool => tool.name).filter(name => /coordination/.test(name)) } : {}),
       }) + "\n",
