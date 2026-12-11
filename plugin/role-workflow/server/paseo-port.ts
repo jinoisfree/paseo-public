@@ -178,6 +178,9 @@ export async function readCompletedTurn(
 const TAB_NAMES: Record<string, string> = { claude: "Claude", codex: "GPT" };
 const HISTORY_PAGE = 200;
 const HISTORY_PAGES = 25;
+// The host keeps interleaved parallel tool calls on one page, so a page may hold more entries than were asked for.
+// Cursor, window and sequence checks prove continuity; this only bounds how far a page may run over.
+const HISTORY_PAGE_OVERFLOW = HISTORY_PAGE;
 const DELIVERY_HISTORY_BUDGET_MS = 5000;
 
 type HistoricalPage = TimelinePage & {
@@ -439,7 +442,7 @@ async function readDeliveryTurn(api: OperationalApi, query: DeliveryQuery): Prom
       checkHistoricalWindow(page, newest, before);
       newest ??= page;
       checkHistoricalEntries(page, newest, false);
-      historicalCheck(page.entries.length <= HISTORY_PAGE);
+      historicalCheck(page.entries.length <= HISTORY_PAGE + HISTORY_PAGE_OVERFLOW);
     } catch {
       return receipts.length > 1 ? ambiguous : { kind: "waiting", reason: "history-incomplete" };
     }

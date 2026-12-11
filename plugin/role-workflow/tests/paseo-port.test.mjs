@@ -1825,3 +1825,40 @@ test("AUTOREC failed hook matches a request when the SDK error suffix omits turn
   assert.equal(later.turnId, undefined, "older request metadata cannot identify a new request");
   await assert.rejects(readCompletedTurn([], undefined, async () => later, "failed-turn"), /턴 연결/);
 });
+
+// The host keeps interleaved parallel tool calls together, so a page can hold a few more entries than requested.
+// Observed 2026-12-12: limit 200 returned 201 entries whose first two were tool calls with source ranges
+// [1386..1389] and [1388..1388]; the result of a finished executor turn was never read.
+function overflowingPage(extra) {
+  const { items, rows } = historicalFixture();
+  const source = rows.findIndex(({ item }) => item.messageId === "push-request");
+  const older = Array.from({ length: 200 + extra - (rows.length - source) }, (_, index) => ({
+    item: { type: "tool_call", name: "Bash", callId: "older-" + index, status: "completed", error: null, detail: { type: "plain_text", text: "" } },
+    turnId: "turn-0",
+  }));
+  const pages = historicalPages([...rows.slice(0, source), ...older, ...rows.slice(source)], [200 + extra, source]);
+  // The first two entries of the newest page interleave: one call spans the other.
+  const [first, second] = pages[0].entries;
+  first.seqEnd = second.seqStart + 1;
+  return { items, pages };
+}
+
+test("REQ-69E0-26.AC-01-T1: a page one entry over the limit, opened by interleaved tool calls, still yields the finished turn", async () => {
+  const { items, pages } = overflowingPage(1);
+  assert.equal(pages[0].entries.length, 201);
+  const ended = { turnId: "turn-1", outcome: "completed" };
+  const fixture = historicalPort(pages);
+  const result = await fixture.delivery({ ended });
+  assert.deepEqual(result, {
+    kind: "settled", receiptId: "push-request", ...ended,
+    history: readTurn(items, "/repo", items.map(() => ended.turnId)),
+  });
+  assert.equal(fixture.calls[0].limit, 200);
+});
+
+test("REQ-69E0-26.AC-02-T1: a page far beyond the requested limit is still refused", async () => {
+  const { pages } = overflowingPage(201);
+  assert.equal(pages[0].entries.length, 401);
+  assert.deepEqual(await historicalPort(pages).delivery({ ended: { turnId: "turn-1", outcome: "completed" } }),
+    { kind: "waiting", reason: "history-incomplete" });
+});
