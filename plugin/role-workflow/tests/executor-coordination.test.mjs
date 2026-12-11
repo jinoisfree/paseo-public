@@ -160,6 +160,40 @@ test("a question persists its card and opens delivery only for one valid user an
   assert.equal(completeCoordinationEffect(answered, answered.items[0].deliveryId), answered);
 });
 
+test("choosing mobile push notifications only publishes a product question and delivers its answer", () => {
+  const payload = {
+    kind: "question", text: "알림은 모바일 푸시로 할까요, 이메일로 할까요?",
+    options: [
+      { id: "mobile-push", label: "모바일 푸시", impact: "앱에서 알림을 받습니다." },
+      { id: "email", label: "이메일", impact: "메일함에서 알림을 받습니다." },
+    ],
+  };
+  const submit = coordinationSubmitSchema.parse({ itemId: key.itemId, targets: ["A", "C"], payload });
+  const registration = register(submit.payload);
+  assert.equal(authorizeCoordinationEvent(scope, executor, registration), true);
+  assert.equal(authorizeCoordinationEvent(scope, planner, registration), false);
+
+  const open = append(emptyCoordination(), registration);
+  assert.deepEqual(open.outbox.map(effect => effect.kind), ["show_card"]);
+  const reply = { approvalId: key.approvalId, instructionId: key.instructionId, itemId: key.itemId,
+    replyId: "notification-choice", value: { optionId: "mobile-push" } };
+  for (const approval of [{ pushTargets: [] }, { requestId: "git-approval", approved: true },
+    { requestId: "permission-1", behavior: "allow" }]) {
+    assert.equal(coordinationSubmitSchema.safeParse({ ...submit, ...approval }).success, false);
+    assert.equal(coordinationAnswerSchema.safeParse({ ...reply, ...approval }).success, false);
+  }
+  const { replyId, value } = coordinationAnswerSchema.parse(reply);
+  const response = { ...key, kind: "answer", eventId: `answer:${replyId}`, answer: { replyId, value } };
+  assert.equal(authorizeCoordinationEvent(scope, executor, response), false);
+  assert.equal(authorizeCoordinationEvent(scope, host, response), false);
+  assert.equal(authorizeCoordinationEvent(scope, user, response), true);
+
+  const answered = append(open, response);
+  assert.deepEqual(answered.items[0].answer, { replyId, value });
+  assert.deepEqual(answered.outbox.map(effect => [effect.kind, effect.id]), [["deliver", answered.items[0].deliveryId]]);
+  assert.equal(append(answered, response), answered);
+});
+
 test("two independent questions retain their individual choices and reject a replayed reply ID", () => {
   const first = append(emptyCoordination(), register());
   const itemId = "q2";

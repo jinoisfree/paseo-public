@@ -28,6 +28,11 @@ const current = {
 };
 const filterQuestion = { ...current, itemId: 'filter-format', targets: ['FILTER'],
   payload: { ...current.payload, text: '필터 형식을 선택하세요.' } };
+const notificationQuestion = { ...current, itemId: 'notification-channel', targets: ['NOTIFICATIONS'],
+  payload: { kind: 'question', text: '알림은 모바일 푸시로 할까요, 이메일로 할까요?', options: [
+    { id: 'mobile-push', label: '모바일 푸시', impact: '앱에서 알림을 받습니다.' },
+    { id: 'email', label: '이메일', impact: '메일함에서 알림을 받습니다.' },
+  ] } };
 const old = { ...current, approvalId: 'approval-1', instructionId: 'instruction-1', stage: 'cancelled',
   payload: { ...current.payload, text: '이전 승인 질문' } };
 const supplement = { ...current, itemId: 'keep-order', stage: 'ready', sourceRole: 'plan', sourceAgentId: 'planner',
@@ -45,7 +50,11 @@ const unmatched = [{ ...key, workflowId: 'other' }, { ...key, approvalId: 'other
   { ...key, instructionId: 'other-instruction' }, { ...key, itemId: 'other-item' }];
 window.calls = [];
 window.publication = 'pending';
-const questions = () => window.includeFilterQuestion ? [filterQuestion, current] : [current];
+const questions = () => [
+  ...(window.includeFilterQuestion ? [filterQuestion] : []),
+  ...(window.includeNotificationQuestion ? [notificationQuestion] : []),
+  current,
+];
 window.rpc = {
   'workflow.status': async () => status.output.parse({ ...state, error: window.readError || null,
     workflows: [{ ...workflow, coordination: [old, ...questions(), supplement],
@@ -87,6 +96,7 @@ const renderer = timeline.get('executor-coordination');
 const Card = renderer.Component;
 const Dashboard = screens.get('workflow').Component;
 window.showCurrent = () => window.show({ key });
+window.showNotification = () => window.show({ key: { ...key, itemId: notificationQuestion.itemId } });
 window.showOld = () => window.show({ key: { ...key, approvalId: old.approvalId, instructionId: old.instructionId } });
 window.showMissing = () => window.show({ key: { ...key, instructionId: 'missing' } });
 window.openDashboard = () => openScreen({ params: {} });
@@ -291,6 +301,59 @@ createRoot(document.getElementById('root')).render(<App />);
     assert.equal(await filterCard.getByTestId("executor-coordination-stage").textContent(), "전달 대기");
     assert.equal(await filterChoice.count(), 0);
     assert.equal((await calls()).length, previousCallCount + 2);
+  });
+
+  await t.test("mobile push and email render as product choices while independent work stays active", async () => {
+    const previousCallCount = (await calls()).length;
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.evaluate(() => {
+      window.resetQuestion();
+      window.includeFilterQuestion = false;
+      window.includeNotificationQuestion = true;
+      window.replyMode = null;
+      window.showNotification();
+    });
+    const question = page.getByText("알림은 모바일 푸시로 할까요, 이메일로 할까요?", { exact: true });
+    const notificationCard = surface => surface.getByTestId("executor-coordination-card").filter({ has: question });
+    const pushChoice = card => card.getByRole("button", { name: "모바일 푸시", exact: true });
+    const emailChoice = card => card.getByRole("button", { name: "이메일", exact: true });
+    const timelineCard = notificationCard(page);
+    await timelineCard.waitFor();
+    assert.ok(await pushChoice(timelineCard).isEnabled());
+    assert.ok(await emailChoice(timelineCard).isEnabled());
+
+    await page.evaluate(() => window.openDashboard());
+    const card = notificationCard(dashboard);
+    await card.getByText("사용자 답변 대기", { exact: true }).waitFor();
+    assert.equal(await card.count(), 1);
+    assert.ok(await emailChoice(card).isEnabled());
+    const active = dashboard.getByText(/내보내기 ·\s*연합개발 · 진행 중/);
+    const independentWork = dashboard.getByText("독립 작업 진행 중", { exact: true });
+    assert.ok(await active.isVisible());
+    assert.ok(await independentWork.isVisible());
+
+    const exportCard = dashboard.getByTestId("executor-coordination-card").filter({ hasText: "내보내기 형식을 선택하세요." });
+    const exportDraft = exportCard.getByRole("textbox", { name: "직접 입력 답변" });
+    await exportDraft.fill("내보내기 답변 초안");
+    await pushChoice(card).click();
+    await card.getByText("기록된 답변 · 모바일 푸시", { exact: true }).waitFor();
+    assert.equal(await card.getByTestId("executor-coordination-stage").textContent(), "전달 대기");
+    assert.equal(await pushChoice(card).count(), 0);
+    assert.equal(await emailChoice(card).count(), 0);
+    assert.equal(await exportCard.getByTestId("executor-coordination-stage").textContent(), "사용자 답변 대기");
+    assert.ok(await exportCard.getByRole("button", { name: "CSV", exact: true }).isEnabled());
+    assert.equal(await exportDraft.inputValue(), "내보내기 답변 초안");
+    assert.ok(await active.isVisible());
+    assert.ok(await independentWork.isVisible());
+
+    const submitted = (await calls()).slice(previousCallCount);
+    assert.equal(submitted.length, 1);
+    const [{ replyId, ...request }] = submitted;
+    assert.ok(replyId);
+    assert.deepEqual(request, {
+      workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "notification-channel",
+      value: { optionId: "mobile-push" },
+    });
   });
   assert.deepEqual(errors, []);
 });

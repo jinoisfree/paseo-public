@@ -1140,9 +1140,9 @@ try {
     const thinking = model.thinkingOptions.find(row => row.isDefault)?.id ?? model.thinkingOptions[0]?.id ?? "";
     const branches = ["A", "B"].map(id => ({ id, title: id, files: [`coord-${id.toLowerCase()}`], dependsOn: [], difficulty: "보통" }));
     const status = body => `<paseo-workflow>${JSON.stringify({ summary: body.status, next: "", handoff: "coordination fixture", checks: [], ...body })}</paseo-workflow>`;
-    const question = { itemId: "format", targets: ["A"], payload: { kind: "question", text: "내보내기 형식을 선택하세요", options: [
-      { id: "csv", label: "CSV", impact: "스프레드시트로 읽기" },
-      { id: "json", label: "JSON", impact: "구조화 데이터 유지" },
+    const question = { itemId: "channel", targets: ["A"], payload: { kind: "question", text: "앱 알림 채널을 선택하세요", options: [
+      { id: "mobile", label: "모바일 푸시", impact: "기기 알림으로 수신" },
+      { id: "email", label: "이메일", impact: "받은편지함으로 수신" },
     ] } };
     const layout = { itemId: "layout", targets: ["B"], payload: { kind: "question", text: "Choose the report layout", options: [
       { id: "wide", label: "Wide", impact: "Place columns side by side" },
@@ -1155,10 +1155,10 @@ try {
       kind: "ack", ack: { itemId, deliveryId: "__COORDINATION_DELIVERY__", applied: true },
     });
     const checkpoint = status({ status: "input", coordination: { kind: "checkpoint" } });
-    const productQuestion = provider === "claude" ? "CSV로 할까요, JSON으로 할까요?" : "Would you prefer CSV or JSON?";
+    const productQuestion = provider === "claude" ? "알림은 모바일 푸시로 할까요, 이메일로 할까요?" : "Should the app request push permission or deliver notifications by email?";
     const artifact = (branch, name, line) => `mkdir -p coord-${branch} && printf '%s\\n' '${line}' >> coord-${branch}/${name}.txt`;
     const workCommands = [null, null, artifact("a", "independent", "independent-a"), artifact("b", "independent", "independent-b"),
-      artifact("a", "dependent", "json"), artifact("b", "dependent", "wide")];
+      artifact("a", "dependent", "email"), artifact("b", "dependent", "wide")];
     const result = status({ status: "result", summary: original, ...(nativeTool ? {} : { coordination: acknowledge(layout) }),
       subagentRuns: branches.map(({id, files: [dir]}) => ({ branch: id, provider, model: model.id, effort: thinking,
         files: nativeTool ? [] : [`${dir}/dependent.txt`, `${dir}/independent.txt`] })) });
@@ -1230,7 +1230,9 @@ try {
       });
       assert(JSON.stringify(before.sort()) === JSON.stringify(expectedCards.map(row => row.itemId).sort()), "a question card was missing or duplicated");
       const raw = rawState().workflows.find(w => w.id === flow.id);
-      assert(raw.plan?.id === `rollback-guard:${flow.id}:plan` && resultGeneration(raw)?.workflow?.id === flow.id, "question was published before its protected state");
+      const protectedWorkflow = resultGeneration(raw)?.workflow;
+      assert(raw.plan?.id === `rollback-guard:${flow.id}:plan` && protectedWorkflow?.id === flow.id, "question was published before its protected state");
+      assert(!protectedWorkflow.pushTargets.length && !protectedWorkflow.pushApprovalPending, "the notification question entered Git approval");
       const busy = await run("python3", ["-c", "import json,public_runtime; print(json.dumps(public_runtime.busy_workflows(None)))"],
         { env: { ...env, PYTHONPATH: resolve(here, "../scripts"), PYTHONDONTWRITEBYTECODE: "1" } });
       assert(busy.code === 0 && JSON.parse(busy.stdout).filter(number => number === flow.number).length === 1, "updater did not block on the real pending question");
@@ -1242,7 +1244,7 @@ try {
       const restored = (await getView()).coordination.find(row => row.itemId === itemId);
       assert(JSON.stringify(restored) === JSON.stringify(item), "restart changed the open question");
       if (secondItem) assert(JSON.stringify((await getView()).coordination.find(row => row.itemId === layout.itemId)) === JSON.stringify(secondItem), "restart changed the second open question");
-      const answer = { workflowId, approvalId, instructionId, itemId, replyId: "click-once", value: { optionId: "json" } };
+      const answer = { workflowId, approvalId, instructionId, itemId, replyId: "click-once", value: { optionId: "email" } };
       const accepted = await rpc("workflow.answer-coordination", answer);
       assert(accepted.ok, accepted.detail);
       await rpc("workflow.answer-coordination", answer);
@@ -1252,7 +1254,7 @@ try {
           return items.some(row => row.itemId === itemId && row.stage === "applied") &&
             items.some(row => row.itemId === layout.itemId && row.stage === "open");
         }, 60000);
-        expectText("a", "dependent", "json");
+        expectText("a", "dependent", "email");
         assert(!existsSync(file("b", "dependent")), "the first answer also started the second question's dependent work");
         const other = { ...answer, itemId: layout.itemId, replyId: "click-second", value: { optionId: "wide" } };
         const reply = await rpc("workflow.answer-coordination", other);
@@ -1261,6 +1263,7 @@ try {
       }
       const done = await waitFor("the original result after answer application reaches the planner", async () =>
         state().workflows.find(w => w.id === flow.id && w.lastResult.includes(original) && w.status === "needs_input"), 90000);
+      assert(!done.pushTargets.length && !done.pushApprovalPending, "the selected notification channel changed Git approval");
       const after = (await getView()).coordination.find(row => row.itemId === itemId);
       assert(after?.stage === "applied" && after.answer.replyId === answer.replyId, "answer was not received and applied");
       const rows = readLogs();
@@ -1277,7 +1280,7 @@ try {
       const applied = (await getView()).coordination.filter(row => expectedCards.some(card => card.itemId === row.itemId));
       for (const row of applied) {
         const deliveries = userMessages.filter(({item}) => [item.clientMessageId, item.messageId].includes(row.deliveryId));
-        const selected = row.itemId === question.itemId ? "JSON" : "Wide";
+        const selected = row.itemId === question.itemId ? "이메일" : "Wide";
         assert(row.stage === "applied" && deliveries.length === 1 && deliveries[0].item.text.includes(`사용자 답변: ${selected}`),
           "the expected user answer did not reach exactly one executor message");
       }
@@ -1285,7 +1288,7 @@ try {
       if (secondItem) {
         expectText("a", "independent", "independent-a");
         expectText("b", "independent", "independent-b");
-        expectText("a", "dependent", "json");
+        expectText("a", "dependent", "email");
         expectText("b", "dependent", "wide");
         assert(userMessages.length === 6, `expected one wake per answer, got ${userMessages.length} total messages`);
         assert(providerRows.filter(row => workCommands.includes(row.coordinationCommand)).length === 4, "the model called an artifact command more than once");

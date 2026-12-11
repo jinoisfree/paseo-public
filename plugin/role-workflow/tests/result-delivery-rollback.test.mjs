@@ -4,6 +4,8 @@ import { createHash } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { WorkflowEngine } from "../server/engine.ts";
+import { createRepoProbe, git } from "../server/git.ts";
+import { ManagedPushRunner } from "../server/managed-push.ts";
 import { block, choice, fixture } from "./brainstorm-fixture.mjs";
 import { previousBuild } from "./previous-build.mjs";
 
@@ -33,9 +35,18 @@ async function generation(f) {
   return { file, row, bytes, value: JSON.parse(bytes) };
 }
 
-async function start(t) {
+async function start(t, { withPushTarget = false } = {}) {
   let now = Date.now();
-  const f = await fixture(t, { contract: 9, now: () => now });
+  const probe = withPushTarget ? createRepoProbe() : null;
+  const f = await fixture(t, { contract: 9, now: () => now, probe });
+  let pushTarget;
+  if (probe) {
+    await git(f.dir, ["init", "-q", "-b", "main"]);
+    await git(f.dir, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", "base"]);
+    await git(f.dir, ["remote", "add", "origin", "https://example.invalid/repo.git"]);
+    pushTarget = { repository: await probe.repository(f.dir), remote: "origin", branch: "main",
+      commit: (await git(f.dir, ["rev-parse", "HEAD"])).trim() };
+  }
   const observations = new Map();
   f.port.readDeliveryTurn = async ({ deliveryId, ended }) => {
     const observed = observations.get(deliveryId);
@@ -62,7 +73,7 @@ async function start(t) {
   assert.equal(priorSend.phase, "awaiting");
   assert.equal(priorSend.workflow.pending.stage, "sending");
   assert.equal(priorSend.deliveryHash, createHash("sha256").update(f.sent[0].prompt).digest("hex"));
-  return { f, executor: w.execute.id, deliveryId, observations, insideSend, later: () => { now += 24 * 60 * 60_000; } };
+  return { f, executor: w.execute.id, deliveryId, observations, insideSend, pushTarget, later: () => { now += 24 * 60 * 60_000; } };
 }
 
 function reviews(f) {
@@ -516,16 +527,17 @@ test("a new tool-registered question resolves the repair budget while a duplicat
 });
 
 for (const legacy of [
-  { name: "empty legacy input", text: block("input", { summary: "input", next: "" }) },
-  { name: "plugin push approval", text: block("input", {
-    summary: "Review the approved target", next: "/push",
-    pushTargets: [{ repository: "/repo", remote: "origin", branch: "main", commit: "a".repeat(40) }],
+  { name: "empty legacy input", text: () => block("input", { summary: "input", next: "" }) },
+  { name: "plugin push approval", withPushTarget: true, text: target => block("input", {
+    summary: "Review the approved target", next: "/push", pushTargets: [target],
   }) },
-  { name: "provider permission", permission: true, text: block("input", { next: "Allow this operation?" }) },
+  { name: "standalone push target metadata", withPushTarget: true, text: target =>
+    `푸시대상: ${JSON.stringify([target])}\n${block("input", { next: "/push" })}` },
+  { name: "provider permission", permission: true, text: () => block("input", { next: "Allow this operation?" }) },
 ]) {
   test(`a structured repair leaves ${legacy.name} on its original input path`, async t => {
-    const { f, executor, deliveryId, observations } = await start(t);
-    observations.set(deliveryId, matched(deliveryId, legacy.text));
+    const { f, executor, deliveryId, observations, pushTarget } = await start(t, legacy);
+    observations.set(deliveryId, matched(deliveryId, legacy.text(pushTarget)));
     f.agents.get(executor).status = "idle";
     f.agents.get(executor).permission = !!legacy.permission;
     await f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
@@ -533,6 +545,56 @@ for (const legacy of [
     assert.equal(w.asker, "execute");
     assert.equal(w.status, "needs_input");
     assert.equal(f.sent.length, 1);
+    if (pushTarget) assert.deepEqual(w.pushTargets, [pushTarget]);
+  });
+}
+
+for (const [name, reported] of [
+  ["notification channel", () => ({ next: "알림은 모바일 푸시로 할까요, 이메일로 할까요?" })],
+  ["missing commit", target => ({ pushTargets: [{ ...target, commit: "a".repeat(40) }] })],
+  ["unknown repository", target => ({ pushTargets: [{ ...target, repository: path.join(target.repository, "missing") }] })],
+]) {
+  test(`a product question needs repair with ${name} and no valid Git approval target`, async t => {
+    const { f, executor, deliveryId, observations, pushTarget } = await start(t, { withPushTarget: true });
+    const input = block("input", { next: "Should the app request push permission or deliver notifications by email?", ...reported(pushTarget) });
+    observations.set(deliveryId, matched(deliveryId, input));
+    f.agents.get(executor).status = "idle";
+    await f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
+    const w = await f.live();
+    assert.equal(w.asker, null);
+    assert.equal(w.status, "active");
+    assert.deepEqual(w.pushTargets, []);
+    assert.equal(w.pushApprovalPending, false);
+    assert.equal(f.sent.length, 2);
+    assert.match(f.sent[1].prompt, /구조화.*coordination_submit/);
+  });
+}
+
+for (const [name, completion, stale, repair] of [
+  ["the current preview", true, false, false],
+  ["an unrelated question while a preview exists", false, false, true],
+  ["an obsolete preview", true, true, true],
+]) {
+  test(`protected input distinguishes ${name}`, async t => {
+    const { f, executor, deliveryId, observations, pushTarget } = await start(t, { withPushTarget: true });
+    const runner = new ManagedPushRunner(path.join(f.dir, "pushes"));
+    const w = await f.live();
+    w.pushTargets = [pushTarget];
+    w.progress = "done";
+    w.managedPush = await runner.prepare(f.id, w.pushEpoch, [pushTarget]);
+    if (stale) w.pushEpoch++;
+    const text = completion
+      ? `작업상태: 완료\n${block("input", { next: "/push" })}`
+      : block("input", { next: "Should the app request push permission or deliver notifications by email?" });
+    observations.set(deliveryId, matched(deliveryId, text));
+    f.agents.get(executor).status = "idle";
+    await f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
+    assert.equal(w.asker, repair ? null : "execute");
+    assert.equal(w.status, repair ? "active" : "needs_input");
+    assert.equal(f.sent.length, repair ? 2 : 1);
+    if (repair) assert.match(f.sent[1].prompt, /구조화.*coordination_submit/);
+    assert.deepEqual(w.pushTargets, [pushTarget]);
+    assert.equal(w.managedPush.state, "prepared");
   });
 }
 

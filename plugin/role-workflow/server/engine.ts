@@ -4264,6 +4264,31 @@ export class WorkflowEngine {
       return { ok: true, detail: "답변을 기록했습니다." };
     });
   }
+  private async hasPushApprovalInput(w: Workflow, decision: Decision, text: string) {
+    const prose = proseArtifacts(text);
+    if (prose.invalidTargets) return false;
+    let targets = decision.pushTargets ?? prose.pushTargets;
+    if (!targets) {
+      const request = w.managedPush;
+      // A completion declaration can refer to this task's current approval preview.
+      // The preview by itself says nothing about an unrelated question in this turn.
+      if (parseProgress(text) !== "done" || w.invalidTargets || request?.state !== "prepared" ||
+          request.workflowId !== w.id || request.epoch !== w.pushEpoch ||
+          pushReviewKey(request.targets) !== pushReviewKey(w.pushTargets)) return false;
+      targets = w.pushTargets;
+    }
+    if (!targets.length) return false;
+    try {
+      const resolved = await resolvedPushTargets(this.probe, w.cwd, targets);
+      if (outsideScope(w, resolved)) return false;
+      const commits = await Promise.all(
+        resolved.map(({ repository, commit }) => this.probe?.hasCommit?.(repository, commit)),
+      );
+      return commits.every(found => found === true);
+    } catch {
+      return false;
+    }
+  }
   private async coordinationTurn(w: Workflow, delivery: ResultDelivery, history: History) {
     if (!this.canCoordinate(w)) return false;
     let decision: Decision;
@@ -4271,13 +4296,13 @@ export class WorkflowEngine {
     const event = decision.coordination;
     let asksForInput = false;
     if (!event) {
-      if (decision.status !== "input" || decision.pushTargets?.length ||
-          pushPending(`${history.text}\n${decision.next}\n${decision.summary}`)) return false;
+      if (decision.status !== "input") return false;
       const summary = decision.summary.trim();
       const body = history.text.slice(0, history.text.lastIndexOf("<paseo-workflow>")).trim();
       asksForInput = !!(decision.next.trim() || (summary && summary !== decision.status) || body);
       if ((!asksForInput && !hasPendingCoordination(delivery.coordination)) ||
-          (await this.port.inspect(delivery.agentId).catch(() => null))?.permission) return false;
+          (await this.port.inspect(delivery.agentId).catch(() => null))?.permission ||
+          await this.hasPushApprovalInput(w, decision, history.text)) return false;
     }
     const resultTurn = decision.status === "result";
     if (!resultTurn) {
