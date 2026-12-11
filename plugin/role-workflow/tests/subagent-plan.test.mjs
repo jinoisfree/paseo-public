@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  subagentPlanProblem, subagentRunProblems, subagentAssignment, subagentReturn, claudeAlias, defaultChoices, missingChoices, within,
+  subagentPlanProblem, subagentRunProblems, subagentAssignment, subagentReturn, claudeAlias, defaultChoices, within,
   replaceSubagentRuns, subagentRunReportSchema, subagentStateSchema,
 } from '../shared/subagent-plan.ts';
 import { automationBlock } from '../server/protocol.ts';
@@ -220,11 +220,9 @@ test('AC3 the assignment names every branch, its model and reasoning, the Claude
   assert.match(subagentAssignment(p2(), choices, 'codex'), /spawn_agent\(model, reasoning_effort\)/);
 });
 
-test('AC3 defaults follow the executor and every branch must end up with a model', () => {
+test('AC3 defaults follow the executor and Claude aliases resolve', () => {
   const p = p2();
   assert.deepEqual(defaultChoices(p, { model: 'm', thinking: 't' }), { A: { model: 'm', thinking: 't' }, B: { model: 'm', thinking: 't' } });
-  assert.deepEqual(missingChoices(p, { A: { model: 'm', thinking: '' } }), ['B']);
-  assert.deepEqual(missingChoices(null, {}), []);
   assert.equal(claudeAlias('claude-fable-5-2'), 'fable');
   assert.equal(claudeAlias('gpt-6.2-sol'), null);
 });

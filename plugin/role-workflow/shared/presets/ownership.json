@@ -185,7 +185,6 @@
         "rules": "facility-generated",
         "guides": "facility-generated",
         "push-guard.gitconfig": "facility-generated",
-        "push-guard.global.gitconfig": "facility-generated",
         "run-guard": "facility-generated",
         "handoffs": "lockers",
         "parallel": "lockers",

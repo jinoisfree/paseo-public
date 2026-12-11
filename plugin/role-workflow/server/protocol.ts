@@ -1,4 +1,3 @@
-import { GENERAL_QUESTIONS } from "../shared/general-agent";
 import type { WorkflowProvider } from "../shared/assignment";
 import { stripFences } from "../shared/fences";
 export { decisionSchema, parseDecision, DecisionError, type Decision } from "../shared/decision";
@@ -66,9 +65,6 @@ export function automationBlock(gated = false, contract = 0): string {
     ? instructions.replace(AUTOMATION_OPEN, `${AUTOMATION_OPEN}\n${FEDERATED_ONLY}`)
     : instructions;
 }
-export function automationPrompt(existing: string, gated = false): string {
-  return stripManagedBlocks(existing) + "\n" + automationBlock(gated);
-}
 
 export interface ExecutorModel {
   id: string;
@@ -77,93 +73,6 @@ export interface ExecutorModel {
   isSelectable?: boolean;
   thinkingOptions?: { id: string; label: string; isDefault?: boolean }[];
   defaultThinkingOptionId?: string;
-}
-function executorModelChoices(
-  available: readonly ExecutorModel[],
-  first: ExecutorModel,
-  provider: string,
-): ExecutorModel[] {
-  const ordered = [first, ...available.filter((m) => m !== first)];
-  if (provider !== "claude") return ordered.slice(0, 4);
-  const families = new Set<string>();
-  const distinct = ordered
-    .filter((model) => {
-      const family = /^claude-([a-z]+)/.exec(model.id)?.[1] ?? model.id;
-      if (families.has(family)) return false;
-      families.add(family);
-      return true;
-    })
-    .slice(0, 4);
-  return [...distinct, ...ordered.filter((model) => !distinct.includes(model))].slice(0, 4);
-}
-const BUNDLED_QUESTION_INSTRUCTION = "모델·추론 두 질문을 한 번의 호출에 함께 묻는다.";
-function bundledChoices(choices: string, thinking: string[]): string {
-  return `실행 모델 선택지는 다음 목록이며 그 외는 직접 입력한다:
-${choices}
-추론 선택지는 다음 id를 쓴다: ${thinking.join(", ") || "없음"}. 그 외는 직접 입력한다.`;
-}
-export function executorModelPrompt(
-  models: readonly ExecutorModel[],
-  preferred: string,
-  gated = false,
-  bundled = false,
-  general = false,
-): string {
-  const provider = preferred.split("/")[0];
-  const available = models.filter((m) => m.isSelectable !== false);
-  const first =
-    available.find((m) => `${provider}/${m.id}` === preferred) ??
-    available.find((m) => m.isDefault) ??
-    available[0];
-  if (!first) return "";
-  const listed = executorModelChoices(available, first, provider);
-  const choices = listed
-    .map((m) => `${m.label} (${provider}/${m.id})${thinkingChoices(m)}`)
-    .join("\n");
-  if (bundled) {
-    const options = listed.map((model) =>
-      Array.from(new Set((model.thinkingOptions ?? []).map((option) => option.id))),
-    );
-    const richest = options.reduce((best, ids) => (ids.length > best.length ? ids : best), []);
-    // Unshared ids absent from the richest model follow in their original order.
-    const order = [...new Set([...richest, ...options.flat()])];
-    const support = (id: string) => options.filter((ids) => ids.includes(id)).length;
-    const thinking = [...order]
-      .sort((a, b) => support(b) - support(a) || order.indexOf(a) - order.indexOf(b))
-      .slice(0, 4)
-      .sort((a, b) => order.indexOf(a) - order.indexOf(b));
-    if (general)
-      return `담당 에이전트가 ${provider === "claude" ? "Claude Code" : "Codex"}일 때, ${BUNDLED_QUESTION_INSTRUCTION}
-질문/header: ${GENERAL_QUESTIONS.model.question}/${GENERAL_QUESTIONS.model.header}, ${GENERAL_QUESTIONS.thinking.question}/${GENERAL_QUESTIONS.thinking.header}.
-${bundledChoices(choices, thinking)}
-답변이 실제로 도착하기 전에는 조사·구현하지 않는다. 선택은 구현 담당에게만 적용하며 최초 대화의 모델·추론을 바꾸지 않는다. 선택 후 최초 대화가 기획·설계를 계속하고 인계서를 작성한 뒤 plan 상태로 별도 구현 대화에 넘긴다.`;
-    return `\n<paseo-executor-model-v1>
-${gated ? `${FEDERATED_ONLY}\n연합개발로 정해진 직후, 조사를 시작하기 전에` : "이 대화의 첫 응답을 쓰기 전에, 조사를 시작하기 전에"} 질문 도구를 한 번만 호출한다. 계획을 세운 뒤로 미루지 않는다.
-${BUNDLED_QUESTION_INSTRUCTION}${gated ? " 진행 방식 질문과 같은 호출에 넣지 않으며, 진행 방식이 일반개발이면 모델·추론을 묻지 않는다. 일반개발로 진행하다가 연합개발로 바뀐 경우에도 연합개발로 정해진 직후에 묻는다." : ""}
-${bundledChoices(choices, thinking)}
-비동기 질문 도구의 호출 반환은 사용자 답변이 아니다. 실제 답변이 도착하기 전에는 조사나 plan 상태로 넘어가지 않는다.
-선택 결과를 기억해 두었다가 처음 plan 상태를 낼 때 상태 블록의 executorModel에 ${provider}/모델ID로 적고 executorThinking에 추론 id 그대로 적는다.
-직접 입력으로 '기본값' 또는 '모델 기본값'이라고 답했거나 고른 추론이 고른 모델의 전체 추론 id에 없으면 executorThinking을 생략한다. 목록에 없는 모델도 추론 항목을 생략한다.
-질문 도구를 쓸 수 없거나 질문이 종료되어 답이 없으면 해당 항목을 생략한다. 비동기 답변 대기 중은 여기에 해당하지 않는다. 이후에는 다시 묻지 않는다.
-</paseo-executor-model-v1>`;
-  }
-  // Asked before the investigation: a question at the first plan would stall an unattended flow.
-  const timing = gated
-    ? "연합개발로 정해진 직후, 조사를 시작하기 전에"
-    : "이 대화의 첫 응답을 쓰기 전에, 조사를 시작하기 전에";
-  return `\n<paseo-executor-model-v1>
-${gated ? `${FEDERATED_ONLY}\n` : ""}${timing} 한 번만 질문 도구로 실행 모델을 묻는다. 계획을 세운 뒤로 미루지 않는다.
-선택지는 다음 목록이며 그 외는 직접 입력한다:
-${choices}
-선택 결과를 기억해 두었다가 처음 plan 상태를 낼 때 상태 블록의 executorModel에 ${provider}/모델ID로 적는다.
-실행 모델 질문은 다른 질문과 한 번의 질문 도구 호출에 묶지 않는다.
-비동기 질문 도구를 사용했다면 호출 반환은 사용자 답변이 아니다. 실제 모델 답변이 도착하기 전에는 추론 질문이나 plan 상태로 넘어가지 않는다. 추론 질문도 실제 답변을 받은 뒤 plan 상태를 낸다.
-모델 답을 받으면 그 모델의 추론 정도를 반드시 질문 도구로 이어서 묻는다. 사용자가 모델 답에 추론 정도를 함께 적었으면 그 값을 쓰고 묻지 않는다.
-추론 선택지는 해당 모델의 목록(기본값 첫 번째, 최대 4개)이고 그 외는 직접 입력한다.
-선택지가 1개뿐이거나 목록에 없는 모델을 직접 입력받았으면 묻지 않는다. 추론 목록이 없을 때도 생략한다.
-결과를 처음 plan 상태를 낼 때 상태 블록의 executorThinking에 id 그대로 적는다. 답이 없으면 항목을 생략한다.
-질문 도구를 쓸 수 없거나 답이 없으면 항목을 생략한다. 이후에는 다시 묻지 않는다.
-</paseo-executor-model-v1>`;
 }
 
 /**
@@ -205,16 +114,6 @@ ${deciding}
 </paseo-mode-select-v1>`;
 }
 
-function thinkingChoices(model: ExecutorModel): string {
-  const options = model.thinkingOptions ?? [];
-  if (!options.length) return " · 추론 선택지 미제공";
-  const first =
-    options.find((option) => option.id === model.defaultThinkingOptionId) ??
-    options.find((option) => option.isDefault) ??
-    options[0];
-  const choices = [first, ...options.filter((option) => option !== first)].slice(0, 4);
-  return ` · 추론 선택지: ${choices.map((option) => `${option.label} (${option.id})`).join(", ")} · 전체 추론 id: ${options.map((option) => option.id).join(", ")}`;
-}
 export function titlePrompt(): string {
   return `\n<paseo-title-v1>
 이 대화의 첫 응답에서 한 번만, 응답 맨 끝(상태 블록이 있으면 그 바로 앞 줄)에 '제목: <작업을 요약한 한국어 제목, 30자 이내>' 한 줄을 쓴다.

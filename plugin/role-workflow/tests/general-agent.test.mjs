@@ -7,8 +7,6 @@ import { WorkflowEngine } from "../server/engine.ts";
 import { createPort, readCompletedTurn } from "../server/paseo-port.ts";
 import { GENERAL_QUESTIONS as Q, generalAgentLabel } from "../shared/general-agent.ts";
 import { asyncGeneralAnswers, explicitGeneralChoice } from "../server/general-agent.ts";
-import { generalAgentPrompt } from "../server/general-agent-prompt.ts";
-import { executorModelPrompt } from "../server/protocol.ts";
 
 async function fixture(t, options = {}) {
   const home = await mkdtemp(path.join(tmpdir(), "general-agent-"));
@@ -315,18 +313,8 @@ test("Codex asynchronous choice survives an empty turn-ended timeline from newer
   assert.equal(f.calls[0].transfer.choice.provider, "codex");
 });
 
-test("remembered general choice leads the agent options and its model catalog", () => {
+test("remembered general choice is labelled with its agent, model and thinking", () => {
   const choice = { provider: "codex", model: "chosen", thinking: "high" };
-  const models = [
-    { id: "other", label: "Other", isDefault: true },
-    { id: "chosen", label: "Chosen" },
-  ];
-  const rendered = executorModelPrompt(models, "codex/chosen", false, true, true);
-  const prompt = generalAgentPrompt({ claude: "", codex: rendered }, choice, true);
-  assert.match(prompt, /선택지: Codex, Claude Code/);
-  assert.ok(prompt.indexOf("Chosen (codex/chosen)") < prompt.indexOf("Other (codex/other)"));
-  assert.match(prompt, /일반개발 전용/);
-  assert.match(prompt, /최초 대화의 모델·추론·역할은 바꾸지 않는다/);
   assert.equal(generalAgentLabel(choice), "Codex · chosen · high");
 });
 

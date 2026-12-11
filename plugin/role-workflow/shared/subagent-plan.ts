@@ -145,11 +145,6 @@ export function defaultChoices(plan: SubagentPlan, executor: SubagentChoice): Re
   return Object.fromEntries(plan.branches.map(branch => [branch.id, { ...executor }]));
 }
 
-/** What the card still needs before the plan can start: a model for every branch. */
-export function missingChoices(plan: SubagentPlan | null, choices: Record<string, SubagentChoice>) {
-  return (plan?.branches ?? []).filter(branch => !choices[branch.id]?.model).map(branch => branch.id);
-}
-
 /** Display path boundaries and control characters without changing the path used for comparison. */
 function pathLabel(file: string) {
   return /^\s|\s$|[\x00-\x1f\x7f]/.test(file) ? JSON.stringify(file) : file;

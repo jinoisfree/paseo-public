@@ -128,7 +128,6 @@ const recoveryViewSchema = z.object({
   recoveryDiagnostics: recoveryDiagnosticsSchema.optional(),
   coordinationClick: coordinationClickSchema.optional(),
 });
-export type RecoveryView = z.infer<typeof recoveryViewSchema>;
 
 export const workflowViewSchema = recoveryViewSchema.extend({
   coordination: z.array(coordinationItemSchema).default([]),

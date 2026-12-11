@@ -21,38 +21,15 @@ if args[:4] == ['plugin','ls','role-workflow','--json'] and pid_file.exists() an
 os.execv(binary, [binary, *args])
 `;
 
-// Interrupt a real read or a not-yet-executed worktree add at the cut we want to observe.
-export const gitGate = (git, workflowDir, cut, waiting, fail) => `#!/usr/bin/env python3
-import json, os, pathlib, sys, time
+// Git calls from the fake app bundle go straight to the real binary.
+export const gitGate = (git) => `#!/usr/bin/env python3
+import os, sys
 binary = ${JSON.stringify(git)}
-args = sys.argv[1:]
-waiting = pathlib.Path(${JSON.stringify(waiting)})
-states = pathlib.Path(${JSON.stringify(workflowDir)}) / 'parallel-v3'
-cut = ${JSON.stringify(cut)}
-should_wait = False
-if not waiting.exists():
-    if cut == 'reservation' and '--show-toplevel' in args:
-        for file in states.glob('*.json'):
-            p = json.loads(file.read_text())['parent']['parallel']
-            should_wait = should_wait or bool(p.get('approval') and not p.get('execution'))
-    if cut == 'partial' and 'worktree' in args and 'add' in args and any(arg.endswith('-b-B') for arg in args):
-        should_wait = True
-if should_wait:
-    try:
-        waiting.touch(exist_ok=False)
-    except FileExistsError:
-        pass
-    else:
-        until = time.monotonic() + 100
-        while not pathlib.Path(${JSON.stringify(fail)}).exists() and time.monotonic() < until:
-            time.sleep(.05)
-        sys.exit(1)
-os.execv(binary, [binary, *args])
+os.execv(binary, [binary, *sys.argv[1:]])
 `;
 
 /** The deployed build the official updater restores. The build before the contract-9 family was never deployed. */
 export const PREVIOUS_BUILD = "6c9f15a38e49597f5883dc71d034e6e15dcda602";
-export const UNDEPLOYED_BUILD = "0eb04562fe2de0bd6b9ff8fda7edd737a24b6378";
 const read = file => JSON.parse(readFileSync(file, "utf8"));
 
 /**
@@ -89,7 +66,7 @@ export async function withOfficialUpdate({
   writeFileSync(join(app, "Contents", "Info.plist"),
     '<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleShortVersionString</key><string>0.18.2</string></dict></plist>');
   writeFileSync(join(bin, "paseo"), cliGate(paseo, pid, waiting, fail, once), { mode: 0o700 });
-  writeFileSync(join(bin, "git"), gitGate(gitPath, stateDir, "none", join(root, `${tag}-git-cut`), fail), { mode: 0o700 });
+  writeFileSync(join(bin, "git"), gitGate(gitPath), { mode: 0o700 });
   writeFileSync(publicConfig, JSON.stringify({ ...read(publicConfig), app, dataDir, logsDir: join(root, `${tag}-updater-logs`) }));
   const airport = join(home, "airport");
   await mkdir(airport, { recursive: true });

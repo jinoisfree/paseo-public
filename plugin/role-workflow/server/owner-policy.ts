@@ -23,8 +23,8 @@ export async function legacyNotifications(files: readonly string[]) {
         ...(typeof data.phoneNotificationEndpoint === "string" && data.phoneNotificationEndpoint
           ? { phoneNotificationEndpoint: data.phoneNotificationEndpoint } : {}),
       };
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
+    } catch {
+      // A missing or unreadable legacy file is skipped; the next one is tried.
     }
   }
   return {};

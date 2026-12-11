@@ -1,6 +1,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { parseDecision, contextRatio, pushApprovalPrompt } from "../server/protocol.ts";
+import {
+  parseDecision,
+  contextRatio,
+  pushApprovalPrompt,
+  stripManagedBlocks,
+  automationBlock,
+} from "../server/protocol.ts";
+
+/** Reapplies the automation block the way composePrompt does: strip owned blocks, then append. */
+const reapplyAutomation = (existing) => stripManagedBlocks(existing) + "\n" + automationBlock();
 
 test("only a final validated control block may dispatch work", () => {
   const decision = {
@@ -75,104 +84,21 @@ test("missing, trailing, malformed, invalid and empty-next blocks are rejected",
   }
 });
 
-test("executor model format and prompt choices", async () => {
-  const { decisionSchema, executorModelPrompt, automationPrompt } =
-    await import("../server/protocol.ts");
+test("executor model format and the executor-model block is stripped before automation", async () => {
+  const { decisionSchema } = await import("../server/protocol.ts");
   const base = { status: "plan", summary: "s", next: "n", handoff: "h" };
   for (const executorModel of ["unknown/model", "codex/has space", "codex/"])
     assert.equal(decisionSchema.safeParse({ ...base, executorModel }).success, false);
   assert.equal(decisionSchema.safeParse({ ...base, executorModel: "codex/model" }).success, true);
   assert.equal(decisionSchema.safeParse({ ...base, executorModel: "claude/model" }).success, true);
-  const models = Array.from({ length: 6 }, (_, i) => ({
-    id: `m${i}`,
-    label: `Model ${i}`,
-    isDefault: i === 2,
-    isSelectable: i !== 0,
-  }));
-  const prompt = executorModelPrompt(models, "codex/m4");
-  assert.ok(prompt.indexOf("codex/m4") < prompt.indexOf("codex/m1"));
-  assert.equal((prompt.match(/Model /g) || []).length, 4);
-  assert.ok(!prompt.includes("codex/m0"));
-  assert.ok(
-    executorModelPrompt(models, "codex").indexOf("codex/m2") <
-      executorModelPrompt(models, "codex").indexOf("codex/m1"),
-  );
-  assert.equal(executorModelPrompt([], "codex"), "");
-  assert.ok(!automationPrompt(prompt).includes("Model 4"));
-});
-
-const claudeModels = [
-  ["claude-opus-5-5", "Opus 5.5"],
-  ["claude-opus-5", "Opus 5"],
-  ["claude-fable-5-1", "Fable 5.1"],
-  ["claude-fable-5", "Fable 5"],
-  ["claude-opus-4-8[1m]", "Opus 4.8 1M"],
-  ["claude-opus-4-8", "Opus 4.8"],
-  ["claude-sonnet-5-5", "Sonnet 5.5"],
-  ["claude-sonnet-5", "Sonnet 5"],
-  ["claude-sonnet-5[1m]", "Sonnet 5 1M"],
-  ["claude-opus-4-7[1m]", "Opus 4.7 1M"],
-  ["claude-opus-4-7", "Opus 4.7"],
-  ["claude-opus-4-6[1m]", "Opus 4.6 1M"],
-  ["claude-opus-4-6", "Opus 4.6"],
-  ["claude-sonnet-4-6[1m]", "Sonnet 4.6 1M"],
-  ["claude-sonnet-4-6", "Sonnet 4.6"],
-  ["claude-haiku-4-5", "Haiku 4.5"],
-].map(([id, label], i) => ({ id, label, isDefault: i === 0 }));
-
-test("Claude executor choices include the newest model of each family", async () => {
-  const { executorModelPrompt } = await import("../server/protocol.ts");
-  for (const preferred of ["claude", "claude/claude-opus-5-5"]) {
-    for (const bundled of [false, true]) {
-      const prompt = executorModelPrompt(claudeModels, preferred, true, bundled);
-      assert.deepEqual(
-        [...prompt.matchAll(/\(claude\/([^)]+)\)/g)].map((match) => match[1]),
-        ["claude-opus-5-5", "claude-fable-5-1", "claude-sonnet-5-5", "claude-haiku-4-5"],
-      );
-    }
-  }
-});
-
-test("Claude executor choices keep a preferred older model ahead of other families", async () => {
-  const { executorModelPrompt } = await import("../server/protocol.ts");
-  for (const bundled of [false, true]) {
-    const prompt = executorModelPrompt(claudeModels, "claude/claude-sonnet-5", true, bundled);
-    assert.deepEqual(
-      [...prompt.matchAll(/\(claude\/([^)]+)\)/g)].map((match) => match[1]),
-      ["claude-sonnet-5", "claude-opus-5-5", "claude-fable-5-1", "claude-haiku-4-5"],
-    );
-  }
-});
-
-test("Claude executor choices fill spare slots in catalogue order and keep unknown ids distinct", async () => {
-  const { executorModelPrompt } = await import("../server/protocol.ts");
-  const models = [
-    ...claudeModels.slice(0, 2),
-    { id: "hidden", label: "Hidden", isSelectable: false },
-    { id: "custom-a", label: "Custom A" },
-    { id: "custom-b", label: "Custom B" },
-  ];
-  const prompt = executorModelPrompt(models, "claude");
-  assert.deepEqual(
-    [...prompt.matchAll(/\(claude\/([^)]+)\)/g)].map((match) => match[1]),
-    ["claude-opus-5-5", "custom-a", "custom-b", "claude-opus-5"],
-  );
-});
-
-test("bundled Claude thinking choices come from the four listed families", async () => {
-  const { executorModelPrompt } = await import("../server/protocol.ts");
-  const models = claudeModels.map(({ id, label, isDefault }, i) => ({
-    id,
-    label,
-    isDefault,
-    thinkingOptions: [{ id: `effort-${i}`, label: `Effort ${i}` }],
-  }));
-  const prompt = executorModelPrompt(models, "claude", true, true);
-  assert.match(prompt, /추론 선택지는 다음 id를 쓴다: effort-0, effort-2, effort-6, effort-15\./);
+  const legacy = "\n<paseo-executor-model-v1>\nModel 4 (codex/m4)\n</paseo-executor-model-v1>";
+  const reapplied = reapplyAutomation(legacy);
+  assert.ok(!reapplied.includes("Model 4"));
+  assert.ok(reapplied.includes("<paseo-automation-v1>"));
 });
 
 test("mode prompt offers two choices and a safe default without duplicate blocks", async () => {
-  const { modeSelectPrompt, automationPrompt } = await import("../server/protocol.ts");
+  const { modeSelectPrompt } = await import("../server/protocol.ts");
   const prompt = modeSelectPrompt();
   assert.equal((prompt.match(/^- /gm) || []).length, 2);
   for (const text of [
@@ -188,39 +114,20 @@ test("mode prompt offers two choices and a safe default without duplicate blocks
     "Codex용 명령도 작성하지",
   ])
     assert.ok(prompt.includes(text));
-  const reapplied = automationPrompt(automationPrompt("base") + prompt) + modeSelectPrompt();
+  const reapplied = reapplyAutomation(reapplyAutomation("base") + prompt) + modeSelectPrompt();
   assert.equal((reapplied.match(/<paseo-mode-select-v1>/g) || []).length, 1);
   assert.equal((reapplied.match(/<paseo-automation-v1>/g) || []).length, 1);
 });
 
-test("thinking format and per-model options retain defaults and full ids", async () => {
-  const { decisionSchema, executorModelPrompt } = await import("../server/protocol.ts");
+test("thinking format accepts only bounded ids", async () => {
+  const { decisionSchema } = await import("../server/protocol.ts");
   const base = { status: "plan", summary: "s", next: "n", handoff: "h" };
   for (const value of ["", "bad value", "bad/value", "x".repeat(41)])
     assert.equal(decisionSchema.safeParse({ ...base, executorThinking: value }).success, false);
   assert.equal(decisionSchema.safeParse({ ...base, executorThinking: "xhigh" }).success, true);
-  const options = ["low", "medium", "high", "xhigh", "max", "ultra"].map((id) => ({
-    id,
-    label: id,
-  }));
-  const text = executorModelPrompt(
-    [
-      { id: "m", label: "Model", thinkingOptions: options, defaultThinkingOptionId: "medium" },
-      {
-        id: "one",
-        label: "One",
-        thinkingOptions: [{ id: "xhigh", label: "Extra high", isDefault: true }],
-      },
-    ],
-    "codex/m",
-  );
-  assert.match(text, /추론 선택지: medium \(medium\), low \(low\), high \(high\), xhigh \(xhigh\)/);
-  assert.match(text, /전체 추론 id: low, medium, high, xhigh, max, ultra/);
-  assert.match(text, /선택지가 1개뿐/);
-  assert.match(text, /executorThinking/);
 });
 test("title parser ignores workflow strings, normalizes last line and limits length", async () => {
-  const { parseTitle, titlePrompt, automationPrompt } = await import("../server/protocol.ts");
+  const { parseTitle, titlePrompt } = await import("../server/protocol.ts");
   assert.equal(parseTitle("제목: 앞 제목\n내용\n제목:  새   제목  "), "새 제목");
   assert.equal(
     parseTitle("제목: 한국어 제목\n" + block({ ...validDecision, handoff: "제목: 내부 문자열" })),
@@ -230,7 +137,7 @@ test("title parser ignores workflow strings, normalizes last line and limits len
   assert.equal(parseTitle("없음"), null);
   assert.equal(parseTitle("제목:   "), null);
   assert.equal(parseTitle("제목: " + "가".repeat(70)).length, 60);
-  assert.equal(automationPrompt(titlePrompt()).includes("<paseo-title-v1>"), false);
+  assert.equal(reapplyAutomation(titlePrompt()).includes("<paseo-title-v1>"), false);
 });
 
 test("title decorations carry project, provider, role, number and progress and stay idempotent", async () => {
@@ -335,7 +242,7 @@ test("project labels keep short names and abbreviate long names without breaking
 });
 
 test("progress line is read only as a whole line outside the state block", async () => {
-  const { parseProgress, progressPrompt, automationPrompt } = await import("../server/protocol.ts");
+  const { parseProgress, progressPrompt } = await import("../server/protocol.ts");
   assert.equal(parseProgress("끝\n작업상태: 완료"), "done");
   assert.equal(parseProgress("작업상태: 계획\n본문\n작업상태:푸시  \n"), "pushed");
   assert.equal(parseProgress("작업상태: 진행\n<paseo-workflow>{}</paseo-workflow>"), "active");
@@ -346,7 +253,7 @@ test("progress line is read only as a whole line outside the state block", async
     '<paseo-workflow>{"summary":"\n작업상태: 완료\n"}</paseo-workflow>',
   ])
     assert.equal(parseProgress(text), null);
-  assert.equal(automationPrompt(progressPrompt()).includes("<paseo-progress-v1>"), false);
+  assert.equal(reapplyAutomation(progressPrompt()).includes("<paseo-progress-v1>"), false);
 });
 
 test("remember remains optional and enforces item and array bounds", () => {
@@ -362,33 +269,14 @@ test("remember remains optional and enforces item and array bounds", () => {
     10,
   );
 });
-test("model prompt requires separate model and thinking questions with combined answer exception", async () => {
-  const { executorModelPrompt, AUTOMATION_INSTRUCTIONS } = await import("../server/protocol.ts");
-  const prompt = executorModelPrompt([{ id: "model", label: "Model" }], "codex");
-  for (const phrase of [
-    "다른 질문과 한 번의 질문 도구 호출에 묶지 않는다",
-    "반드시 질문 도구로 이어서 묻는다",
-    "추론 정도를 함께 적었으면",
-    "처음 plan 상태",
-    "선택지가 1개뿐",
-    "추론 목록이 없을 때도 생략",
-  ])
-    assert.ok(prompt.includes(phrase));
+test("automation instructions show the remember field", async () => {
+  const { AUTOMATION_INSTRUCTIONS } = await import("../server/protocol.ts");
   assert.ok(AUTOMATION_INSTRUCTIONS.includes('"remember":["압축 뒤에도 반드시 지킬 사항"]'));
 });
 
-test("GPT mode prompt and Claude model choices describe the reverse assignment", async () => {
-  const { modeSelectPrompt, executorModelPrompt } = await import("../server/protocol.ts");
+test("GPT mode prompt describes the reverse assignment", async () => {
+  const { modeSelectPrompt } = await import("../server/protocol.ts");
   assert.match(modeSelectPrompt("codex"), /Codex 계획·검토, Claude 실행/);
-  const prompt = executorModelPrompt(
-    [
-      { id: "a", label: "A", isDefault: true },
-      { id: "b", label: "B" },
-    ],
-    "claude/b",
-  );
-  assert.ok(prompt.indexOf("claude/b") < prompt.indexOf("claude/a"));
-  assert.ok(!prompt.includes("codex/"));
 });
 
 test("a rejected block says what was wrong with it", async () => {
@@ -432,87 +320,10 @@ test("note is a valid non-driving decision and the instructions distinguish it f
   assert.match(AUTOMATION_INSTRUCTIONS, /complete\|input\|note/);
   assert.match(AUTOMATION_INSTRUCTIONS, /사용자의 답이 있어야만 진행/);
 });
-test("bundled Claude questions retain model ids, thinking validation and asynchronous waiting", async () => {
-  const { executorModelPrompt, modeSelectPrompt } = await import("../server/protocol.ts");
-  const models = [
-    {
-      id: "model",
-      label: "Model",
-      thinkingOptions: ["low", "medium", "high", "max"].map((id) => ({ id, label: id })),
-    },
-  ];
-  const prompt = executorModelPrompt(models, "codex/model", true, true);
-  assert.doesNotMatch(prompt, /세 질문/);
-  assert.match(prompt, /\[연합개발 전용\]/);
-  assert.match(prompt, /연합개발로 정해진 직후, 조사를 시작하기 전에 질문 도구를 한 번만 호출/);
-  assert.match(prompt, /모델·추론 두 질문을 한 번의 호출/);
-  assert.match(prompt, /진행 방식이 일반개발이면 모델·추론을 묻지 않는다/);
-  assert.match(
-    prompt,
-    /일반개발로 진행하다가 연합개발로 바뀐 경우에도 연합개발로 정해진 직후에 묻는다/,
-  );
-  assert.match(prompt, /추론 선택지는 다음 id를 쓴다: low, medium, high, max\./);
-  assert.match(prompt, /전체 추론 id: low, medium, high, max/);
-  assert.match(prompt, /전체 추론 id에 없으면 executorThinking을 생략/);
-  assert.match(prompt, /호출 반환은 사용자 답변이 아니다/);
-  assert.match(prompt, /처음 plan.*executorModel.*executorThinking/);
+test("mode prompt keeps the mode question apart from model questions", async () => {
+  const { modeSelectPrompt } = await import("../server/protocol.ts");
   assert.match(modeSelectPrompt("claude"), /진행 방식 질문은 모델·추론 질문과 묶지 않는다/);
   assert.doesNotMatch(modeSelectPrompt("claude"), /세 질문/);
-  assert.match(executorModelPrompt(models, "claude/model"), /묶지 않는다/);
-  assert.doesNotMatch(executorModelPrompt(models, "codex/model", false, true), /연합개발/);
-});
-
-test("bundled thinking ranks model support then orders low through xhigh", async () => {
-  const { executorModelPrompt } = await import("../server/protocol.ts");
-  const model = (id, ids) => ({
-    id,
-    label: id,
-    thinkingOptions: ids.map((optionId) => ({ id: optionId, label: optionId })),
-  });
-  const full = ["low", "medium", "high", "xhigh", "max", "ultra"];
-  const models = [
-    model("6.1-sol", ["xhigh"]),
-    model("astra", full),
-    model("sol", full),
-    model("luna", full.slice(0, 5)),
-  ];
-  const prompt = executorModelPrompt(models, "codex/6.1-sol", false, true);
-  const line = prompt.split("\n").find((text) => text.startsWith("추론 선택지는"));
-  assert.equal(
-    line,
-    "추론 선택지는 다음 id를 쓴다: low, medium, high, xhigh. 그 외는 직접 입력한다.",
-  );
-  assert.doesNotMatch(line, /기본값/);
-  assert.match(prompt, /직접 입력으로 '기본값' 또는 '모델 기본값'/);
-  const separate = executorModelPrompt([models[1]], "codex/astra");
-  assert.match(
-    separate,
-    /추론 선택지: low \(low\), medium \(medium\), high \(high\), xhigh \(xhigh\)/,
-  );
-});
-
-test("bundled thinking keeps short lists and ignores models beyond four", async () => {
-  const { executorModelPrompt } = await import("../server/protocol.ts");
-  const model = (id, ids) => ({
-    id,
-    label: id,
-    thinkingOptions: ids.map((optionId) => ({ id: optionId, label: optionId })),
-  });
-  for (const ids of [[], ["high"], ["low", "high"], ["low", "medium", "high", "xhigh"]]) {
-    const prompt = executorModelPrompt([model("one", ids)], "codex/one", false, true);
-    assert.ok(prompt.includes(`추론 선택지는 다음 id를 쓴다: ${ids.join(", ") || "없음"}.`));
-  }
-  const models = [
-    model("one", ["b"]),
-    model("two", ["a", "b", "c", "d", "e"]),
-    model("three", ["a", "b", "c", "d", "e"]),
-    model("four", ["a", "b", "c", "d"]),
-    model("ignored", ["e"]),
-  ];
-  assert.match(
-    executorModelPrompt(models, "codex/one", false, true),
-    /추론 선택지는 다음 id를 쓴다: a, b, c, d\./,
-  );
 });
 
 test("push approval routes pushes through the approved plugin push, never the agent shell", () => {
