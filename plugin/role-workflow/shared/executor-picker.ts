@@ -35,7 +35,7 @@ export const executorPickerCardSchema = z.object({ workflowId: z.string() }).str
 
 const LIMIT_REASON = "검증 횟수 소진 — '검증 통과 없이 구현' 또는 '검증 1회 더'";
 /** Review stages after which the card no longer asks whether and by whom to review: the review already ran or runs. */
-const REVIEW_LOCKED = ["reviewing", "revising", "passed", "limit", "unverified_approved", "done"];
+export const REVIEW_LOCKED = ["reviewing", "revising", "passed", "limit", "unverified_approved", "done"];
 
 /**
  * The server's one judgement for '검증 통과 시 구현 시작' (contract 7 and later): what only the system can settle before
@@ -73,9 +73,14 @@ export function startChooses(input: {
   return choose;
 }
 
+/** Whether the task still waits for its first plan: the server's `firstPlan` when given, else contract 6 and later. */
+export function firstPlanGated(firstPlan: boolean | undefined, contract: number): boolean {
+  return firstPlan ?? contract >= 6;
+}
+
 /** Why the plain executor button (contracts before 7, or re-picking a stranded executor) cannot be pressed. */
 export function pickerBlockers(input: { contract: number; firstPlan?: boolean; approvalHash: string | null; model: string; thinking: string | null }) {
-  const gated = input.firstPlan ?? input.contract >= 6;
+  const gated = firstPlanGated(input.firstPlan, input.contract);
   const wait = gated && input.approvalHash === null ? ["계획이 아직 나오지 않음"] : [];
   const choose = !input.model ? ["구현 모델"] : input.thinking === null ? ["구현 추론 수준"] : [];
   return { choose, wait };

@@ -1,6 +1,7 @@
 import type { z } from "zod";
 import type { workflowViewSchema } from "./contracts";
 import { capabilities } from "./capabilities";
+import { findWorkflowByAgent } from "./workflow-lookup";
 
 type ChatWorkflow = Pick<
   z.infer<typeof workflowViewSchema>,
@@ -13,10 +14,7 @@ export function chatControl(
   action: "pause" | "resume",
   args: string,
 ) {
-  const matches = workflows.filter(
-    (workflow) => workflow.planAgentId === agentId || workflow.executeAgentId === agentId,
-  );
-  const workflow = matches.find((match) => match.status !== "completed") ?? matches[0];
+  const workflow = findWorkflowByAgent(workflows, agentId);
   if (!workflow) throw new Error("이 대화는 자동 작업에 연결되어 있지 않습니다.");
   if (action === "resume" && workflow.status === "active")
     throw new Error("이미 진행 중인 작업입니다.");
@@ -42,10 +40,7 @@ export function chatFederate(
   agentStatus: "initializing" | "idle" | "running" | "error" | "closed",
   args: string,
 ): FederateAction {
-  const matches = workflows.filter(
-    (workflow) => workflow.planAgentId === agentId || workflow.executeAgentId === agentId,
-  );
-  const workflow = matches.find((match) => match.status !== "completed") ?? matches[0];
+  const workflow = findWorkflowByAgent(workflows, agentId);
   if (!workflow) throw new Error("이 대화는 자동 작업에 연결되어 있지 않습니다.");
   if (workflow.mode === "federated")
     return { kind: "control", input: chatControl([workflow], agentId, "resume", args) };

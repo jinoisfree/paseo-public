@@ -6,7 +6,7 @@ import { useRpc, type PluginHostProps, type PluginTimelineItemProps } from "@get
 import type { z } from "zod";
 import { models, selectExecutor, cancelImplementationReservation, control, status, reviewOptions, selectPlanReview, type ExecutorModel } from "../shared/contracts";
 import { DEFAULT_REVIEW_ROUNDS, reviewProgress, type PlanReview, type ReviewSelection } from "../shared/plan-review";
-import { type executorPickerCardSchema, picksExecutor, pickerBlockers, pickerFocus, startChooses, type FocusTarget, pickerDefaultThinking, pickerThinking, BLINK_MS } from "../shared/executor-picker";
+import { type executorPickerCardSchema, REVIEW_LOCKED, firstPlanGated, picksExecutor, pickerBlockers, pickerFocus, startChooses, type FocusTarget, pickerDefaultThinking, pickerThinking, BLINK_MS } from "../shared/executor-picker";
 import type { SubagentChoice, subagentPlanSchema } from "../shared/subagent-plan";
 import type { WorkflowProvider } from "../shared/assignment";
 
@@ -31,8 +31,6 @@ type Workflow = Parameters<typeof picksExecutor>[0] & {
   detail?: string;
 };
 const PROVIDERS: [WorkflowProvider, string][] = [["codex", "Codex"], ["claude", "Claude Code"]];
-/** Review stages after which whether and by whom to review is no longer a choice on the card. */
-const REVIEW_LOCKED = ["reviewing", "revising", "passed", "limit", "unverified_approved", "done"];
 
 type Emphasis = (target: FocusTarget | undefined, selected: boolean, disabled: boolean) => { testID?: string; style?: { borderWidth: number; borderColor: string } };
 
@@ -134,7 +132,7 @@ function SinglePicker({ workflow, theme, onChanged, placementDefault = "ask" }: 
   const s = workflow.selection;
   // Capture what is displayed. Polling must not silently approve a newer hold.
   const [approval] = useState(workflow.heldApproval);
-  const gated = workflow.firstPlan ?? (workflow.contract ?? 1) >= 6;
+  const gated = firstPlanGated(workflow.firstPlan, workflow.contract ?? 1);
   const startCard = (workflow.contract ?? 1) >= 7 && gated;
   const review = workflow.planReview;
   const reviewLocked = REVIEW_LOCKED.includes(review?.stage ?? "");
@@ -350,7 +348,7 @@ function LivePicker({ find, theme, decision }: { find: (rows: Workflow[]) => Wor
   }, [find, read]);
   useEffect(() => { load(); const timer = setInterval(load, 3000); return () => clearInterval(timer); }, [load]);
   if (!workflow) return null;
-  if (decision && (workflow.firstPlan ?? (workflow.contract ?? 1) >= 6) && (!workflow.heldApproval || decisionHash(decision) !== workflow.heldApproval.decisionHash))
+  if (decision && firstPlanGated(workflow.firstPlan, workflow.contract ?? 1) && (!workflow.heldApproval || decisionHash(decision) !== workflow.heldApproval.decisionHash))
     return <Text style={{color: theme.colors.foregroundMuted}}>이전 계획입니다. 현재 계획을 확인하세요.</Text>;
   return <ExecutorPicker key={`${workflow.id}:${workflow.heldApproval?.id ?? 0}`} {...{workflow, theme}} onChanged={load} placementDefault={placementDefault} />;
 }

@@ -1,12 +1,10 @@
 import type { RpcOutput } from "@getpaseo/plugin";
 import type { control, status } from "./contracts";
+import { findWorkflowByAgent } from "./workflow-lookup";
 
 type Workflow = RpcOutput<typeof status>["workflows"][number];
 export function resumePill(workflows: readonly Workflow[], agentId: string) {
-  const matches = workflows.filter(
-    (w) => w.planAgentId === agentId || w.executeAgentId === agentId,
-  );
-  const w = matches.find((candidate) => candidate.status !== "completed") ?? matches[0];
+  const w = findWorkflowByAgent(workflows, agentId);
   // A retired (read-only) task refuses every control, so it offers no resume.
   if (!w || w.retired || w.mode !== "federated" || !["paused", "needs_input", "error"].includes(w.status))
     return null;
