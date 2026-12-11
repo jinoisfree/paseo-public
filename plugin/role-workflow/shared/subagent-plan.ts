@@ -10,8 +10,10 @@ import { z } from "zod";
 export const MIN_BRANCHES = 1;
 export const MAX_BRANCHES = 6;
 export const MAX_RUN_REPAIRS = 3;
+/** A branch ID is one upper-case letter followed by upper-case letters or digits, this many characters at most. */
+export const MAX_BRANCH_ID_LENGTH = 8;
 
-export const branchIdSchema = z.string().regex(/^[A-Z][A-Z0-9]{0,7}$/);
+export const branchIdSchema = z.string().regex(new RegExp(`^[A-Z][A-Z0-9]{0,${MAX_BRANCH_ID_LENGTH - 1}}$`));
 const relativePathMessage = "저장소 기준 상대 경로가 필요합니다";
 function isRelativePath(file: string) {
   return file.split("/").every(part => part !== "" && part !== "." && part !== "..");
