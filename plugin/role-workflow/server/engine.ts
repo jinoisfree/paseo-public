@@ -333,7 +333,7 @@ const workflowSchema = z.object({
       eventKey: z.string(), deliveryId: z.string(), agentId: z.string(),
       ending: z.object({ turnId: z.string(), outcome: z.enum(["completed", "failed", "canceled"]) }).optional(),
       failure: z.object({ turnId: z.string(), receiptId: z.string(), quotaRetryAt: z.number().optional() }).optional(),
-      stopped: z.boolean().optional(), retryId: z.string().optional(),
+      stopped: z.boolean().optional(), retryId: z.string().optional(), explicitChecked: z.boolean().optional(),
     }).optional(),
   }).nullable().optional(),
   recoveryDiagnostics: recoveryDiagnosticsSchema.optional(),
@@ -862,6 +862,7 @@ export class WorkflowEngine {
     port: () => this.port,
     readOriginal: (query) => this.port.readDeliveryTurn?.(query) ?? Promise.resolve({ kind: "waiting", reason: "completion-unproven" }),
     readLatest: (agentId) => this.port.history(agentId),
+    checkpoint: () => this.save(),
     protectedDelivery: (w) => retiredParallel(w) || this.planReviewGate.followUpActive(w) ||
       this.resultDeliveries.has(w.id) || w.status === "active" && !!this.pendingResultDelivery(w) && w.pending?.stage !== "queued",
     now: () => this.now(),
@@ -3761,7 +3762,9 @@ export class WorkflowEngine {
       const w = (await this.db()).workflows.find(row => row.id === id && row.plan?.id === agentId);
       if (this.stopped || !w || retiredParallel(w)) return { ok: false, detail: "현재 계획 담당의 작업 문맥을 확인하지 못했습니다." };
       if (!this.recovery.candidate(w)) return { ok: false, detail: "대조할 미결 일반 전달이 없습니다." };
-      await this.reconcileDelivery(w, "request");
+      const outcome = await this.reconcileDelivery(w, "request", true);
+      if (outcome?.kind === "decision" && outcome.reason === "explicit-check-used")
+        return { ok: false, detail: "이 전달 사건에 대한 명시적 대조를 이미 사용했습니다." };
       return { ok: true, detail: w.detail };
     });
   }
@@ -3788,7 +3791,7 @@ export class WorkflowEngine {
     await this.prepareResume(w, automatic);
     if (w.status !== "active") { await this.save(); return w.status; }
     const recovery = w.quotaPause ?? w.transientPause;
-    if (automatic && recovery) w.recoveryCheck = null;
+    if (automatic && recovery && !recovery.followUp) w.recoveryCheck = null;
     if (automatic && recovery && !recovery.followUp && !w.pending && !w.inbox && !w.asker && !w.held) {
       this.queue(w, recovery.role, recovery.prompt ?? CONTINUE, recovery.phase, recovery.instruction);
       w.pending!.retry = true;
@@ -4011,6 +4014,13 @@ export class WorkflowEngine {
       if (w.generalState.transfer?.stage === "queued") await this.generalMode.applyGeneralChoice(w);
       await this.generalMode.deliverGeneral(w);
     }
+    const followUp = w.followUp;
+    if (w.status === "active" && (w.quotaPause?.followUp || w.transientPause?.followUp) &&
+        followUp?.pending?.stage === "queued" && followUp.pending.purpose === "review" &&
+        followUp.reviewAttempt?.deliveryId === followUp.pending.id && followUp.reviewAttempt.retryOf) {
+      // Resume can stop after its active checkpoint and before this staged ID reaches the sender.
+      w.status = "paused";
+    }
     const recoveryItem = this.recovery.candidate(w);
     const reserved = !!(w.quotaPause || w.transientPause);
     if (recoveryItem && reserved) {
@@ -4039,20 +4049,22 @@ export class WorkflowEngine {
     return w.status === "active" && (automates(w) || (capabilities(w).standalone && !!(w.pending || w.inbox)));
   }
 
-  private async reconcileDelivery(w: Workflow, trigger: RecoveryTrigger) {
+  private async reconcileDelivery(w: Workflow, trigger: RecoveryTrigger, explicit = false) {
     const item = this.recovery.candidate(w);
     if (!item) return;
-    const outcome = await this.recovery.reconcile(w, trigger);
+    const outcome = await this.recovery.reconcile(w, trigger, explicit);
+    if (outcome.kind === "decision" && outcome.reason === "explicit-check-used") return outcome;
     if (outcome.kind === "decision" || outcome.kind === "wait") {
-      if (w.quotaPause || w.transientPause || outcome.kind === "wait" && !w.recoveryCheck?.delivery) return;
+      if (w.quotaPause || w.transientPause || outcome.kind === "wait" && !w.recoveryCheck?.delivery) return outcome;
       const next = outcome.kind === "wait" && outcome.nextCheckAt !== null
         ? ` · 다음 확인 ${new Date(outcome.nextCheckAt).toISOString()}` : " · 담당 대화의 전달 내역을 확인하세요.";
       const detail = `일반 전달 원본 확인 대기 (${outcome.reason})${next}`;
       if (w.detail !== detail) this.touch(w, detail);
       await this.save();
-      return;
+      return outcome;
     }
     await this.applyRecovery(w, item, outcome);
+    return outcome;
   }
 
   private async applyRecovery(w: Workflow, item: NonNullable<ReturnType<Recovery["candidate"]>>,
@@ -4134,9 +4146,9 @@ export class WorkflowEngine {
   private async followUpBeforeRetry(w: Workflow) {
     const protectedReview = this.port.readDeliveryTurn && w.followUp?.pending?.purpose === "review";
     const pending = w.followUp?.pending, attempt = w.followUp?.reviewAttempt;
-    if (protectedReview && pending?.stage === "queued" && attempt?.deliveryId === pending.id && attempt.retryOf) return true;
     if (protectedReview && w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기") &&
         (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > this.now())) return false;
+    if (protectedReview && pending?.stage === "queued" && attempt?.deliveryId === pending.id && attempt.retryOf) return true;
     const observed = await this.planReviewGate.followUpRecoverReview(w, true);
     if (observed.kind === "handled") await this.planReviewGate.followUpStep(w);
     if (observed.kind === "retry") this.planReviewGate.followUpRetryReviewDelivery(w);
@@ -4156,7 +4168,8 @@ export class WorkflowEngine {
       await this.recover(w);
       await this.advance(w);
       this.tickFailures.delete(w.id);
-      if (w.recoveryCheck && w.recoveryCheck.nextCheckAt <= this.now()) w.recoveryCheck = null;
+      if (w.recoveryCheck && w.recoveryCheck.nextCheckAt <= this.now() &&
+          !w.recoveryCheck.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
     } catch (error) {
       // A single failed daemon read is retried; a failure that persists stops the flow.
       const failures = (this.tickFailures.get(w.id) ?? 0) + 1;
@@ -4953,7 +4966,7 @@ export class WorkflowEngine {
     }
     if (pending.role === "execute" && !(await this.clearToExecute(w, pending))) return;
     if (standalone && await this.busyWriter(w)) return;
-    if (quotaRetry?.failedTurnId) {
+    if (quotaRetry?.failedTurnId && !reviewRetry) {
       const history = await this.port.history(member.id);
       if (!history.turnId) throw new Error("한도에 걸린 턴의 최신 이력을 확인하지 못했습니다.");
       if (history.turnId !== quotaRetry.failedTurnId) {
@@ -4979,9 +4992,15 @@ export class WorkflowEngine {
     if (reviewRetry) {
       const latest = await this.port.history(member.id).catch(() => null);
       if (latest?.turnId !== reviewRetry.turnId || !latest.messageIds.includes(reviewRetry.receiptId ?? reviewRetry.deliveryId)) {
-        this.deferFollowUpReview(w, "later-turn");
+        if (recovery?.followUp) {
+          // The channel still owns this staged ID. Keep its existing reservation in
+          // charge until a due preflight proves the previous turn is still the last one.
+          w.status = "paused";
+        }
+        this.deferFollowUpReview(w, latest?.turnId ? "later-turn" : "completion-unproven");
         return;
       }
+      if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
     }
     pending.rememberedThrough = w.memorySequence;
     if (!standalone && !pendingCharged(pending)) w.turns++;

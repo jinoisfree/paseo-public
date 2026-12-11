@@ -7722,3 +7722,87 @@ test("a late completed hook consumes proven general receipt after automatic hist
   assert.equal((await stored(f)).processed.filter(key => key === exact.history.key).length, 1);
   assert.equal(f.sent.length, 1);
 });
+
+for (const interruptedRead of ["original", "latest"]) {
+  test(`ordinary ${interruptedRead} read persists its consumed slot before entering the provider`, async t => {
+    let now = Date.UTC(2026, 9, 14);
+    const f = await fixture(t, undefined, "federated", true, "claude", null, () => now);
+    const w = (await f.engine.db()).workflows[0];
+    const receipt = recoverySeed(w, `crash-${interruptedRead}`);
+    const failed = originalRecoveryTurn(receipt, "failed", "original-failure", "");
+    let originals = 0, latest = 0, atInterruption;
+    f.port.readDeliveryTurn = async () => {
+      originals++;
+      if (interruptedRead === "latest") return failed;
+      atInterruption = await readFile(f.file, "utf8");
+      return { kind: "waiting", reason: "completion-unproven" };
+    };
+    f.port.history = async () => {
+      latest++;
+      atInterruption = await readFile(f.file, "utf8");
+      return { text: "", key: "", failed: null, messageIds: [] };
+    };
+    await f.engine.tick();
+    if (interruptedRead === "latest") {
+      now += 60_000;
+      await f.engine.tick();
+    }
+    const checkpoint = JSON.parse(atInterruption).workflows[0].recoveryCheck;
+    assert.equal(checkpoint.attempts, interruptedRead === "original" ? 1 : 2);
+    assert.ok(checkpoint.nextCheckAt > now);
+    assert.equal(checkpoint.delivery.deliveryId, receipt);
+    assert.equal(checkpoint.delivery.failure?.turnId, interruptedRead === "latest" ? failed.turnId : undefined);
+    await f.engine.close();
+    await writeFile(f.file, atInterruption);
+    const restored = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
+    t.after(() => restored.close());
+    const before = [originals, latest];
+    for (let i = 0; i < 8; i++) await restored.tick();
+    assert.deepEqual([originals, latest], before);
+    now = checkpoint.nextCheckAt;
+    await restored.tick();
+    assert.deepEqual([originals, latest], interruptedRead === "original" ? [2, 0] : [1, 2]);
+    assert.equal(f.sent.length, 0);
+  });
+}
+
+for (const outcome of ["completed", "failed"]) {
+  test(`the authenticated planner gets one exact read after exhaustion, with a ${outcome} turn`, async t => {
+    let now = Date.UTC(2026, 9, 14);
+    const f = await fixture(t, undefined, "federated", true, "claude", null, () => now);
+    const w = (await f.engine.db()).workflows[0];
+    const receipt = recoverySeed(w, `explicit-${outcome}`);
+    let reads = 0, atRead;
+    const proof = originalRecoveryTurn(receipt, outcome);
+    f.port.readDeliveryTurn = async () => {
+      reads++;
+      if (reads <= 6) return { kind: "waiting", reason: "completion-unproven" };
+      atRead = (await stored(f)).recoveryCheck;
+      return proof;
+    };
+    for (let i = 0; i < 7; i++) { now += 24 * 60 * 60_000; await f.engine.tick(); }
+    await f.engine.ended("planner", "unproven", "내용", null, "", false, "재개");
+    assert.equal((await f.engine.requestRecovery(f.id, "unrelated-planner")).ok, false);
+    assert.equal(reads, 6);
+    assert.equal((await f.engine.requestRecovery(f.id, "planner")).ok, true);
+    assert.equal(reads, 7);
+    assert.equal(atRead.attempts, 6);
+    assert.equal(atRead.delivery.explicitChecked, true);
+    assert.equal(f.sent.length, 0);
+    if (outcome === "completed") assert.equal((await stored(f)).inbox.key, proof.history.key);
+    await f.engine.close();
+    const restored = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
+    t.after(() => restored.close());
+    assert.equal((await restored.requestRecovery(f.id, "planner")).ok, false);
+    for (let i = 0; i < 3; i++) { now += 24 * 60 * 60_000; await restored.tick(); }
+    assert.equal(reads, 7);
+    if (outcome === "completed") {
+      assert.equal(f.sent.length, 1);
+      assert.equal((await stored(f)).processed.filter(key => key === proof.history.key).length, 1);
+    } else {
+      assert.equal(f.sent.length, 0);
+      assert.equal((await stored(f)).recoveryCheck.attempts, 6);
+      assert.equal((await restored.list()).workflows[0].recoveryDiagnostics.current.reason, "explicit-failure-confirmed");
+    }
+  });
+}

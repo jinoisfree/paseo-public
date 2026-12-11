@@ -782,15 +782,20 @@ export class FollowUpReview {
       return { ok: false, detail: `사용량 한도 대기 중입니다. ${new Date(quota.retryAt).toISOString()} 이후 다시 확인하세요.` };
     const review = this.host.readDeliveryTurn && this.currentReview(w);
     if (review) {
-      const result = await this.recoverReview(w, true);
-      if (result.kind === "handled") return { ok: true, detail: w.detail };
-      if (result.kind !== "retry") {
-        if (result.kind === "waiting" && result.reason !== "running") this.host.deferReview?.(w, result.reason);
-        return { ok: false, detail: result.kind === "waiting" && result.reason === "running"
-          ? "검증 담당이 응답 중입니다. 같은 요청의 완료를 기다립니다."
-          : "검증 요청의 응답을 확인하지 못했습니다. 대화의 전달 내역을 확인한 뒤 재시도하세요." };
+      const staged = review.pending.stage === "queued" && f.reviewAttempt?.deliveryId === review.pending.id && f.reviewAttempt.retryOf;
+      if (staged) {
+        if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
+      } else {
+        const result = await this.recoverReview(w, true);
+        if (result.kind === "handled") return { ok: true, detail: w.detail };
+        if (result.kind !== "retry") {
+          if (result.kind === "waiting" && result.reason !== "running") this.host.deferReview?.(w, result.reason);
+          return { ok: false, detail: result.kind === "waiting" && result.reason === "running"
+            ? "검증 담당이 응답 중입니다. 같은 요청의 완료를 기다립니다."
+            : "검증 요청의 응답을 확인하지 못했습니다. 대화의 전달 내역을 확인한 뒤 재시도하세요." };
+        }
+        if (!this.retryReviewDelivery(w, result)) return { ok: false, detail: "현재 검토 시도를 다시 확인하세요." };
       }
-      if (!this.retryReviewDelivery(w, result)) return { ok: false, detail: "현재 검토 시도를 다시 확인하세요." };
     }
     this.clearRecovery(w, review ? review.pending : undefined);
     f.asked = { format: false, resubmit: false };

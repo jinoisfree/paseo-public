@@ -437,3 +437,77 @@ for (const reason of ['a later manual turn', 'a lost attempt mapping']) {
     assert.equal(received(f, reviewer).length, before);
   });
 }
+
+for (const [field, failure] of [['quotaPause', quota('reviewer')], ['transientPause', transient]]) {
+  test(`staged retry remains with ${field} across one unavailable latest-turn read, then sends the same staged ID`, async t => {
+    const x = await failedReviewReceipt(t, failure), { f, reviewer, pending } = x;
+    x.advance(24 * HOUR);
+    const w = await f.live();
+    assert.equal(await f.engine.followUpBeforeRetry(w), true);
+    const staged = w.followUp.pending.id, modelAttempts = w[field].attempts;
+    assert.notEqual(staged, pending.id);
+    // Quota resumes just far enough to persist active before the process stops.
+    if (field === 'quotaPause') w.status = 'active';
+    await f.engine.save();
+
+    f.agents.get(reviewer).status = 'idle';
+    const history = f.port.history;
+    let latestReads = 0;
+    f.port.history = async id => {
+      if (id !== reviewer) return history(id);
+      if (++latestReads === 1) throw new Error('temporarily unavailable');
+      return history(id);
+    };
+    await f.restart();
+    const sent = received(f, reviewer).length;
+    await f.engine.tick();
+    const waiting = await f.live();
+    assert.equal(waiting.status, 'paused');
+    assert.equal(waiting[field].attempts, modelAttempts);
+    assert.equal(waiting.followUp.pending.id, staged);
+    assert.equal(waiting.followUp.pending.stage, 'queued');
+    assert.equal(waiting.recoveryCheck.attempts, 1);
+    assert.match(waiting.detail, /completion-unproven/);
+    assert.equal(received(f, reviewer).length, sent);
+
+    x.advance(59_999);
+    await f.engine.tick();
+    assert.equal(latestReads, 1);
+    x.advance(1);
+    await f.engine.tick();
+    assert.equal(latestReads, 2);
+    assert.deepEqual(received(f, reviewer).slice(sent).map(row => row.messageId), [staged]);
+    assert.equal((await x.follow()).round, 1);
+  });
+}
+
+test('an attributable latest different turn leaves a staged review waiting after five checks across restart', async t => {
+  const x = await failedReviewReceipt(t, transient), { f, reviewer, failure } = x;
+  x.advance(24 * HOUR);
+  const w = await f.live();
+  assert.equal(await f.engine.followUpBeforeRetry(w), true);
+  const staged = w.followUp.pending.id, sent = received(f, reviewer).length;
+  await f.engine.save();
+  const history = f.port.history;
+  let latestReads = 0;
+  f.port.history = async id => {
+    if (id !== reviewer) return history(id);
+    latestReads++;
+    return { ...failure.history, turnId: 'later-different-turn' };
+  };
+  await f.restart();
+  for (let i = 0; i < 8; i++) { await f.engine.tick(); x.advance(24 * HOUR); }
+  const waiting = await f.live();
+  assert.equal(waiting.status, 'needs_input');
+  assert.equal(waiting.asker, 'reviewer');
+  assert.equal(waiting.recoveryCheck.attempts, 5);
+  assert.match(waiting.detail, /later-turn/);
+  assert.equal(waiting.followUp.pending.id, staged);
+  assert.equal(waiting.followUp.pending.stage, 'queued');
+  assert.equal(waiting.followUp.verdict, null);
+  assert.equal(latestReads, 5);
+  assert.equal(received(f, reviewer).length, sent);
+  await f.restart(); await f.engine.tick();
+  assert.equal(latestReads, 5);
+  assert.equal(received(f, reviewer).length, sent);
+});

@@ -771,6 +771,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
             <>
               <Text style={s.text}>방치 {recoveryEvents.filter(event => !event.closed && event.unattended).length}건 · 중복 실행 {recoveryEvents.filter(event => event.duplicate).length}건 · 수동 재전달 {recoveryEvents.filter(event => event.manuallyRedelivered).length}건</Text>
               <Text style={s.muted}>귀속 미확인 {recoveryEvents.filter(event => !event.closed && unconfirmedRecovery.has(event.reason)).length}건 · 평균 수신 시간 {averageRecovery ? `${averageRecovery} (${receivedEvents.length}건)` : "미측정"}</Text>
+              <Text style={s.muted}>중복 실행과 수동 재전달은 수신과 출처를 확인한 사건만 집계합니다.</Text>
             </>
           )}
         </View>
