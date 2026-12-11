@@ -1,4 +1,5 @@
 import { unknownData } from "./data-records";
+import { answeredQuestions } from "./question-answers";
 import { GENERAL_QUESTIONS, LEGACY_GENERAL_QUESTIONS, type GeneralAgent } from "../shared/general-agent";
 import type { PaseoAgentConfig } from "@getpaseo/client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
@@ -42,20 +43,7 @@ export function asyncGeneralAnswers(
   items: readonly AgentTimelineItem[],
 ): Partial<Record<GeneralQuestion, string>> {
   const result: Partial<Record<GeneralQuestion, string>> = {};
-  for (const [i, item] of items.entries()) {
-    if (
-      item.type !== "tool_call" ||
-      item.name !== "request_user_input_async" ||
-      item.status !== "completed" ||
-      item.error !== null ||
-      item.detail.type !== "plain_text" ||
-      !item.detail.text
-    )
-      continue;
-    const detail = item.detail.text;
-    const next = items.slice(i + 1).find((row) => row.type === "user_message");
-    if (next?.type !== "user_message" || next.text !== "Answers to your questions:\n\n" + detail)
-      continue;
+  for (const { body: detail } of answeredQuestions(items, ["request_user_input_async"])) {
     for (const [name, q] of Object.entries(GENERAL_QUESTIONS)) {
       for (const variant of [q, LEGACY_GENERAL_QUESTIONS[name as GeneralQuestion]]) {
         const entry = detail.split("\n\n").find((part) => part.startsWith(variant.question + "\n"));

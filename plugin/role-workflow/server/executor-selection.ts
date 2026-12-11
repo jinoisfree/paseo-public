@@ -2,6 +2,7 @@ import { normalizeModeLabel } from "../shared/mode-request";
 import { unknownData } from "./data-records";
 import { EXECUTOR_QUESTIONS, type ExecutorSelection, type SelectionField, type SelectionStage } from "../shared/executor-selection";
 import type { ExecutorModel } from "./protocol";
+import { answeredQuestions } from "./question-answers";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 
 const stages = Object.keys(EXECUTOR_QUESTIONS) as SelectionStage[];
@@ -35,15 +36,11 @@ export function selectionAnswers(input: unknown, fields: SelectionField[]): Part
     return values.length && values.every(x => typeof x === "string" && x === values[0]) ? [[field.stage, values[0]]] : [];
   }));
 }
+const QUESTION_TOOLS = ["request_user_input_async", "request_user_input"];
 /** Only exact completed question/answer pairs count; a returned tool call is not an answer. */
 export function timelineSelections(items: readonly AgentTimelineItem[]) {
-  return items.flatMap((item, index) => {
-    if (item.type !== "tool_call" || !["request_user_input_async", "request_user_input"].includes(item.name) ||
-        item.status !== "completed" || item.error !== null || item.detail.type !== "plain_text") return [];
-    const detail = item.detail.text ?? "";
-    const answer = items.slice(index + 1).find(row => row.type === "user_message");
-    if (answer?.type !== "user_message" || answer.text !== "Answers to your questions:\n\n" + detail) return [];
-    const blocks = detail.split("\n\n");
+  return answeredQuestions(items, QUESTION_TOOLS).flatMap(({ callId, body }) => {
+    const blocks = body.split("\n\n");
     const fields: SelectionField[] = [];
     const values: Partial<Record<SelectionStage, string>> = {};
     for (const block of blocks) {
@@ -52,18 +49,13 @@ export function timelineSelections(items: readonly AgentTimelineItem[]) {
       fields.push({stage, keys:[EXECUTOR_QUESTIONS[stage].question]});
       values[stage] = block.slice(EXECUTOR_QUESTIONS[stage].question.length + 1).trim();
     }
-    return fields.length ? [{id:item.callId, fields, values}] : [];
+    return fields.length ? [{id:callId, fields, values}] : [];
   });
 }
 export function timelineMode(items: readonly AgentTimelineItem[], normalize = true): "general" | "federated" | null {
-  for (const [index, item] of items.entries()) {
-    if (item.type !== "tool_call" || !["request_user_input_async", "request_user_input"].includes(item.name) ||
-        item.status !== "completed" || item.error !== null || item.detail.type !== "plain_text") continue;
-    const detail = item.detail.text ?? "";
-    if (!detail.startsWith("진행 방식을 선택하세요\n")) continue;
-    const next = items.slice(index + 1).find(row => row.type === "user_message");
-    if (next?.type !== "user_message" || next.text !== "Answers to your questions:\n\n" + detail) continue;
-    const answer = detail.slice("진행 방식을 선택하세요\n".length);
+  for (const { body } of answeredQuestions(items, QUESTION_TOOLS)) {
+    if (!body.startsWith("진행 방식을 선택하세요\n")) continue;
+    const answer = body.slice("진행 방식을 선택하세요\n".length);
     const value = normalize ? normalizeModeLabel(answer) : answer.trim();
     if (value === "일반개발") return "general";
     if (value === "연합개발") return "federated";
@@ -72,28 +64,16 @@ export function timelineMode(items: readonly AgentTimelineItem[], normalize = tr
 }
 /** A completed question must have a matching user answer in the same timeline. */
 export function timelinePlanningChoice(items: readonly AgentTimelineItem[]) {
-  for (const [index, item] of items.entries()) {
-    if (item.type !== "tool_call" || !["request_user_input_async", "request_user_input"].includes(item.name) ||
-        item.status !== "completed" || item.error !== null || item.detail.type !== "plain_text") continue;
-    const detail = item.detail.text ?? "";
-    const match = /^진행 방식을 선택하세요\n([^\n]+)(?:\n+계획 검증을 켤까요\?\n(켜기|끄기))?$/.exec(detail);
-    if (!match) continue;
-    const next = items.slice(index + 1).find(row => row.type === "user_message");
-    if (next?.type === "user_message" && next.text === "Answers to your questions:\n\n" + detail)
-      return { label: normalizeModeLabel(match[1]), review: match[2] ? match[2] === "켜기" : undefined };
+  for (const { body } of answeredQuestions(items, QUESTION_TOOLS)) {
+    const match = /^진행 방식을 선택하세요\n([^\n]+)(?:\n+계획 검증을 켤까요\?\n(켜기|끄기))?$/.exec(body);
+    if (match) return { label: normalizeModeLabel(match[1]), review: match[2] ? match[2] === "켜기" : undefined };
   }
   return null;
 }
 export function timelineBrainstorm(items: readonly AgentTimelineItem[]): boolean {
-  for (const [index, item] of items.entries()) {
-    if (item.type !== "tool_call" || !["request_user_input_async", "request_user_input"].includes(item.name) ||
-        item.status !== "completed" || item.error !== null || item.detail.type !== "plain_text") continue;
-    const detail = item.detail.text ?? "";
-    if (!detail.startsWith("진행 방식을 선택하세요\n")) continue;
-    const next = items.slice(index + 1).find(row => row.type === "user_message");
-    if (next?.type !== "user_message" || next.text !== "Answers to your questions:\n\n" + detail) continue;
-    const value = normalizeModeLabel(detail.slice("진행 방식을 선택하세요\n".length));
-    if (value === "브레인스토밍") return true;
+  for (const { body } of answeredQuestions(items, QUESTION_TOOLS)) {
+    if (!body.startsWith("진행 방식을 선택하세요\n")) continue;
+    if (normalizeModeLabel(body.slice("진행 방식을 선택하세요\n".length)) === "브레인스토밍") return true;
   }
   return false;
 }
