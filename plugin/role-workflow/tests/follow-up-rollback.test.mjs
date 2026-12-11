@@ -196,3 +196,30 @@ for (const [stage, reach] of Object.entries(ended)) {
     }
   });
 }
+
+test('REQ-17.AC-03-T2: a scope wait kept beside a running executor survives a round trip through the previous build', async t => {
+  const x = await world('general', t, { running: true }), { f } = x;
+  const reads = new Map();
+  f.port.readDeliveryTurn = async query => reads.get(query.deliveryId)?.(query) ?? { kind: 'waiting', reason: 'running' };
+  await x.unsolicited([await document(f, 'b.md', 'b-본문')], 'B 지시', 'outside');
+  const w0 = await f.live(), review = w0.followUp.pending, reviewer = w0.reviewer.id, turnId = 'scope-review-turn';
+  const text = `<paseo-workflow>${JSON.stringify({ status: 'result', summary: 'r', next: '', handoff: 'h', checks: [], planReview: verdict(review.hash, false, 'outside') })}</paseo-workflow>`;
+  const history = { key: 'scope-review-result', turnId, text, failed: null, messageIds: [review.id], messageTurns: { [review.id]: turnId } };
+  reads.set(review.id, () => ({ kind: 'settled', receiptId: review.id, turnId, outcome: 'completed', history }));
+  f.agents.get(reviewer).status = 'idle';
+  f.histories.set(reviewer, history);
+  await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+  await f.settle();
+  await x.record();
+  const w = await f.live();
+  assert.equal(w.followUp.stage, 'scope');
+  assert.equal(w.status, 'active');
+  const slots = row => ({ stage: row.followUp?.stage, main: row.pending && { id: row.pending.id, role: row.pending.role, stage: row.pending.stage },
+    channel: row.followUp?.pending ?? null });
+  const before = slots(w);
+  assert.equal(before.main.role, 'execute');
+  await f.restart(undefined, Previous);
+  await f.engine.list();
+  await f.restart();
+  assert.deepEqual(slots(await f.live()), before);
+});

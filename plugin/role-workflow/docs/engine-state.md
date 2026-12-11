@@ -82,6 +82,8 @@
 
 재전송 준비 중 요청, 명시적 재시도, `followUpBeforeRetry`, `recoverReview`의 재시도 호출은 종전대로 `reviewCanProceed`를 씁니다.
 
+**승인·한도 대기와 주 흐름.** 후속 검토가 `scope`·`limit`로 들어갈 때(`approvalWait`) 작업이 `active`이고 주 흐름 미결(`mainFlowPending`: 주 `pending`, `inbox`, 구현 결과 전달 보호)이 있으면 작업의 `status`·`asker`·`detail`을 쓰지 않고 채널 기록만 남깁니다. 진행 중인 구현과 결과 검토는 그대로 이어집니다. 후속 검토가 여전히 `scope`·`limit`이고 작업이 `active`이며 미결이 없어지면 `step`이 `needs_input`·`asker: plan`과 대기 문구를 한 번 세웁니다. 대기 카드는 `stage` 기준이라 같은 시점에 올라옵니다.
+
 호스트는 기존 후속 검토 사물함이 소유하는 판정과 인계 지시를 기록한 뒤, 작업 상태의 처리 키를 갱신합니다. 두 기록 사이에서 중단되면 저장된 이전 검토 기록과 작업 행이 일치할 때 그 지점에서 원본을 다시 확인합니다. 이전 기록은 같은 사물함에 두고 새 작업 행을 저장한 뒤 정리합니다.
 
 후속 검토의 전송이 미확정이면 기존 시도의 ID를 조회합니다. 현재 시도의 실패가 입증되고 복구 정책이 허용하면 새 전송 ID를 같은 논리 요청 및 검토 회차에 연결해 저장한 뒤 전송합니다. 기존 호스트는 같은 전송 ID의 반복을 한 건으로 접수합니다. 새 시도의 원본 판정이 확인되면 함께 저장한 다음 인계 지시를 한 번 전달합니다.
@@ -104,7 +106,7 @@
 | `transientPause` | `recordTransient` | 수동 재개, `started`(자동이 아닌 턴), 시도 5회 후, `stopTransient`, 설정 끔 |
 | 왕복·응답 한도 | `deliver`, `plan` | 수동 재개만 횟수를 0으로 되돌립니다. 자동 재개는 한도에서 멈춥니다(`retryQuota`, `transientBlock`). |
 | `held` | `overrule` | `act`(계획 담당 결정으로 복원·폐기), `complete`, `generalize` |
-| `asker` | `act`(input), `overrule`, `selectionReady`, `complete` 등 | `record`, `answered`, `beside`, `complete`, `redirect`, `retrySubagentReturn`, `returnSubagentResult`, `readPendingResult`·`coordinationTurn`(결과 전달), `approveExecutor`·`selectPlanReview`·선택 완료(`executor-choice`, `general-mode`, `plan-review`), 후속 검토 진행(`follow-up`). 남아 있으면 메시지 없는 재개를 거부 |
+| `asker` | `act`(input), `overrule`, `selectionReady`, `complete`, 후속 검토 대기(`wait`; `scope`·`limit`는 주 흐름이 비었을 때만, 바쁘면 `step`이 나중에) 등 | `record`, `answered`, `beside`, `complete`, `redirect`, `retrySubagentReturn`, `returnSubagentResult`, `readPendingResult`·`coordinationTurn`(결과 전달), `approveExecutor`·`selectPlanReview`·선택 완료(`executor-choice`, `general-mode`, `plan-review`), 후속 검토 진행(`follow-up`). 남아 있으면 메시지 없는 재개를 거부 |
 | `planIssue` | `beside`(보존 중 새 plan 응답이 오면 최신 응답으로 바꾸고 이전 응답은 처리됨으로 표시) | `answered`, `prepareResume`(아래) |
 
 **보존한 계획 응답(`planIssue`)의 화면 재개.** 이력 대조가 성공하면 보존 응답을 inbox로 복원합니다. 실패하면 다음 순서로 판정합니다. 자동 재개(`retryQuota`, `retryTransient`)는 planIssue를 해제하지 않습니다.

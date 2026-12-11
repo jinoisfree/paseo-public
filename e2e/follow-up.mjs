@@ -56,7 +56,7 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
     mode: "role", scenario: `follow-up-${tag}`, followUpLog: true, ...(gate ? { followUpGate: gate } : {}), ...lists,
   });
 
-  async function begin(tag, gate, lists, { review = true } = {}) {
+  async function begin(tag, gate, lists, { review = true, held = false } = {}) {
     writeFileSync(control, JSON.stringify(script(gate, tag, lists)));
     const from = rows().length;
     // A folder of its own, so no other scenario's executor makes the host add a placement notice.
@@ -74,6 +74,12 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       flow = await waitFor("first review passed", async () => main().find(w => w.id === flow.id && w.planReview?.stage === "passed"), 120000);
     } else assert((await rpc("workflow.select-plan-review", { id: flow.id, holdId: flow.heldApproval.id, enabled: false })).ok, "review declined");
     assert((await rpc("workflow.select-executor", { id: flow.id, holdId: flow.heldApproval.id, provider: "claude", model: model.id, thinking })).ok, "executor choice");
+    // A held executor keeps its result delivery protected, so state.json shows only the earlier build's safe wait; read the view.
+    if (held) {
+      const id = flow.id;
+      await waitFor("executor dispatched (view)", async () => (await rpc("workflow.status", {})).workflows.find(w => w.id === id)?.executeAgentId, 60000);
+      return { flow, planner, from };
+    }
     flow = await waitFor("placement or dispatch", async () => main().find(w => w.id === flow.id && (w.placement?.stage === "choice" || w.execute?.workspaceId)), 60000);
     if (flow.placement) await rpc("workflow.select-placement", { id: flow.id, placement: "worktree" });
     flow = await waitFor("executor dispatched", async () => main().find(w => w.id === flow.id && w.execute?.workspaceId), 60000);
@@ -488,6 +494,65 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       assert(sentToExecutor(ctx.from, "S 지시").length === 1, `executor receipts ${sentToExecutor(ctx.from, "S 지시").length}`);
       assert(sentToReviewer(ctx.from).length === 1, "the approval caused another review");
       evidence.scope = { receipts: { reviewer: 1, executor: 1 } };
+    }
+
+    if (cases.includes("busy-scope")) {
+      // REQ-69E0-17 (E2E-3): an outside-scope plan that passes while the executor still runs waits at scope without
+      // stopping the main flow; the executor's result still reaches the planner, and one approval delivers the plan once.
+      const d = await newDoc("busy-scope", "바쁜 범위 시험 문서");
+      const release = join(root, "release-busy-scope-executor");
+      const ctx = await begin("busy-scope", { match: "이번 지시:\nBUSY-SCOPE 구현", file: release }, { ...standard,
+        plan: [block({ status: "plan", next: "BUSY-SCOPE 구현" }), block({ status: "note" }), submission("BS 지시", "outside", [d]), block({ status: "note" }),
+          block({ status: "plan", next: "결과 확인, 추가 구현 없음" }), block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED")],
+        execute: [block({ status: "result", summary: "바쁜 구현 완료" }), block({ status: "input" })] }, { held: true });
+      await waitFor("executor holds its first instruction", async () => sentToExecutor(ctx.from, "BUSY-SCOPE 구현").length === 1, 60000);
+      assert((await cli("send", ctx.planner, "후속 계획을 범위 밖으로 제출해줘.")).code === 0, "planner side turn");
+      const waiting = await waitFor("scope wait while the executor runs", async () => (await view(ctx.flow.id))?.stage === "scope" && (await view(ctx.flow.id)), 120000);
+      const busy = await status(ctx.flow.id);
+      assert(busy.status === "active" && busy.phase === "execute" && !busy.detail.startsWith("후속 계획 검토:"),
+        `the scope wait stopped the main flow: ${JSON.stringify({ status: busy.status, phase: busy.phase, detail: busy.detail })}`);
+      writeFileSync(release, "");
+      await waitFor("planner receives the executor result", async () => requests(ctx.from, "plan", "바쁜 구현 완료").length >= 1, 120000);
+      await waitFor("the wait shows once the main flow is idle", async () => {
+        const w = await status(ctx.flow.id);
+        return w?.status === "needs_input" && w.detail.startsWith("후속 계획 검토:") && w;
+      }, 60000);
+      assert(requests(ctx.from, "plan", "바쁜 구현 완료").length === 1, "the executor result reached the planner more than once");
+      assert((await view(ctx.flow.id)).stage === "scope" && (await view(ctx.flow.id)).generation === waiting.generation, "the wait did not survive the main flow");
+      assert(sentToExecutor(ctx.from, "BS 지시").length === 0, "the executor received the plan before the user decided");
+      const approved = await act(ctx.flow.id, "approve");
+      assert(approved.ok, `approve refused: ${approved.detail}`);
+      await waitFor("busy-scope plan delivered", async () => sentToExecutor(ctx.from, "BS 지시").length >= 1, 60000);
+      await quietFor(5000, ctx.from, "busy-scope after approval");
+      assert(sentToExecutor(ctx.from, "BS 지시").length === 1, `executor receipts ${sentToExecutor(ctx.from, "BS 지시").length}`);
+      console.log(`observation ${JSON.stringify({ busyScope: { generation: waiting.generation, executor: 1 } })}`);
+      evidence.busyScope = { receipts: { executor: 1 } };
+    }
+
+    if (cases.includes("verdict-during-wait")) {
+      // REQ-69E0-18 (E2E-4): a verdict that arrives while the planner waits for a push approval or for the user's answer is
+      // still accepted, and exactly one next delivery (the planner's record request) goes out.
+      for (const [tag, side] of [["push", "푸시 승인을 기다립니다.\n" + block({ status: "note" })], ["input", block({ status: "input", next: "사용자 답 필요" })]]) {
+        const release = join(root, `release-verdict-during-${tag}`);
+        const ctx = await begin(`verdict-during-${tag}`, { on: "review", file: release }, { ...standard,
+          plan: [standard.plan[0], standard.plan[1], submission(`VW-${tag} 지시`), side, block({ status: "note" }), block({ status: "input", next: "끝" })],
+          reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED")] });
+        await waitFor(`${tag}: follow-up review request held`, async () => sentToReviewer(ctx.from, `VW-${tag} 지시`).length === 1, 120000);
+        assert((await cli("send", ctx.planner, "진행 상황을 알려줘.")).code === 0, `${tag}: planner side turn`);
+        await waitFor(`${tag}: main wait is set`, async () => {
+          const w = main().find(row => row.id === ctx.flow.id);
+          return (tag === "push" ? w?.pushApprovalPending : w?.status === "needs_input" && w.asker === "plan") && w;
+        }, 60000);
+        const before = requests(ctx.from, "plan", "후속 계획 검증 결과를").length;
+        writeFileSync(release, "");
+        await waitFor(`${tag}: verdict accepted`, async () => requests(ctx.from, "plan", "후속 계획 검증 결과를").length > before, 120000);
+        await new Promise(done => setTimeout(done, 5000)); // the accepted verdict must not be delivered twice
+        const records = requests(ctx.from, "plan", "후속 계획 검증 결과를").length - before;
+        assert(records === 1, `${tag}: planner record requests ${records}`);
+        console.log(`observation ${JSON.stringify({ verdictDuringWait: tag, plannerRecords: records })}`);
+        evidence[`verdictDuring${tag}`] = { plannerRecords: records };
+      }
     }
 
     if (cases.includes("replace")) {

@@ -800,6 +800,7 @@ export class WorkflowEngine {
     resend: (w, f) => this.followUpResend(w, f),
     scopeProblems: (w, d) => this.followUpScope(w, d),
     ready: (w) => this.followUpReady(w),
+    mainFlowPending: (w) => this.mainFlowPending(w),
     enact: (w, d, inbox, instruction) => this.followUpEnact(w, d, inbox, instruction),
   });
   private readonly archives = new Archives({
@@ -1146,6 +1147,10 @@ export class WorkflowEngine {
     const settings = await this.startSettings(w.cwd, w.plan?.config.provider ?? "claude");
     if (w.cycles >= settings.maxCycles) return { ok: false, limit: this.limitDetail(w) };
     return { ok: true };
+  }
+  /** The main flow has work outstanding: its pending message, its inbox, or a protected result delivery. */
+  private mainFlowPending(w: Workflow) {
+    return !!w.pending || !!w.inbox || this.resultDeliveries.has(w.id);
   }
   /** Hands the passed plan to the flow's own path; true only when the executor's instruction is really queued. */
   private async followUpEnact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean> {

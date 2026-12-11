@@ -111,6 +111,163 @@ async function limitWhileBusy(t, options = {}) {
   return Object.assign(x, { executing });
 }
 
+// ---------------------------------------------------------------- REQ-69E0-17
+
+for (const [name, reach] of [['scope', scopeWhileBusy], ['limit', limitWhileBusy]]) {
+  test(`REQ-17.AC-01-T1 (${name}): entering the ${name} wait while the executor runs leaves the job active`, async t => {
+    const host = timelines();
+    const x = await reach(t, { Engine: host.Engine }), { f } = x;
+    const w = await f.live(), follow = w.followUp;
+    assert.equal(w.status, 'active');
+    assert.equal(w.asker, null);
+    assert.equal(w.pending.id, x.executing.id);
+    assert.equal(w.pending.stage, 'sent');
+    assert.equal(w.pending.prompt, x.executing.prompt);
+    assert.ok(!w.detail.startsWith(WAITING), w.detail);
+    if (name === 'scope') assert.equal(w.detail, `후속 계획 검증 통과를 기록했습니다 (${follow.round}회)`);
+    assert.ok(follow.reason && follow.action, 'the channel keeps the wait');
+    await cardsSettled(f);
+    assert.equal(host.posts.filter(post => post.kind === 'follow-up-wait' && post.data.stage === name).length, 1);
+  });
+}
+
+test('REQ-17.AC-02-T1: the executor result reaches the planner once while the scope wait stays', async t => {
+  const x = await scopeWhileBusy(t), { f } = x;
+  const before = received(f, x.planner).length;
+  await x.executorEnds();
+  await f.engine.tick();
+  const w = await f.live();
+  assert.equal(received(f, x.planner).length, before + 1, 'one result review instruction');
+  assert.equal(w.pending?.role, 'plan');
+  assert.equal(w.followUp.stage, 'scope');
+  await f.engine.tick();
+  assert.equal(received(f, x.planner).length, before + 1);
+});
+
+test('REQ-17.AC-03-T1 (가): with the main flow idle the scope and limit waits are shown at once', async t => {
+  const scope = await live(t);
+  await scope.submit([await document(scope.f, 'b.md', 'b-본문')], 'B 지시', 'outside');
+  await scope.reviewerEnds('completed', { scope: 'outside' });
+  await scope.record();
+  let w = await scope.f.live();
+  assert.equal(w.followUp.stage, 'scope');
+  assert.deepEqual([w.status, w.asker, w.detail], ['needs_input', 'plan', waitText(w.followUp)]);
+
+  const limit = await live(t, { maxRounds: 1 });
+  const doc = await document(limit.f, 'b.md', 'b-본문');
+  await limit.submit([doc], 'B 지시');
+  await limit.reviewerEnds('completed', { blocked: true });
+  await writeFile(doc, 'c-본문');
+  await limit.resubmit([doc], 'C 지시');
+  w = await limit.f.live();
+  assert.equal(w.followUp.stage, 'limit');
+  assert.deepEqual([w.status, w.asker, w.detail], ['needs_input', 'plan', waitText(w.followUp)]);
+});
+
+test('REQ-17.AC-03-T1 (나): a limit entered while the planner asks keeps the existing wait', async t => {
+  const x = await live(t, { running: true, maxRounds: 1 }), { f } = x;
+  const doc = await document(f, 'b.md', 'b-본문');
+  await x.unsolicited([doc], 'B 지시');
+  await x.reviewerEnds('completed', { blocked: true });
+  const w0 = await f.live();
+  w0.status = 'needs_input'; w0.asker = 'plan';
+  await f.engine.save();
+  await writeFile(doc, 'c-본문');
+  await x.resubmit([doc], 'C 지시');
+  const w = await f.live();
+  assert.equal(w.followUp.stage, 'limit');
+  assert.deepEqual([w.status, w.asker, w.detail], ['needs_input', 'plan', waitText(w.followUp)]);
+});
+
+test('REQ-17.AC-03-T1 (다): a blocked wait while the executor runs keeps the existing wait', async t => {
+  const x = await live(t, { running: true }), { f } = x;
+  f.port.reviewerModes = async () => ({ enabled: false, modes: [] });
+  await x.unsolicited([await document(f, 'b.md', 'b-본문')], 'B 지시');
+  const w = await f.live();
+  assert.equal(w.followUp.stage, 'blocked');
+  assert.deepEqual([w.status, w.asker, w.detail], ['needs_input', 'plan', waitText(w.followUp)]);
+  assert.equal(w.pending.role, 'execute');
+});
+
+/** The planner answers the result review with a plan that the open generation holds: the main flow is idle. */
+async function mainFlowEmpties(x) {
+  const { f } = x;
+  await x.executorEnds();
+  await answerMain(f, 'plan', 'plan', { next: '작업 ID: x\n검토 요청 없는 다음 계획' });
+  const w = await f.live();
+  assert.equal(w.pending, null);
+  assert.equal(w.inbox, null);
+}
+
+test('REQ-17.AC-04-T1: once the main flow is idle one tick shows the deferred wait, once', async t => {
+  const x = await scopeWhileBusy(t), { f } = x;
+  await mainFlowEmpties(x);
+  await f.engine.tick();
+  const w = await f.live();
+  assert.equal(w.followUp.stage, 'scope');
+  assert.deepEqual([w.status, w.asker, w.detail], ['needs_input', 'plan', waitText(w.followUp)]);
+  assert.match(w.detail, /^후속 계획 검토: 사용자가 승인한 위임 범위 밖입니다: .* · 이 변경을 승인하거나 거절하세요\.$/);
+  const shown = { status: w.status, asker: w.asker, detail: w.detail, updatedAt: w.updatedAt }, sent = f.sent.length;
+  for (let i = 0; i < 3; i++) await f.engine.tick();
+  const after = await f.live();
+  assert.deepEqual({ status: after.status, asker: after.asker, detail: after.detail, updatedAt: after.updatedAt }, shown);
+  assert.equal(f.sent.length, sent);
+});
+
+test('REQ-17.AC-04-T1 (variant): approving before the main flow is idle shows no wait', async t => {
+  const x = await scopeWhileBusy(t), { f } = x;
+  assert.equal((await f.engine.followUpAction({ id: f.id, action: 'approve' })).ok, true);
+  await mainFlowEmpties(x).catch(() => {});
+  for (let i = 0; i < 3; i++) await f.engine.tick();
+  const w = await f.live();
+  assert.notEqual(w.followUp.stage, 'scope');
+  assert.ok(!(w.status === 'needs_input' && w.detail.startsWith(WAITING)), w.detail);
+});
+
+test('REQ-17.AC-05-T1: approval while the executor runs delivers the passed plan once after the main flow is idle', async t => {
+  const x = await scopeWhileBusy(t), { f, target } = x;
+  const executorBefore = received(f, target).length;
+  assert.equal((await f.engine.followUpAction({ id: f.id, action: 'approve' })).ok, true);
+  let w = await f.live();
+  assert.equal(w.followUp.stage, 'passed');
+  assert.equal(w.pending.id, x.executing.id);
+  assert.equal(w.pending.prompt, x.executing.prompt);
+  assert.equal(received(f, target).length, executorBefore);
+  await x.executorEnds();
+  await answerMain(f, 'plan', 'plan', { next: '작업 ID: x\n검토 요청 없는 다음 계획' });
+  for (let i = 0; i < 3; i++) await f.engine.tick();
+  assert.equal(containing(f, target, 'B 지시').length, 1);
+  assert.equal((await x.follow()).stage, 'delivered');
+  for (let i = 0; i < 3; i++) await f.engine.tick();
+  assert.equal(containing(f, target, 'B 지시').length, 1);
+});
+
+test('REQ-17.AC-06-T1: a paused job and a job waiting for delivery recovery are left as they are', async t => {
+  const paused = await scopeWhileBusy(t);
+  await paused.f.engine.control(paused.f.id, 'pause');
+  const before = structuredClone(await paused.f.live()), sent = paused.f.sent.length;
+  await mainFlowEmpties(paused).catch(() => {});
+  for (let i = 0; i < 3; i++) await paused.f.engine.tick();
+  let w = await paused.f.live();
+  assert.equal(w.status, 'paused');
+  assert.equal(w.asker, before.asker);
+  assert.equal(w.followUp.stage, 'scope');
+
+  const recovering = await scopeWhileBusy(t), { f } = recovering;
+  await f.engine.close();
+  const snapshot = JSON.parse(await (await import('node:fs/promises')).readFile(f.file, 'utf8'));
+  const row = snapshot.workflows[0];
+  row.plan = { ...row.plan, id: `rollback-guard:${row.id}:plan` };
+  row.detail = `전달 복구 대기 [result-delivery:v1:1:${'d'.repeat(64)}]`;
+  await f.restart(snapshot);
+  const stored = structuredClone(await f.live()), count = f.sent.length;
+  for (let i = 0; i < 3; i++) await f.engine.tick();
+  w = await f.live();
+  assert.deepEqual([w.status, w.asker, w.detail], [stored.status, stored.asker, stored.detail]);
+  assert.equal(f.sent.length, count);
+  assert.ok(paused.f.sent.length >= sent);
+});
+
 // ---------------------------------------------------------------- REQ-69E0-18
 
 /** The main-flow flags the plan names; each leaves the reviewer request otherwise as it was. */

@@ -64,6 +64,8 @@ export interface FollowUpHost {
   scopeProblems(w: Workflow, d: Decision): Promise<string[]>;
   /** Whether the flow the plan targets can take the instruction right now; `limit` explains a hold by the cycle limit. */
   ready(w: Workflow): Promise<{ ok: boolean; limit?: string }>;
+  /** Whether the main flow has work outstanding: its pending message, its inbox, or a protected result delivery. */
+  mainFlowPending(w: Workflow): boolean;
   /** Hands the reviewed plan to the common path of its flow; true only when the executor's instruction is queued. */
   enact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean>;
 }
@@ -220,6 +222,17 @@ export class FollowUpReview {
     w.status = "needs_input"; w.asker = asker;
     this.host.touch(w, `후속 계획 검토: ${reason}${action ? ` · ${action}` : ""}`);
   }
+  /**
+   * The scope and limit waits. While the job is active and its main flow has work outstanding, only the channel records
+   * the wait; `step` shows it once the main flow is idle.
+   */
+  private approvalWait(w: Workflow, f: FollowUp, stage: "scope" | "limit", reason: string, action: string) {
+    if (w.status === "active" && this.host.mainFlowPending(w)) {
+      f.stage = stage; f.reason = reason; f.action = action; f.pending = null;
+      return;
+    }
+    this.wait(w, f, stage, reason, action);
+  }
   private proceed(w: Workflow, detail: string) {
     w.status = "active"; w.asker = null;
     this.host.touch(w, detail);
@@ -240,7 +253,7 @@ export class FollowUpReview {
     f.version = version; f.queued = null; f.verdict = null; f.error = ""; f.reason = ""; f.action = ""; f.step = 0;
     f.scopeApproved = false; f.enacted = false; f.resumeStage = null; f.asked = { format: false, resubmit: false }; f.notice = "";
     if (f.round >= f.maxRounds) {
-      this.wait(w, f, "limit", `검증 횟수 ${f.maxRounds}회를 다 썼습니다. 이 버전은 검토자에게 보내지 않았습니다.`, "검증 1회 더 또는 취소를 선택하세요.");
+      this.approvalWait(w, f, "limit", `검증 횟수 ${f.maxRounds}회를 다 썼습니다. 이 버전은 검토자에게 보내지 않았습니다.`, "검증 1회 더 또는 취소를 선택하세요.");
       return;
     }
     try {
@@ -677,7 +690,7 @@ export class FollowUpReview {
     }
     if (pending.purpose === "revise") {
       // A rebuttal without a new plan waits for the planner; at the limit the user decides.
-      if (f.round >= f.maxRounds) this.wait(w, f, "limit", `검증 횟수 ${f.maxRounds}회를 다 썼습니다.`, "검증 1회 더 또는 취소를 선택하세요.");
+      if (f.round >= f.maxRounds) this.approvalWait(w, f, "limit", `검증 횟수 ${f.maxRounds}회를 다 썼습니다.`, "검증 1회 더 또는 취소를 선택하세요.");
       else this.host.touch(w, "계획 담당이 새 계획 없이 응답했습니다. 보완한 계획을 제출하면 이어서 검토합니다.");
       return;
     }
@@ -706,7 +719,7 @@ export class FollowUpReview {
       if (f.verdict?.scope !== "within") reasons.push(f.verdict?.scope === "outside" ? "검토자가 위임 범위 밖이라고 판정했습니다." : "검토자가 위임 범위를 판정하지 않았습니다.");
       if (reasons.length) {
         f.resumeStage = "passed";
-        this.wait(w, f, "scope", `사용자가 승인한 위임 범위 밖입니다: ${reasons.join(" / ")}`, "이 변경을 승인하거나 거절하세요.");
+        this.approvalWait(w, f, "scope", `사용자가 승인한 위임 범위 밖입니다: ${reasons.join(" / ")}`, "이 변경을 승인하거나 거절하세요.");
         return;
       }
     }
@@ -736,6 +749,12 @@ export class FollowUpReview {
   async step(w: Workflow, reviewRetry = false): Promise<void> {
     const f = this.active(w);
     if (!f || w.status === "paused") return;
+    if ((f.stage === "scope" || f.stage === "limit") && w.status === "active" && !f.pending && !this.host.mainFlowPending(w)) {
+      // The wait recorded beside a busy main flow is shown once that flow is idle.
+      this.wait(w, f, f.stage, f.reason, f.action);
+      await this.host.save();
+      return;
+    }
     if (f.pending?.role === "reviewer" && this.host.readDeliveryTurn) {
       if (w.status !== "active" || !reviewCanAccept(w)) return;
       const review = this.currentReview(w);

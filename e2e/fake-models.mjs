@@ -150,7 +150,8 @@ async function holdFollowUp(gate, text, res) {
   const kind = text.includes(reviewRequest) ? "review"
     : text.includes("후속 계획 검증 결과를") ? (text.includes('"verdict":"BLOCKED"') ? "revise" : "record")
       : text.includes("검토를 통과한 후속 계획 고정 사본") ? "execute" : "";
-  if (kind === gate.on) await holdResponse(gate.file, res);
+  // `match` holds any request whose text contains it (for example the main flow's first executor instruction).
+  if (kind === gate.on || (gate.match && text.includes(gate.match))) await holdResponse(gate.file, res);
 }
 
 createServer((req, res) => {
