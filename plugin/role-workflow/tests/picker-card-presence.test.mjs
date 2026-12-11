@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { pickerCardPresence } from '../server/timeline-cards.ts';
+import { pickerCardPresence, createWaitCardPresence } from '../server/timeline-cards.ts';
 import { withBudget } from '../server/call-budget.ts';
 import { parseDecision } from '../shared/decision.ts';
 import { decisionHash } from '../shared/plan-approval.ts';
@@ -45,3 +45,103 @@ test('AC-23: completion of an old hold cannot overwrite the new hold marker',asy
  f.agents.get('A').status='idle';await f.engine.ended('A','replacement',block('plan',{summary:'new'}),null,'goal');
  await f.engine.ensurePickerCard(f.id,2);finish(true);await old;assert.equal((await f.state()).heldApproval.id,2);assert.equal((await f.state()).pickerPostedFor,2);
 });
+
+// REQ-69E0-16 AC-04-T2: wait cards (follow-up wait, push approval) settle absence only at the end of the history.
+const PER_PAGE = 200;
+const waitKinds = {
+  'follow-up-wait': {
+    id: `role-workflow-follow-up:task:1:scope:${'b'.repeat(64)}`,
+    // The planner reported the same plan again after the card: the same plan fingerprint as the card's wait.
+    response: () => ({ item: { type: 'assistant_message', text: block('plan', { followUpReview: { documents: [], scope: 'outside' } }) } }),
+  },
+  'push-approval': {
+    id: `role-workflow-push-approval:task:${'c'.repeat(64)}`,
+    // The same targets reported again: the same pushReviewKey as the card.
+    response: () => ({ item: { type: 'assistant_message', text: `푸시 승인을 기다립니다.\n${block('input', { pushTargets: [{ repository: '/r', remote: 'origin', branch: 'main', commit: 'a'.repeat(40) }] })}` } }),
+  },
+};
+/** A timeline of `count` pages, newest first; `at` puts the card on that page. Requests are recorded by cursor. */
+function history(count, { cardId, at = -1, fill = noise, fail = null } = {}) {
+  const requests = [];
+  const pages = Array.from({ length: count }, (_, index) => {
+    const entries = Array.from({ length: PER_PAGE }, () => fill(index));
+    if (index === at) entries[PER_PAGE - 1] = { item: { type: 'plugin', id: cardId, kind: 'push-approval', data: {} } };
+    return { entries, hasOlder: index < count - 1, startCursor: index < count - 1 ? { page: index } : null };
+  });
+  const api = { agents: { ref: () => ({ timeline: { refetch: async options => {
+    requests.push(options.cursor ? options.cursor.page + 1 : 0);
+    if (fail) { const failure = fail(requests.length); if (failure) return failure(); }
+    return pages[options.cursor ? options.cursor.page + 1 : 0];
+  } } }) } };
+  return { api, requests };
+}
+for (const [kind, { id: cardId, response }] of Object.entries(waitKinds)) {
+  const posting = () => { const posts = []; return { posts, post: async () => { posts.push(cardId); } }; };
+  test(`REQ-16.AC-04-T2 (가) [${kind}] a 30-page history continues where it stopped, then settles absent at the end`, async () => {
+    const presence = createWaitCardPresence(), h = history(30), { posts, post } = posting();
+    assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'unknown');
+    assert.equal(posts.length, 0);
+    assert.deepEqual(h.requests, Array.from({ length: 25 }, (_, i) => i));
+    h.requests.length = 0;
+    assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'posted');
+    assert.deepEqual(h.requests, [25, 26, 27, 28, 29], 'the second attempt starts at the 26th page');
+    assert.equal(posts.length, 1);
+    h.requests.length = 0;
+    assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'present');
+    assert.equal(h.requests.length, 0);
+    assert.equal(posts.length, 1);
+  });
+  test(`REQ-16.AC-04-T2 (나) [${kind}] a card older than 25 pages is found by the next attempt`, async () => {
+    const presence = createWaitCardPresence(), h = history(30, { cardId, at: 25 }), { posts, post } = posting();
+    assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'unknown');
+    assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'present');
+    assert.equal(posts.length, 0);
+  });
+  test(`REQ-16.AC-04-T2 (다) [${kind}] later reports of the same wait are not a boundary`, async () => {
+    const presence = createWaitCardPresence(), { posts, post } = posting();
+    const h = history(3, { cardId, at: 2, fill: index => index < 2 ? response() : noise() });
+    assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'present');
+    assert.equal(posts.length, 0);
+    assert.deepEqual(h.requests, [0, 1, 2]);
+  });
+  test(`REQ-16.AC-04-T2 (라) [${kind}] a short history without the card settles absent and posts once`, async () => {
+    const presence = createWaitCardPresence(), h = history(2), { posts, post } = posting();
+    assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'posted');
+    assert.equal(posts.length, 1);
+  });
+  for (const failure of ['error', 'reset'])
+    test(`REQ-16.AC-04-T2 (마) [${kind}] a read ${failure} is unknown and the next attempt reads from the newest page`, async () => {
+      const presence = createWaitCardPresence(), { posts, post } = posting();
+      let broken = false;
+      const h = history(30, { fail: () => broken ? (failure === 'error' ? () => { throw new Error('offline'); } : () => ({ entries: [], hasOlder: true, startCursor: { page: 0 }, reset: true })) : null });
+      assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'unknown');
+      broken = true;
+      h.requests.length = 0;
+      assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'unknown');
+      assert.deepEqual(h.requests, [25], 'the remembered position was used once');
+      assert.equal(posts.length, 0);
+      broken = false;
+      h.requests.length = 0;
+      assert.equal(await presence.ensure(h.api, 'A', cardId, post), 'unknown');
+      assert.equal(h.requests[0], 0, 'the position was forgotten: reading starts at the newest page');
+      assert.equal(posts.length, 0);
+    });
+  test(`REQ-16.AC-04-T2 (바) [${kind}] a new instance (restart) finds the card already in the timeline`, async () => {
+    const h = history(2, { cardId, at: 1 }), { posts, post } = posting();
+    assert.equal(await createWaitCardPresence().ensure(h.api, 'A', cardId, post), 'present');
+    assert.equal(posts.length, 0);
+  });
+  test(`REQ-16.AC-04-T2 (사) [${kind}] two concurrent calls for one id share one read and one post`, async () => {
+    const presence = createWaitCardPresence(), h = history(2);
+    const posts = [];
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const post = async () => { await gate; posts.push(cardId); };
+    const first = presence.ensure(h.api, 'A', cardId, post), second = presence.ensure(h.api, 'A', cardId, post);
+    assert.equal(first, second);
+    release();
+    assert.deepEqual(await Promise.all([first, second]), ['posted', 'posted']);
+    assert.deepEqual(h.requests, [0, 1]);
+    assert.equal(posts.length, 1);
+  });
+}

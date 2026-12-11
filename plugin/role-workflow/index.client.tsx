@@ -15,7 +15,8 @@ import { WorkflowCard } from "./client/workflow-card";
 import { ExecutorPickerCard } from "./client/executor-picker";
 import { ExecutorCoordinationTimelineCard } from "./client/executor-coordination-card";
 import { executorPickerCardSchema } from "./shared/executor-picker";
-import { coordinationCardSchema } from "./shared/timeline-cards";
+import { coordinationCardSchema, followUpWaitCardSchema, pushApprovalCardSchema } from "./shared/timeline-cards";
+import { createPushApprovalCard, FollowUpWaitCard, type ReviewPush } from "./client/wait-cards";
 import { focusManagedPush } from "./client/managed-push-panel";
 import { preparePush } from "./shared/managed-push";
 import { registerFolderOpen } from "./client/folder-open";
@@ -32,6 +33,29 @@ function WorkflowSidebarItem({ currentScreen, openScreen }: PluginSidebarItemPro
 }
 
 export default function contribute(client: PluginClientContext) {
+  /**
+   * `/push` and the push card: prepare the current targets once, then open the approval screen. Never executes a push;
+   * the approval screen stays the one place that does.
+   */
+  const reviewPush: ReviewPush = async (prepare, find) => {
+    reportControl("");
+    try {
+      const workflow = await find();
+      focusManagedPush(workflow.id);
+      await prepare({ id: workflow.id });
+      focusManagedPush(workflow.id);
+      const detail = `${workflow.title}: 표시된 푸시 대상을 확인한 뒤 승인 버튼을 누르세요.`;
+      reportControl(detail);
+      return { ok: true, detail };
+    } catch (error) {
+      const reason = error instanceof Error && error.message ? ` (${error.message})` : "";
+      const detail = `푸시 대상을 준비하지 못했습니다${reason}. 작업 상태를 확인한 뒤 다시 조회하세요.`;
+      reportControl(detail);
+      return { ok: false, detail };
+    } finally {
+      client.openScreen({ screenId: "workflow" });
+    }
+  };
   const cleanups = [
     client.addTimelineRenderer({
       kind: "general-agent",
@@ -72,6 +96,10 @@ export default function contribute(client: PluginClientContext) {
       schema: coordinationCardSchema,
       Component: ExecutorCoordinationTimelineCard,
     }),
+    client.addTimelineRenderer({ kind: "follow-up-wait", version: 1, schema: followUpWaitCardSchema, Component: FollowUpWaitCard }),
+    client.addTimelineRenderer({
+      kind: "push-approval", version: 1, schema: pushApprovalCardSchema, Component: createPushApprovalCard(reviewPush),
+    }),
     registerResumeButtons(client),
     client.addSlashCommand({
       name: "push",
@@ -79,8 +107,7 @@ export default function contribute(client: PluginClientContext) {
       argumentHint: "",
       context: "agent",
       async onSubmit({ agent, rpc }) {
-        reportControl("");
-        try {
+        await reviewPush((input) => rpc(preparePush, input), async () => {
           const { workflows } = await rpc(status, {});
           const matches = workflows.filter(
             (workflow) => workflow.planAgentId === agent.id || workflow.executeAgentId === agent.id,
@@ -89,19 +116,8 @@ export default function contribute(client: PluginClientContext) {
           const unfinished = matches.filter((workflow) => workflow.status !== "completed");
           const candidates = unfinished.length ? unfinished : matches;
           if (candidates.length !== 1) throw new Error("연결된 작업을 확인할 수 없습니다.");
-          const workflow = candidates[0];
-          focusManagedPush(workflow.id);
-          await rpc(preparePush, { id: workflow.id });
-          focusManagedPush(workflow.id);
-          reportControl(`${workflow.title}: 표시된 푸시 대상을 확인한 뒤 승인 버튼을 누르세요.`);
-        } catch (error) {
-          const reason = error instanceof Error && error.message ? ` (${error.message})` : "";
-          reportControl(
-            `푸시 대상을 준비하지 못했습니다${reason}. 작업 상태를 확인한 뒤 다시 조회하세요.`,
-          );
-        } finally {
-          client.openScreen({ screenId: "workflow" });
-        }
+          return candidates[0];
+        });
       },
     }),
     client.addSlashCommand({

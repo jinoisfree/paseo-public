@@ -1771,6 +1771,23 @@ test("AC-106/N-1: placement timeline ids keep the initial id and separate later 
   for (const card of cards) assert.deepEqual(card.data, { workflowId: "task", number: 7, title: "blocker" });
 });
 
+// REQ-69E0-16: the wait card goes through the same validated append, once its absence is settled at the end of the history.
+test("REQ-16 port: a wait card is posted once through the strict card schema and not read again", async () => {
+  const cards = [], reads = [];
+  const timeline = {
+    refetch: async options => { reads.push(options); return { entries: cards.map(item => ({ item })), hasOlder: false, startCursor: null }; },
+    append: async item => cards.push(structuredClone(item)),
+  };
+  const port = createPort(() => ({ agents: { ref: () => ({ timeline }) } }));
+  const card = { id: `role-workflow-push-approval:task:${"c".repeat(64)}`, kind: "push-approval", data: { workflowId: "task", key: "c".repeat(64) } };
+  assert.equal(await port.ensureWaitCard("P", card), true);
+  assert.equal(await port.ensureWaitCard("P", card), true);
+  assert.deepEqual(cards, [{ id: card.id, type: "plugin", kind: "push-approval", version: 1, data: card.data }]);
+  assert.equal(reads.length, 1);
+  await assert.rejects(port.ensureWaitCard("P", { ...card, id: "other", data: { ...card.data, extra: true } }));
+  assert.equal(cards.length, 1);
+});
+
 // AC-01/06: preserve the current failed response even when no assistant body was emitted.
 test("readTurn preserves only the current request's timeline failure", () => {
   const request = { type: "user_message", text: "work", clientMessageId: "new" };

@@ -705,11 +705,20 @@ try {
     const cleanupTargets = [{ ...flow.pushTargets[0], commit: newCommit }];
     const verdict = join(root, "fixture-verdict.md");
     writeFileSync(verdict, "fixture only: 완료 / 단일 모델\n");
-    writeFileSync(control, JSON.stringify({ mode: "text", text: `푸시대상: ${JSON.stringify(cleanupTargets)}\n<paseo-workflow>${JSON.stringify({ status: "complete", summary: "fixture ready", next: "", handoff: "fixture", checks: [], verdict: { path: verdict, judgement: "완료", condition: "단일 모델" } })}</paseo-workflow>` }));
+    writeFileSync(control, JSON.stringify({ mode: "text", text: `푸시 승인을 기다립니다.\n푸시대상: ${JSON.stringify(cleanupTargets)}\n<paseo-workflow>${JSON.stringify({ status: "complete", summary: "fixture ready", next: "", handoff: "fixture", checks: [], verdict: { path: verdict, judgement: "완료", condition: "단일 모델" } })}</paseo-workflow>` }));
     try {
       const completed = await cli("send", flow.plan.id, "이 fixture의 검증을 끝내고 푸시 승인을 기다려줘.");
       assert(completed.code === 0, completed.stderr);
       await waitFor("settled fixture review", async () => state().workflows.find(w => w.id === flow.id && w.status === "completed" && !w.asker && !w.pending && !w.inbox));
+      // REQ-69E0-16 E2E-1: the push approval wait is posted once to the conversation that reported the targets.
+      const pushCards = async () => (await createPaseoApi(client).agents.ref(flow.plan.id).timeline.refetch({ direction: "tail", limit: 200 })).entries
+        .filter(({ item }) => item.type === "plugin" && item.kind === "push-approval").map(({ item }) => item);
+      await waitFor("one push approval card", async () => state().workflows.find(w => w.id === flow.id)?.pushApprovalPending && (await pushCards()).length >= 1, 60000);
+      await new Promise(resolve => setTimeout(resolve, 3000)); // a second save or tick must not post another card
+      const approvalCards = await pushCards();
+      assert(approvalCards.length === 1 && approvalCards[0].id.startsWith(`role-workflow-push-approval:${flow.id}:`) && approvalCards[0].data?.workflowId === flow.id,
+        `push approval cards ${JSON.stringify(approvalCards.map(card => card.id))}`);
+      console.log(`observation ${JSON.stringify({ pushApprovalCard: approvalCards[0].id })}`);
       const prepared = await rpc("workflow.push-prepare", { id: flow.id });
       // Test-only approval for the isolated local bare remote, never a user's repository.
       const result = await rpc("workflow.push-execute", { id: flow.id, requestId: prepared.id, approved: true });

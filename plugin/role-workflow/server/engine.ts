@@ -23,6 +23,7 @@ import path from "node:path";
 import { rm } from "node:fs/promises";
 import { WorkspaceLifecycle, bindWorkspaceLifecycle } from "./workspace-lifecycle";
 import { z } from "zod";
+import type { followUpWaitCardSchema, pushApprovalCardSchema } from "../shared/timeline-cards";
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
 import type { PaseoAgentConfig } from "@getpaseo/client";
 import {
@@ -548,6 +549,10 @@ export type DeliveryRead =
       duplicateTurns?: readonly [string, string] };
 export type ReadDeliveryTurn = (query: DeliveryQuery) => Promise<DeliveryRead>;
 type DeliveryFailure = { message: string; code?: string; observedAt?: number };
+/** A card that tells the user, in a conversation, that the plugin waits for them. It pins the wait it was posted for. */
+export type WaitCard =
+  | { id: string; kind: "follow-up-wait"; data: z.infer<typeof followUpWaitCardSchema> }
+  | { id: string; kind: "push-approval"; data: z.infer<typeof pushApprovalCardSchema> };
 export interface WorkflowPort {
   reviewerModes?(provider: "codex" | "claude", cwd: string): Promise<{ enabled: boolean; modes: string[] }>;
   federationAvailability?(cwd?: string): Promise<{ available: boolean; reason: string | null }>;
@@ -591,6 +596,11 @@ export interface WorkflowPort {
   executorPicker?(agentId: string, workflowId: string): Promise<void>;
   /** Unbudgeted underlying request: retain the in-flight entry until it actually settles. */
   ensurePickerCard?(agentId: string, workflowId: string, hold: { id: number; decisionHash: string }): Promise<boolean>;
+  /**
+   * Posts the wait card once: true when the card is confirmed in the timeline or was posted, false when that could not be
+   * settled yet (nothing posted). Unbudgeted like `ensurePickerCard`; the in-flight entry is kept until it settles.
+   */
+  ensureWaitCard?(agentId: string, card: WaitCard): Promise<boolean>;
   /** Posts the work-mode card into an undecided conversation. */
   modePicker?(agentId: string, workflowId: string): Promise<void>;
   placementPicker?(agentId: string, workflowId: string, blocker: { number: number; title: string }, generation?: number): Promise<void>;
@@ -762,6 +772,11 @@ export class WorkflowEngine {
   private readonly asking = new Set<string>();
   private readonly modeQuestions = new Map<string, { question: string; header?: string; review?: { question: string; header: string } }>();
   private readonly pickerInFlight = new Map<string, Promise<void>>();
+  // Wait cards are not stored: the timeline is the record, these only spare repeated reads in this process.
+  private readonly waitCardInFlight = new Map<string, Promise<void>>();
+  private readonly waitCardsSettled = new Set<string>();
+  // The conversation that last reported a push approval wait, by task; after a restart the planner is assumed.
+  private readonly pushReporters = new Map<string, string>();
   private savedDatabase: string | undefined;
   private readonly savedHandoffs = new Map<string, string>();
   private readonly scopeCache = new Map<string, Promise<string>>();
@@ -1186,11 +1201,15 @@ export class WorkflowEngine {
     else { pending.budgetCharged = pendingCharged(pending as unknown as Pending); pending.stage = "queued"; }
   }
   followUpAction(input: { id: string; action: "approve" | "reject" | "retry" | "extra" | "cancel" | "reviewer";
-    provider?: "codex" | "claude"; model?: string; thinking?: string }) {
+    provider?: "codex" | "claude"; model?: string; thinking?: string; expect?: { generation: number; stage: string; hash: string } }) {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(row => row.id === input.id);
       if (!w || !capabilities(w).followUpReview) return { ok: false, detail: "후속 계획 검토 대상 작업이 아닙니다." };
       if (inertRecord(w)) return { ok: false, detail: w.detail };
+      // The wait the caller saw, checked once before any change (the reviewer choice included) for all six actions.
+      const expected = input.expect, f = w.followUp;
+      if (expected && (!f || f.generation !== expected.generation || f.stage !== expected.stage || (f.version?.hash ?? "") !== expected.hash))
+        return { ok: false, detail: "카드가 가리키는 후속 검토가 바뀌었습니다. 최신 카드에서 다시 선택하세요." };
       try {
         if (input.action === "reviewer") {
           if (!input.provider || !input.model) return { ok: false, detail: "검증 제품·모델을 선택하세요." };
@@ -1365,8 +1384,41 @@ export class WorkflowEngine {
         if (!w.pickerPosted) void this.ensurePickerCard(w.id, 0);
       } else if (this.firstPlan(w) && w.heldApproval && w.pickerPostedFor !== w.heldApproval.id)
         void this.ensurePickerCard(w.id, w.heldApproval.id);
+      // Outside the queue: a failed or unsettled post leaves the task as it is and is tried again on the next save.
+      for (const { agentId, card } of this.waitCards(w)) void this.ensureWaitCard(agentId, card);
       await this.saveHandoff(w);
     }
+  }
+  /** The waits for the user that this task shows in a conversation now: one card per wait, keyed by what it waits on. */
+  private waitCards(w: Workflow): { agentId: string; card: WaitCard }[] {
+    if (w.parentId || inertRecord(w)) return [];
+    const cards: { agentId: string; card: WaitCard }[] = [];
+    const f = w.followUp;
+    if (f && w.plan && (f.stage === "scope" || f.stage === "limit" || f.stage === "blocked")) {
+      const hash = f.version?.hash ?? "";
+      cards.push({ agentId: w.plan.id, card: { id: `role-workflow-follow-up:${w.id}:${f.generation}:${f.stage}:${hash}`,
+        kind: "follow-up-wait", data: { workflowId: w.id, generation: f.generation, stage: f.stage, hash } } });
+    }
+    const reporter = this.pushReporters.get(w.id) ?? w.plan?.id;
+    if (w.pushApprovalPending && w.pushTargets.length && reporter) {
+      const key = pushReviewKey(w.pushTargets);
+      cards.push({ agentId: reporter, card: { id: `role-workflow-push-approval:${w.id}:${key}`, kind: "push-approval", data: { workflowId: w.id, key } } });
+    }
+    return cards;
+  }
+  private ensureWaitCard(agentId: string, card: WaitCard): Promise<void> {
+    const key = `${agentId}\n${card.id}`;
+    if (this.stopped || !this.port.ensureWaitCard || this.waitCardsSettled.has(key)) return Promise.resolve();
+    const running = this.waitCardInFlight.get(key);
+    if (running) return running;
+    const request = (async () => {
+      // A missing or archived conversation gets no card.
+      const snapshot = await this.port.inspect(agentId);
+      if (!snapshot || snapshot.archived) return;
+      if (await this.port.ensureWaitCard!(agentId, card)) this.waitCardsSettled.add(key);
+    })().catch(() => {}).finally(() => { this.waitCardInFlight.delete(key); });
+    this.waitCardInFlight.set(key, request);
+    return request;
   }
   private earlyReviewPicker(w: Workflow) {
     return capabilities(w).planReview && !inertRecord(w) && w.mode === "federated";
@@ -1919,6 +1971,7 @@ export class WorkflowEngine {
       this.invalidatePush(w);
       w.progress = progress === "active" || progress === "plan" ? progress : "done";
       w.pushApprovalPending = true;
+      this.pushReporters.set(w.id, agentId);
       w.artifactNotice =
         "푸시 승인 또는 실행을 기다립니다. 다른 작업의 원격 반영으로 완료 처리하지 않습니다.";
       return;

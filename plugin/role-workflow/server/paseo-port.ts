@@ -14,7 +14,7 @@ import { decorateTitle } from "./protocol";
 import type { DeliveryQuery, DeliveryRead, WorkflowPort, History } from "./engine";
 import type { ArchiveInspection, ArchiveConversation } from "./archive";
 import { turnEvidence } from "./push-evidence";
-import { appendTimelineCard, pickerCardPresence, readTimelinePage, subscribeAgentEvents, type TimelinePage, type OperationalApi } from "./timeline-cards";
+import { appendTimelineCard, createWaitCardPresence, pickerCardPresence, readTimelinePage, subscribeAgentEvents, type TimelinePage, type OperationalApi } from "./timeline-cards";
 import { createProjectTitleSync } from "./project-titles";
 import { withBudget } from "./call-budget";
 
@@ -675,6 +675,8 @@ export function createPort(
   const usageRecoveryEnabled = false;
   let usageCheckedAt = -Infinity;
   let usage: ReturnType<PaseoApi["providers"]["listUsage"]> | undefined;
+  // Process memory only: where an unsettled check continues, and which wait cards are known to be in their timeline.
+  const waitCards = createWaitCardPresence();
   return {
     syncProjectTitles: createProjectTitleSync(getApi),
     federationAvailability: (cwd) => federationAvailability(getApi(), cwd),
@@ -889,6 +891,11 @@ export function createPort(
       if (presence === "unknown") return false;
       if (presence === "absent") await appendTimelineCard(getApi(), agentId, id, "executor-picker", { workflowId });
       return true;
+    },
+    async ensureWaitCard(agentId, card) {
+      const presence = await waitCards.ensure(getApi(), agentId, card.id,
+        () => appendTimelineCard(getApi(), agentId, card.id, card.kind, card.data));
+      return presence !== "unknown";
     },
     async placementPicker(agentId, workflowId, blocker, generation) {
       await appendTimelineCard(getApi(), agentId, `role-workflow-placement-picker:${workflowId}${generation === undefined ? "" : `:${generation}`}`, "placement-picker", { workflowId, ...blocker });

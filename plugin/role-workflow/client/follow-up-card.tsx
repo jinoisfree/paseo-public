@@ -11,8 +11,17 @@ const ACTIONS: Partial<Record<FollowUpView["stage"], { label: string; action: "a
   blocked: { label: "다시 시도", action: "retry" },
 };
 
-/** Progress of a follow-up plan review, read from the generation the engine stores. */
-export function FollowUpCard({ id, view, onChanged }: { id: string; view: FollowUpView; onChanged?: () => void }) {
+/** The wait a choice is meant for; the server applies the choice only while it is still the current one. */
+export type FollowUpExpect = { generation: number; stage: string; hash: string };
+
+/**
+ * Progress of a follow-up plan review, read from the generation the engine stores.
+ * Every choice carries the wait it was made for: `expect` when the caller pins one (a conversation card), otherwise
+ * the view this card drew.
+ */
+export function FollowUpCard({ id, view, onChanged, expect, onMessage }: {
+  id: string; view: FollowUpView; onChanged?: () => void; expect?: FollowUpExpect; onMessage?: (message: string) => void;
+}) {
   const act = useRpc(followUpAction);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
@@ -20,11 +29,13 @@ export function FollowUpCard({ id, view, onChanged }: { id: string; view: Follow
   const run = async (action: "approve" | "reject" | "retry" | "extra" | "cancel") => {
     setBusy(true);
     try {
-      const result = await act({ id, action });
+      const result = await act({ id, action, expect: expect ?? { generation: view.generation, stage: view.stage, hash: view.hash } });
       setMessage(result.ok ? "" : result.detail);
+      onMessage?.(result.ok ? "" : result.detail);
       onChanged?.();
     } catch (error) {
       setMessage(String(error));
+      onMessage?.(String(error));
     } finally {
       setBusy(false);
     }

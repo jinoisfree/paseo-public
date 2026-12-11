@@ -64,7 +64,7 @@ createRoot(document.getElementById('root')).render(<App/>);
     await page.evaluate(view => window.show(view), { ...views[0].view, stage: 'scope', reason: '범위 밖입니다', action: '이 변경을 승인하거나 거절하세요.', step: 3 });
     await page.getByTestId('follow-up-reason').waitFor();
     await page.getByRole('button', { name: '이 변경 승인' }).click();
-    assert.deepEqual(await page.evaluate(() => window.calls), [{ id: 'job', action: 'approve' }]);
+    assert.deepEqual(await page.evaluate(() => window.calls), [{ id: 'job', action: 'approve', expect: { generation: views[0].view.generation, stage: 'scope', hash: views[0].view.hash } }]);
     assert.deepEqual(errors, []);
     await page.close();
   }

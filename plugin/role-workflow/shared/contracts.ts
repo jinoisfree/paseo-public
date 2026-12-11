@@ -260,6 +260,8 @@ export const followUpAction = defineRpc({
     id: z.string(),
     action: z.enum(["approve", "reject", "retry", "extra", "cancel", "reviewer"]),
     provider: z.enum(["codex", "claude"]).optional(), model: z.string().optional(), thinking: z.string().optional(),
+    // The wait the caller saw. When present the action applies only if the current follow-up review still matches.
+    expect: z.object({ generation: z.number(), stage: z.string(), hash: z.string() }).optional(),
   }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });

@@ -467,10 +467,18 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       const waiting = await waitFor("scope wait", async () => (await view(ctx.flow.id))?.stage === "scope" && (await view(ctx.flow.id)), 120000);
       assert(waiting.reason && waiting.action, "scope wait shows no reason and action");
       assert(sentToExecutor(ctx.from, "고정 사본").length === 0, "the executor received the plan before the user decided");
+      // REQ-69E0-16 E2E-2: the wait is posted to the planner's own timeline exactly once, also across a restart.
+      const waitCardId = `role-workflow-follow-up:${ctx.flow.id}:${waiting.generation}:scope:${waiting.hash}`;
+      const waitCards = async () => (await timeline(ctx.planner)).entries.filter(({ item }) => item.type === "plugin" && item.kind === "follow-up-wait");
+      await waitFor("one follow-up wait card", async () => (await waitCards()).length >= 1, 60000);
       await restart();
       await rpc("workflow.status", {});
       await quietFor(8000, ctx.from, "scope restart");
       assert((await view(ctx.flow.id)).stage === "scope", "the scope wait did not survive the restart");
+      const posted = await waitCards();
+      assert(posted.length === 1 && posted[0].item.id === waitCardId, `follow-up wait cards ${JSON.stringify(posted.map(({ item }) => item.id))}`);
+      evidence.scopeCard = waitCardId;
+      console.log(`observation ${JSON.stringify({ followUpWaitCard: waitCardId, cards: posted.length })}`);
       assert(sentToExecutor(ctx.from, "고정 사본").length === 0, "the executor received the plan after a restart");
       const approved = await act(ctx.flow.id, "approve");
       assert(approved.ok, `approve refused: ${approved.detail}`);

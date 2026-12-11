@@ -2,7 +2,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { appendTimelineCard } from "../server/timeline-cards.ts";
 import { createPort } from "../server/paseo-port.ts";
-import { timelineCardSchemas } from "../shared/timeline-cards.ts";
+import { timelineCardSchemas, pushTargetsCanonical } from "../shared/timeline-cards.ts";
+import { createHash } from "node:crypto";
+import { pushReviewKey } from "../server/push-review.ts";
 const cases = [
   ["mode-picker", { workflowId: "w" }, ["workflowId"]],
   ["executor-picker", { workflowId: "w" }, ["workflowId"]],
@@ -30,7 +32,18 @@ test("AC-204: the actual placement port rejects an oversized blocker before time
   const port = createPort(() => ({ agents: { ref: () => ({ timeline: { append: async item => calls.push(structuredClone(item)) } }) } }));
   await assert.rejects(port.placementPicker("P", "w", { number: 2, title: "other", env: "private" }));
   assert.deepEqual(calls, []);
-  assert.deepEqual(Object.keys(timelineCardSchemas).sort(), ["executor-coordination", "executor-picker", "general-agent", "mode-picker", "placement-picker"]);
+  assert.deepEqual(Object.keys(timelineCardSchemas).sort(), ["executor-coordination", "executor-picker", "follow-up-wait", "general-agent", "mode-picker", "placement-picker", "push-approval"]);
+});
+
+test("REQ-69E0-16: wait cards carry only the pinned wait and reject anything else", () => {
+  const wait = { workflowId: "w", generation: 2, stage: "scope", hash: "a".repeat(64) };
+  assert.deepEqual(timelineCardSchemas["follow-up-wait"].parse(wait), wait);
+  for (const stage of ["limit", "blocked"]) assert.equal(timelineCardSchemas["follow-up-wait"].parse({ ...wait, stage }).stage, stage);
+  assert.throws(() => timelineCardSchemas["follow-up-wait"].parse({ ...wait, stage: "reviewing" }));
+  assert.throws(() => timelineCardSchemas["follow-up-wait"].parse({ ...wait, title: "extra" }));
+  const push = { workflowId: "w", key: "k" };
+  assert.deepEqual(timelineCardSchemas["push-approval"].parse(push), push);
+  assert.throws(() => timelineCardSchemas["push-approval"].parse({ ...push, targets: [] }));
 });
 
 
@@ -55,4 +68,11 @@ test("AC-204: the client-transformed workflow card also rejects unknown outer da
   const data = { decision: { status: "note", summary: "summary", next: "", handoff: "context", checks: [] }, raw: "report", prose: "text" };
   assert.deepEqual(Object.keys(workflowCardSchema.parse(data)).sort(), ["decision", "prose", "raw"]);
   assert.equal(workflowCardSchema.safeParse({ ...data, env: "private" }).success, false);
+});
+
+test("REQ-69E0-16: the push card's canonical targets hash to the server approval fingerprint", () => {
+  const plain = { repository: "/r", remote: "origin", branch: "main", commit: "a".repeat(40) };
+  const snapshot = { ...plain, repository: "/p", commit: "b".repeat(40), snapshot: { developmentCommit: "c".repeat(40) } };
+  for (const targets of [[plain], [snapshot, plain], [plain, snapshot]])
+    assert.equal(createHash("sha256").update(pushTargetsCanonical(targets)).digest("hex"), pushReviewKey(targets));
 });

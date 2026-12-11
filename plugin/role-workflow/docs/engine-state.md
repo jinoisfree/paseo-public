@@ -108,6 +108,16 @@
 3. 같은 ID의 pending이 있고 최신 턴이 보존 응답이거나 아직 처리되지 않은 턴·읽을 수 없는 이력이면: 재개 메시지가 **없으면** planIssue와 pending을 그대로 두고 needs_input이며(나중 재개에서 대조가 성공할 수 있음) detail에 "메시지를 붙여 재개하면 보존한 계획 응답을 버리고 계획을 다시 요청합니다."를 붙입니다. 메시지가 **있으면** 2와 같이 planIssue를 해제하고 그 pending을 메시지를 담은 계획 재요청 하나로 바꿉니다(화면에서 빠져나오는 길).
 4. pending도 inbox도 없으면 planIssue를 해제하고 계획 재요청 하나를 대기열에 넣습니다. 재개 메시지는 그 요청에 붙습니다. 재요청이 대기 중일 때 다시 재개해도 새 요청을 만들지 않습니다.
 
+### 사용자 대기 카드
+
+`save()`가 상태를 기록한 뒤 직렬 큐 밖에서 `waitCards`를 계산해 `port.ensureWaitCard`로 대화 타임라인에 카드를 올립니다. 저장 필드는 없습니다.
+
+- 후속 계획 검토가 `scope`·`limit`·`blocked`이면 계획 담당 대화에 `follow-up-wait`(ID `role-workflow-follow-up:<작업>:<세대>:<단계>:<계획 버전 지문>`).
+- `pushApprovalPending`이고 `pushTargets`가 있으면 승인 대기를 보고한 대화(재시작 뒤에는 계획 담당)에 `push-approval`(ID `role-workflow-push-approval:<작업>:<pushReviewKey>`).
+- 은퇴 병렬·전달 복구 대기 작업, 없거나 보관된 대화에는 올리지 않습니다.
+- 존재 확인(`server/timeline-cards.ts`의 `createWaitCardPresence`)은 그 ID의 카드를 만나면 있음, 이력 끝(`hasOlder` 없음)에서만 없음으로 확정합니다. 한 시도는 25쪽·20초까지이고 이어 읽을 위치와 확정한 ID는 프로세스 메모리에만 둡니다. 확정하지 못하거나 게시가 실패하면 상태를 바꾸지 않고 다음 저장 때 다시 시도합니다.
+- 카드는 현재 상태를 읽어 그리며, 후속 검토 카드의 선택은 카드 자료의 값을 `expect`로 보냅니다. 푸시 카드는 승인 화면을 열 뿐 푸시를 실행하지 않습니다.
+
 ### 구현 담당 배치 대기
 
 `placeExecutor`는 첫 배치에서 겹치는 미완료 쓰기 작업이 없으면 `isolation: shared`를 저장합니다. 겹치면 `executorPlacement` 설정에 따라 worktree를 만들거나, 선택 대기(`placement.stage: choice`, isolation undecided), 기다리기(`placement.stage: waiting`, isolation shared)로 남깁니다. worktree를 만들 수 없으면 사유와 함께 기다립니다. `prepareMember`는 대기 중 실행 대화 생성을 보류하고 매번 writer/scopes로 미완료 겹침을 다시 계산합니다. `selectPlacement` RPC는 선택 대기에서만 결정을 저장하고 진행합니다. 겹침이 사라지면 탭을 생성·전달하며, 기존 `clearToExecute`의 실행 중 충돌 보호도 이어서 적용합니다. 기존 shared/worktree 결정과 교체 실행 담당은 다시 선택하지 않습니다.
@@ -136,7 +146,7 @@
 | `agent.permission.before/after` | `permission`, `permissionResolved` | 선택·모드 질문 |
 | `agent.archive.after` | `archived` | 보관 처리 |
 | 3초 주기 | `tick` → `tidyWorkflow`(푸시 재시도, 일반 전환, quota·transient) → `stepWorkflow`(`observe`/`recover`/`advance`) | |
-| RPC(`shared/contracts.ts`) | `status`, `control`, `selectMode`, `selectExecutor`, `selectPlacement`, `selectPlanReview`, `cancelImplementationReservation`, `followUpAction`, `answerCoordination`, `configure`, `forgetProject`, `setRepositories`, `setProgress`, `retitle`, `adoptReviewPins`, `archiveFinished`, `preparePush`·`executePush`·`recheckPush`, `models`, `reviewOptions`, `folderList`, `testNotification` | |
+| RPC(`shared/contracts.ts`) | `status`, `control`, `selectMode`, `selectExecutor`, `selectPlacement`, `selectPlanReview`, `cancelImplementationReservation`, `followUpAction`(선택 입력 `expect: {generation, stage, hash}`: 있으면 진입점에서 어떤 변경보다 먼저 현재 후속 검토와 대조하고 다르면 상태를 바꾸지 않고 거절), `answerCoordination`, `configure`, `forgetProject`, `setRepositories`, `setProgress`, `retitle`, `adoptReviewPins`, `archiveFinished`, `preparePush`·`executePush`·`recheckPush`, `models`, `reviewOptions`, `folderList`, `testNotification` | |
 
 ## 6. 모듈 구성
 
