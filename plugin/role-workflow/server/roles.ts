@@ -1,12 +1,17 @@
 import { agentRulesBlock } from "./rules";
 import type { WorkflowRole } from "../shared/assignment";
-import { FEDERATED_ONLY, automationBlock, planReviewProtocol, stripManagedBlocks } from "./protocol";
+import { CODEX_QUESTION_TOOL, FEDERATED_ONLY, automationBlock, planReviewProtocol, stripManagedBlocks } from "./protocol";
 import { DEFAULT_REVIEW_ROUNDS } from "../shared/plan-review";
 
 const START = "<paseo-role-workflow-v1>";
 const END = "</paseo-role-workflow-v1>";
 const BLOCK = /<paseo-role-workflow-v1>[\s\S]*?<\/paseo-role-workflow-v1>/gu;
 const NAMES: Record<string, string> = { claude: "Claude", codex: "Codex" };
+
+/** Contract 10: points at the question rule (rules/00-common.md section 10) without copying its body. */
+export function askPointer(provider: string): string {
+  return `사용자에게 결정·승인·선택을 요청할 때는 채팅 문장 대신 질문 도구로 묻고 규칙 00-common.md 10절을 따른다.${provider === "codex" ? ` ${CODEX_QUESTION_TOOL}` : ""}`;
+}
 
 export function reviewerInstructions(): string {
   return `당신은 계약7 첫 계획의 읽기 전용 계획 검증 담당(reviewer)이다. 계약9에서는 구현 뒤 계획 담당이 검증을 요청한 후속 계획도 같은 기준으로 검토한다. 파일 수정·커밋·푸시·다른 에이전트 실행을 금지한다. plan-review.md는 계획 담당이 쓴다.
@@ -69,7 +74,7 @@ export function appendRoleInstructions(
   provider: string,
   existing?: string,
   role?: WorkflowRole,
-  options: { automated?: boolean; gated?: boolean; sharedRoles?: boolean } = {},
+  options: { automated?: boolean; gated?: boolean; sharedRoles?: boolean; ask?: boolean } = {},
 ): string | undefined {
   if (provider !== "claude" && provider !== "codex") return existing;
   const counterpart = options.sharedRoles
@@ -81,10 +86,11 @@ export function appendRoleInstructions(
     role === "reviewer" ? reviewerInstructions() : (role ?? (provider === "claude" ? "plan" : "execute")) === "plan"
       ? plannerInstructions(counterpart, automated)
       : executorInstructions(counterpart, automated);
+  const asks = options.ask && role === "plan" ? `\n${askPointer(provider)}` : "";
 
   // Reapplying the plugin replaces its own block, preserving the caller's instructions.
   const original = (existing ?? "").replace(BLOCK, "").trim();
-  const block = `${START}\n${options.gated ? `${FEDERATED_ONLY}\n` : ""}${instructions}\n${END}`;
+  const block = `${START}\n${options.gated ? `${FEDERATED_ONLY}\n` : ""}${instructions}${asks}\n${END}`;
   return original ? `${original}\n\n${block}` : block;
 }
 
@@ -115,6 +121,8 @@ export function composePrompt(
     automated: parts.automated,
     gated,
     sharedRoles: parts.sharedRoles,
+    // A contract 10 mode block already carries the pointer; a planner without one gets it here.
+    ask: (parts.contract ?? 0) >= 10 && !parts.mode,
   })!;
   return (parts.automated ? role + "\n" + automationBlock(gated, parts.contract) : role) + (parts.trailing ?? "");
 }
@@ -145,7 +153,7 @@ export function composeCurrentPrompt(
 ${currentChoice}
 일반개발: 최초 대화와 처음 설정한 모델·추론으로 직접 조사·구현·자체 검증한다. 아래 연합개발 전용 블록, 구현 담당 선택, 상태 블록·인계 문서는 적용하지 않는다. 검증은 자체 점검으로 표시한다.
 연합개발: 최초 대화는 기획·설계·검증 담당이고 구현은 사용자가 화면에서 고른 별도 대화가 맡는다. 최초 담당의 모델·추론을 바꾸지 않는다. 질문·설명 요청에는 note로 답하며 설명 요청만으로 구현 승인으로 보지 않는다.
-${contract >= 8 ? "병렬개발: 연합개발과 같다. 목적은 겹치지 않는 부분을 하위 에이전트가 동시에 개발해 시간을 줄이는 것이므로, 계획 담당은 최대한 동시에 진행되게 나누되 나눈 탓에 겹치는 수정·검토가 늘면 나누지 않으며, 구현 전 plan 상태 블록마다 branches(갈래)를 반드시 넣고 구현 담당은 갈래마다 사용자가 고른 모델·추론의 하위 에이전트를 반드시 써서 같은 폴더에서 담당 파일만 구현한다.\n" : ""}정한 진행 방식은 이 작업 도중 바꾸지 않고(다른 방식은 새 작업) 압축 뒤에도 유지한다.
+${contract >= 8 ? "병렬개발: 연합개발과 같다. 목적은 겹치지 않는 부분을 하위 에이전트가 동시에 개발해 시간을 줄이는 것이므로, 계획 담당은 최대한 동시에 진행되게 나누되 나눈 탓에 겹치는 수정·검토가 늘면 나누지 않으며, 구현 전 plan 상태 블록마다 branches(갈래)를 반드시 넣고 구현 담당은 갈래마다 사용자가 고른 모델·추론의 하위 에이전트를 반드시 써서 같은 폴더에서 담당 파일만 구현한다.\n" : ""}${contract >= 10 ? `${askPointer(provider)}\n` : ""}정한 진행 방식은 이 작업 도중 바꾸지 않고(다른 방식은 새 작업) 압축 뒤에도 유지한다.
 </paseo-work-mode-v${version}>`;
   if (mode === "general")
     return [original, agentRulesBlock(rulesReadme), modeBlock, trailing].filter(Boolean).join("\n\n");

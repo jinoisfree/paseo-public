@@ -212,3 +212,38 @@ test("AC-206: design records automatic interactions and verification checks defa
   assert.ok(RULES["10-planning.md"].includes("새 기능이 기존 자동 동작(보관·고정·푸시·압축·알림 등)과 같은 자원을 다루면, 그 상호작용과 단일 책임 위치를 설계에 적는다"));
   assert.ok(RULES["30-verification.md"].includes("기본 설정 시나리오 검증 여부를 확인하고, 시험 대역의 인자 가공 여부를 확인한다"));
 });
+
+// REQ-69E0-15: one original (00-common section 10) tells every role to ask the user through the question tool.
+function reportSection() {
+  return RULES["00-common.md"].split("## 10. 보고")[1] ?? "";
+}
+const ASK_RULE = "사용자의 결정·승인·선택이 필요하면 채팅 본문에 요청 문장을 쓰는 대신 질문 도구로 묻는다";
+
+test("REQ-15.AC-01-T1: section 10 asks through the question tool with fixed exceptions and no copies", () => {
+  const report = reportSection();
+  assert.ok(report.includes(ASK_RULE), "question tool rule");
+  assert.match(report, /모든 진행 방식\(일반개발·연합개발·병렬개발\)/);
+  assert.match(report, /선택지는 2~4개이고 추천을 첫 번째에 두며, 각 선택의 영향을 설명란에 적고 직접 입력을 열어 둔다/);
+  assert.match(report, /서로 독립된 질문은 한 번에 최대 4개까지 묶는다/);
+  assert.match(report, /본문에는 판단에 필요한 근거만 쓰고 같은 요청 문장을 반복하지 않는다/);
+  assert.match(report, /① 질문 도구가 없거나 호출이 실패하면 채팅으로 묻고 기다린다\. 조용히 기본값으로 진행하지 않는다/);
+  assert.match(report, /② 플러그인 화면·카드가 받는 승인\(푸시 승인, 구현 담당 선택, 범위 밖 계획 승인, 검토 한도 뒤 결정\)은 질문 도구로 대신 받지 않고 호스트가 대화에 올리는 카드로 받는다/);
+  assert.match(report, /③ 구현 담당은 종전대로 `coordination_submit`으로 등록한다/);
+  assert.match(report, /④ 계획 검증 담당은 사용자에게 묻지 않는다/);
+  assert.match(report, /질문 도구로 답을 받아 진행할 수 있으면 그 턴에서 계속하고, 질문 도구를 쓸 수 없거나 답 없이 끝났을 때만 `input`으로 멈춘다\. 푸시 승인 대기의 `input`은 그대로다/);
+  for (const [name, body] of Object.entries(RULES)) {
+    if (name === "00-common.md") continue;
+    for (const phrase of [ASK_RULE, "채팅 본문에 요청 문장", "호스트가 대화에 올리는 카드로 받는다", "답 없이 끝났을 때만"]) {
+      assert.ok(!body.includes(phrase), `${name} copies: ${phrase}`);
+    }
+  }
+});
+
+test("REQ-15.AC-01b-T1: fixed-label questions take priority over the general recommendation rule", () => {
+  const report = reportSection();
+  assert.match(report, /추천을 첫 번째에 두며/);
+  assert.match(report, /플러그인·규칙이 제목·라벨·순서를 고정했거나 추천을 금지한 질문은 그 규칙이 이 일반 규칙보다 우선하며, "추천을 첫 번째에"와 추천 근거 표시를 적용하지 않는다/);
+  assert.match(report, /진행 방식 질문\(고정 라벨, 라벨에 추천 표시 금지\)/);
+  assert.match(report, /계획 검증 질문\(`켜기`·`끄기` 고정 라벨·순서, 위험도로 추천하지 않음\)/);
+  assert.match(report, /이전 계약의 구현 담당 3질문/);
+});

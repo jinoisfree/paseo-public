@@ -126,3 +126,83 @@ test("automated role blocks refer to role documents without embedding rule bodie
     assert.doesNotMatch(prompt, /핵심 수학 알고리즘|단일 세션 검증|REQ\/AC|위험도.*기준 예시/);
   }
 });
+
+// Captured at f79a8fa before REQ-69E0-15; contract 9 and older prompts must not change.
+const PROMPT_BASE_7_9 = JSON.parse(
+  (await import("node:fs")).readFileSync(new URL("./fixtures/prompt-contract-7-9-base.json", import.meta.url), "utf8"),
+);
+const MODES = ["undecided", "general", "federated"];
+const PROVIDERS = ["claude", "codex"];
+
+test("REQ-15.AC-06-T1 contract 7 and 9 current prompts equal the f79a8fa capture", async () => {
+  const { composeCurrentPrompt } = await import("../server/roles.ts");
+  let compared = 0;
+  for (const contract of [7, 9])
+    for (const mode of MODES)
+      for (const provider of PROVIDERS) {
+        const key = `current/${contract}/${mode}/${provider}`;
+        assert.equal(typeof PROMPT_BASE_7_9[key], "string", key);
+        assert.equal(
+          composeCurrentPrompt(provider, undefined, mode, "<README>", "<SELECTION>", "<TITLES>", contract),
+          PROMPT_BASE_7_9[key],
+          key,
+        );
+        compared++;
+      }
+  assert.equal(compared, 12);
+});
+
+test("REQ-15.AC-01b-T1 contract 10 keeps the fixed plan-review and mode question wording", async () => {
+  const { composeCurrentPrompt } = await import("../server/roles.ts");
+  for (const provider of PROVIDERS)
+    for (const mode of MODES) {
+      const text = composeCurrentPrompt(provider, undefined, mode, "<README>", "<SELECTION>", "<TITLES>", 10);
+      assert.ok(text.includes("위험도에 따라 자동으로 켜거나 추천하지 않는다."), `${mode}/${provider}`);
+      assert.ok(
+        text.includes(
+          "끝낼 때는 질문 도구로 진행 방식을 선택하세요/방식 질문에 정확히 일반개발, 연합개발, 병렬개발, 개발 안 함을 제시하고, 같은 호출에 두 번째 질문 계획 검증을 켤까요?(header: 계획검증; 선택지 라벨: 켜기, 끄기)를 함께 낸다.",
+        ),
+        `${mode}/${provider}`,
+      );
+    }
+  const undecided = composeCurrentPrompt("claude", undefined, "undecided", "<README>", "", "", 10);
+  assert.ok(undecided.includes("질문/header: 진행 방식을 선택하세요/방식. 제목은 그대로 쓰고 설명은 제목 밖에 둔다."));
+  assert.ok(undecided.includes("선택지는 정확히 브레인스토밍, 일반개발, 연합개발, 병렬개발이다."));
+});
+
+// The one sentence that points at the question rule in rules/00-common.md section 10.
+const ASK_POINTER = "00-common.md 10절";
+const count = (text, needle) => text.split(needle).length - 1;
+
+test("REQ-15.AC-03-T1 contract 10 conversation prompts point at the question rule exactly once", async () => {
+  const { composeCurrentPrompt } = await import("../server/roles.ts");
+  for (const provider of PROVIDERS)
+    for (const mode of MODES) {
+      const text = composeCurrentPrompt(provider, undefined, mode, "<README>", "<SELECTION>", "<TITLES>", 10);
+      assert.equal(count(text, ASK_POINTER), 1, `${mode}/${provider}`);
+      assert.equal(count(text, "request_user_input_async"), provider === "codex" ? 1 : 0, `${mode}/${provider}`);
+      // The rule body stays in the rules file.
+      assert.ok(!text.includes("2~4개"), `${mode}/${provider}`);
+    }
+  for (const contract of [7, 9])
+    for (const provider of PROVIDERS)
+      assert.equal(
+        count(composeCurrentPrompt(provider, undefined, "federated", "<README>", "", "", contract), ASK_POINTER),
+        0,
+      );
+  // A contract 10 planner without a work-mode block carries the pointer in its role block;
+  // the executor registers questions through coordination_submit and the reviewer never asks.
+  const { composePrompt } = await import("../server/roles.ts");
+  for (const provider of PROVIDERS) {
+    const plan = composePrompt(provider, undefined, { role: "plan", automated: true, sharedRoles: true, contract: 10 });
+    assert.equal(count(plan, ASK_POINTER), 1, provider);
+    assert.ok(plan.indexOf(ASK_POINTER) < plan.indexOf("</paseo-role-workflow-v1>"), provider);
+    assert.equal(count(plan, "request_user_input_async"), provider === "codex" ? 1 : 0, provider);
+    for (const role of ["execute", "reviewer"])
+      assert.equal(
+        count(composePrompt(provider, undefined, { role, automated: true, sharedRoles: true, contract: 10 }), ASK_POINTER),
+        0,
+        `${role}/${provider}`,
+      );
+  }
+});

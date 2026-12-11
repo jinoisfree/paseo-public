@@ -377,3 +377,21 @@ test("no-push completion round-trips without impersonating a push", async () => 
   assert.equal(stripTitleDecor(title), "조사");
   assert.match(progressPrompt(), /미푸시 변경/);
 });
+
+test("REQ-15.AC-03-T1 the contract 10 input status is limited to when the question tool cannot answer", () => {
+  const OLD_INPUT =
+    "- 사용자 정보·승인 필요, 요청이 불명확하거나 자동 진행 중단 요청으로 사용자의 답이 있어야만 진행할 수 있으면 input. next에는 필요한 질문을 쓴다.";
+  for (const gated of [false, true]) {
+    const ten = automationBlock(gated, 10);
+    assert.ok(!ten.includes(OLD_INPUT));
+    assert.match(ten, /질문 도구를 쓸 수 없거나 답 없이 끝났을 때만 input/);
+    assert.match(ten, /푸시 승인 대기는 종전대로 input으로 기다린다/);
+    // The rule body and its pointer live in the rules file and the work-mode block, not here.
+    assert.ok(!ten.includes("00-common.md 10절"));
+    assert.equal(ten.split("<paseo-workflow>").length, 2);
+    // Contract 9 and older keep the previous wording.
+    for (const contract of [0, 7, 9]) assert.ok(automationBlock(gated, contract).includes(OLD_INPUT), String(contract));
+  }
+  // The push approval wait still stops with input.
+  assert.match(pushApprovalPrompt(), /승인 요청 상태에서 연합개발은 input으로 기다린다/);
+});

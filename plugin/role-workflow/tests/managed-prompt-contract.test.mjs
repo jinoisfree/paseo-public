@@ -92,3 +92,26 @@ test("REQ-02.AC-02-T1 contract 7 keeps its wording and a missing contract keeps 
   for (const [name, input] of Object.entries(BASE_CASES))
     assert.equal(await prompt(input), BASE[name], name);
 });
+
+// Captured at f79a8fa before REQ-69E0-15 with the same host() harness.
+const PROMPT_BASE_7_9 = JSON.parse(
+  await readFile(new URL("./fixtures/prompt-contract-7-9-base.json", import.meta.url), "utf8"),
+);
+
+test("REQ-15.AC-06-T1 contract 7 and 9 managed prompts equal the f79a8fa capture", async (t) => {
+  const prompt = await host(t);
+  let compared = 0;
+  for (const contract of ["7", "9"])
+    for (const role of ["plan", "execute", "reviewer"])
+      for (const provider of ["claude", "codex"]) {
+        const key = `managed/${contract}/${role}/${provider}`;
+        assert.equal(typeof PROMPT_BASE_7_9[key], "string", key);
+        const text = await prompt({
+          provider,
+          env: { ...MANAGED, PASEO_ROLE_WORKFLOW_ROLE: role, PASEO_ROLE_WORKFLOW_CONTRACT: contract },
+        });
+        assert.equal(text, PROMPT_BASE_7_9[key], key);
+        compared++;
+      }
+  assert.equal(compared, 12);
+});
