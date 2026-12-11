@@ -15,7 +15,7 @@
 | → paused / needs_input | `answered`, `driven` | 실패 턴(취소면 needs_input) |
 | → needs_input | `act`(input 결정), `overrule`(input일 때 queued를 `held`로 보관), `read`(상태 블록 오류가 재요청 후에도 남음), `reassessRepeatedPlan`(같은 계획 3회), `recover`(sent 응답을 이미 처리함) | |
 | → completed | `complete` | 판정 통과. 계약3 이상에서 문제가 있으면 needs_input |
-| → error | `advance`·`stepWorkflow` 예외, 압축 실패(`startCompaction`, `maintainStandalone`) | |
+| → error | `advance` 예외, `stepWorkflow`(대화 조회 3회 연속 실패), `applyPlacement`(worktree 배치 실패), `applyRecovery`(원본 실패 확인 뒤 재시도 예약을 먼저 error로 저장, 재전송이 확인되지 않으면 error 유지), `control(resume)`(압축 오류가 남음), 압축 실패(`startCompaction`, `maintainStandalone`, `tick`의 유지보수 확인 실패) | |
 | error → active | `retryCompaction`, `control(resume)` | |
 | 자동 재개 | `retryQuota`, `retryTransient` → `resume(w, "", true)` | 실패하면 원래 상태로 되돌림 |
 
@@ -36,7 +36,8 @@
 | → queued | `queue` | |
 | queued → sending | `deliver` | `turns++`, 먼저 저장한 뒤 `port.send` |
 | sending → sent | `deliver`, `confirmDelivery` | 기록에 `pending.id`가 있을 때만. 없으면 throw하고 다시 보내지 않음 |
-| sending → queued | `resend` | `control(resend)`에서만. 대화가 조용하고 기록에 없을 때 같은 ID로 다시 보냄 |
+| sending → queued | `resend`, `followUpResend` | 사용자의 다시 보내기(`control(resend)`, 후속 검토 재시도)에서만. 대화가 조용하고 기록에 없을 때 같은 ID로 다시 보냄 |
+| (새 ID) → queued | `applyRecovery` | 원본 실패가 확인된 일반 전달의 재시도. 새 ID를 `recoveryCheck.retryId`에 기록 |
 
 **전송 중 크래시·시간 초과**
 - `deliver`가 `sending`을 만나면 `confirmDelivery`로 처리합니다. 확인이 안 되면 error 상태가 됩니다.
@@ -97,8 +98,15 @@
 | `transientPause` | `recordTransient` | 수동 재개, `started`(자동이 아닌 턴), 시도 5회 후, `stopTransient`, 설정 끔 |
 | 왕복·응답 한도 | `deliver`, `plan` | 수동 재개만 횟수를 0으로 되돌립니다. 자동 재개는 한도에서 멈춥니다(`retryQuota`, `transientBlock`). |
 | `held` | `overrule` | `act`(계획 담당 결정으로 복원·폐기), `complete`, `generalize` |
-| `asker` | `act`(input), `overrule`, `selectionReady`, `complete` 등 | `record`, `answered`, `redirect`, `chatResume`, 선택 완료. 남아 있으면 메시지 없는 재개를 거부 |
-| `planIssue` | `beside` | `answered`, `prepareResume`(수신 확인) |
+| `asker` | `act`(input), `overrule`, `selectionReady`, `complete` 등 | `record`, `answered`, `beside`, `complete`, `redirect`, `retrySubagentReturn`, `returnSubagentResult`, `readPendingResult`·`coordinationTurn`(결과 전달), `approveExecutor`·`selectPlanReview`·선택 완료(`executor-choice`, `general-mode`, `plan-review`), 후속 검토 진행(`follow-up`). 남아 있으면 메시지 없는 재개를 거부 |
+| `planIssue` | `beside`(보존 중 새 plan 응답이 오면 최신 응답으로 바꾸고 이전 응답은 처리됨으로 표시) | `answered`, `prepareResume`(아래) |
+
+**보존한 계획 응답(`planIssue`)의 화면 재개.** 이력 대조가 성공하면 보존 응답을 inbox로 복원합니다. 실패하면 다음 순서로 판정합니다. 자동 재개(`retryQuota`, `retryTransient`)는 planIssue를 해제하지 않습니다.
+
+1. 처리 전 inbox가 있거나 다른 ID의 pending이 있으면 planIssue만 해제하고 보존 응답을 처리됨으로 표시합니다. 기존 요청과 응답은 그대로 이어지고(`queue`를 부르지 않음) detail에 "보존했던 계획 응답을 버렸습니다…"를 남깁니다. 이 경우 재개 메시지는 거부합니다(실을 요청이 없음).
+2. 같은 ID의 pending이 있고 계획 담당이 그 뒤 엔진이 처리한 다른 턴을 끝냈으면(대조가 다시 성공할 수 없음) planIssue를 해제하고 pending을 계획 재요청 하나로 바꿉니다.
+3. 같은 ID의 pending이 있고 최신 턴이 보존 응답이거나 아직 처리되지 않은 턴·읽을 수 없는 이력이면 planIssue와 pending을 그대로 두고 needs_input입니다(나중 재개에서 대조가 성공할 수 있음).
+4. pending도 inbox도 없으면 planIssue를 해제하고 계획 재요청 하나를 대기열에 넣습니다. 재개 메시지는 그 요청에 붙습니다. 재요청이 대기 중일 때 다시 재개해도 새 요청을 만들지 않습니다.
 
 ### 구현 담당 배치 대기
 
@@ -128,7 +136,7 @@
 | `agent.permission.before/after` | `permission`, `permissionResolved` | 선택·모드 질문 |
 | `agent.archive.after` | `archived` | 보관 처리 |
 | 3초 주기 | `tick` → `tidyWorkflow`(푸시 재시도, 일반 전환, quota·transient) → `stepWorkflow`(`observe`/`recover`/`advance`) | |
-| RPC | `control`, `selectExecutor`, `selectPlacement`, `configure`, 관리형 푸시 3종, `setProgress`, `setRepositories`, `archiveFinished`, `list` | |
+| RPC(`shared/contracts.ts`) | `status`, `control`, `selectMode`, `selectExecutor`, `selectPlacement`, `selectPlanReview`, `cancelImplementationReservation`, `followUpAction`, `answerCoordination`, `configure`, `forgetProject`, `setRepositories`, `setProgress`, `retitle`, `adoptReviewPins`, `archiveFinished`, `preparePush`·`executePush`·`recheckPush`, `models`, `reviewOptions`, `folderList`, `testNotification` | |
 
 ## 6. 모듈 구성
 

@@ -30,8 +30,8 @@ test("AT-ESN-05: the rules and README describe the contract 7 reservation", asyn
   const common = RULES["00-common.md"];
   const workflow = RULES["40-paseo-role-workflow.md"];
   const readme = await readFile(new URL("../../../README.md", import.meta.url), "utf8");
-  assert.match(common, /계약7.*미리 예약.*다시 고르지 않.*40-paseo-role-workflow 5절/);
-  assert.match(workflow, /계약6 첫 plan.*계약7.*미리 예약.*다시 고르지 않.*5절/);
+  assert.match(common, /미리 예약.*다시 고르지 않.*40-paseo-role-workflow 5절/);
+  assert.match(workflow, /첫 plan은 사용자가 그 계획을 보고 구현 담당을 고른 뒤 전달된다\. 구현 담당을 미리 예약했다면 다시 고르지 않는다\(5절\)/);
   assert.match(workflow, /`executionStart`.*`executorSelected=true`.*`reserved=true`.*구현 담당 선택을 다시 요구하지 않는다/);
   assert.match(readme, /연합개발의 구현 제품·모델·추론[^\n]*\n[^\n]*예약[^\n]*자동으로 시작/);
 });

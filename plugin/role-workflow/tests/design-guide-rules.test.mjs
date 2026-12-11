@@ -7,8 +7,11 @@ test("AC-1/2: design guide has one short original and stage links", () => {
  assert.ok(guide.trimEnd().split('\n').length <= 90);
  for (const text of ['소유 칸','공식 원본','쓰기 주체','수명','gh search repos|code|issues','GET','웹 검색','선택지 2~4개','파일로 쓰지 않음','개발 안 함','일반개발·개발 안 함','라이선스']) assert.ok(guide.includes(text), text);
  for (const file of ['README.md','00-common.md','10-planning.md','40-paseo-role-workflow.md']) assert.ok(RULES[file].includes('15-design-guide'),file);
- assert.match(RULES['00-common.md'],/신규 계약6\(계약5 \+ 브레인스토밍·첫 계획 승인\)/);
- assert.match(RULES['40-paseo-role-workflow.md'],/신규 등록은 계약7, 계약5 이하는 기존 동작/);
+ // New tasks register one current contract; older contracts keep their behaviour through one table (40 section 5.1).
+ assert.match(RULES['00-common.md'],/신규 작업은 계약10으로 등록하며, 기존 작업은 그 계약의 동작을 유지한다\(계약별 차이는 40-paseo-role-workflow 5\.1\)/);
+ assert.match(RULES['40-paseo-role-workflow.md'],/신규 작업은 모두 계약10으로 등록한다.*기존 작업은 그 계약의 동작을 유지한다/);
+ assert.match(RULES['40-paseo-role-workflow.md'],/\| 5 +\| 화면 선택은 있으나 브레인스토밍과 첫 계획 승인 게이트가 없다/);
+ assert.match(RULES['40-paseo-role-workflow.md'],/\| 6 +\| 브레인스토밍과 첫 계획 승인 게이트는 있으나 계획 검증\(reviewer\)과 구현 예약이 없다/);
 });
 
 // v3.6 restored specification: protect the entire manual rather than only its title.
