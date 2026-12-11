@@ -101,6 +101,43 @@ test('a transient retry uses a previously bound failure when projected history o
   assert.equal((await x.follow()).round, 1);
 });
 
+for (const [reservation, failure] of [['quotaPause', quota('reviewer')], ['transientPause', transient]]) {
+  test(`${reservation} stops after five unproven review reads and preserves the receipt for later recovery`, async t => {
+    const x = await failedReviewReceipt(t, failure), { f, reviewer, pending, reads } = x;
+    const before = [received(f, reviewer).length, received(f, x.planner).length], readCount = reads.length;
+    x.setReadWithoutHook(() => ({ kind: 'waiting', reason: 'turn-ambiguous' }));
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      x.advance(24 * HOUR);
+      await quiet(x);
+      assert.equal(reads.length, readCount + attempt);
+      assert.equal((await f.live()).status, attempt < 5 ? 'paused' : 'needs_input');
+    }
+    const stopped = await f.live();
+    assert.equal(stopped.asker, 'reviewer');
+    assert.match(stopped.detail, /turn-ambiguous.*후속 검토 재시도/);
+    assert.equal(stopped[reservation]?.sourcePendingId, pending.id);
+    assert.deepEqual(stopped.followUp.pending, pending);
+    assert.equal(stopped.followUp.verdict, null);
+
+    await f.restart();
+    x.advance(24 * HOUR);
+    await quiet(x);
+    assert.equal(reads.length, readCount + 5, 'the automatic lookup stays stopped across restart');
+    assert.equal((await f.live())[reservation]?.sourcePendingId, pending.id);
+    assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], before);
+
+    const turnId = 'late-bound-reviewer-turn';
+    x.setReadWithoutHook(() => ({ kind: 'settled', receiptId: pending.id, turnId, outcome: 'completed',
+      history: { key: 'late-bound-reviewer-result', turnId, text: block('result', { planReview: verdict(pending.hash) }),
+        failed: null, messageIds: [pending.id], messageTurns: { [pending.id]: turnId } } }));
+    if (reservation === 'quotaPause') await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+    else assert.ok((await f.engine.followUpAction({ id: f.id, action: 'retry' })).ok);
+    assert.equal((await x.follow()).verdict?.verdict, 'APPROVED');
+    assert.equal((await f.live())[reservation], null);
+    assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], [before[0], before[1] + 1]);
+  });
+}
+
 for (const stop of ['automatic quota recovery off', 'user pause']) {
   test(`a pending reviewer receipt preserves ${stop}`, async t => {
     const x = await failedReviewReceipt(t), { f, reviewer, pending } = x;

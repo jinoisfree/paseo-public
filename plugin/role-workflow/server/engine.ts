@@ -3974,7 +3974,7 @@ export class WorkflowEngine {
     if (reason === "running") return;
     if (w.recoveryCheck && w.recoveryCheck.nextCheckAt > this.now()) return;
     const detail = `후속 검토 원본 확인 대기 (${reason})`;
-    if ((w.recoveryCheck?.attempts ?? 0) >= 4 && !w.quotaPause && !w.transientPause) {
+    if ((w.recoveryCheck?.attempts ?? 0) >= 4) {
       w.status = "needs_input";
       w.asker = "reviewer";
       this.touch(w, `${detail}. 대화의 전달 내역을 확인한 뒤 후속 검토 재시도를 사용하세요.`);
