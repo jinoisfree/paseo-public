@@ -75,7 +75,10 @@ def backup_root(config=None):
 
 
 def protected_result_delivery(directory, workflow):
-    """Read the current result-delivery generation selected by the workflow row."""
+    """Read the current result-delivery generation selected by the workflow row.
+
+    Returns False without a pointer, otherwise the validated generation record (always truthy).
+    """
     detail = workflow.get('detail')
     prefix = '[result-delivery:'
     if not isinstance(detail, str) or prefix not in detail:
@@ -110,7 +113,18 @@ def protected_result_delivery(directory, workflow):
     executor = inner.get('execute') if isinstance(inner, dict) and inner.get('id') == owner else None
     if not isinstance(executor, dict) or executor.get('id') != record['agentId']:
         raise ValueError('Invalid result-delivery workflow; update refused')
-    return True
+    return record
+
+
+# The engine's stopped states: a user pause and the result-wait limit. `error` may auto-resume, so it stays busy.
+STOPPED_RESULT_WAIT = ('paused', 'needs_input')
+
+
+def result_delivery_holds_update(record):
+    """A stopped workflow still awaiting its executor's result does not hold an update back."""
+    # The state row is always a safe wait; the workflow's real status is the snapshot inside the generation.
+    status = record['workflow'].get('status')
+    return not (record['phase'] == 'awaiting' and isinstance(status, str) and status in STOPPED_RESULT_WAIT)
 
 
 def busy_workflows(home):
@@ -164,8 +178,9 @@ def busy_workflows(home):
         family_id = w.get('id')
         number = w.get('number', family_id or '번호 미확인')
         plan = w.get('plan')
-        if protected_result_delivery(file.parent, w):
-            if number not in blocked:
+        delivery = protected_result_delivery(file.parent, w)
+        if delivery:
+            if result_delivery_holds_update(delivery) and number not in blocked:
                 blocked.append(number)
             continue
         # A contract 8·9 parallel task is retired: it is kept read-only, never driven, and never holds an update back.

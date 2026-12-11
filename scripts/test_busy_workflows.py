@@ -8,11 +8,17 @@ from unittest import mock
 import public_runtime
 
 
-def protected_fixture(directory, generation=1, phase='awaiting'):
+ABSENT = object()
+
+
+def protected_fixture(directory, generation=1, phase='awaiting', status=ABSENT):
     owner = 'protected'
     executor = {'id':'executor'}
+    inner = {'id':owner,'execute':executor}
+    if status is not ABSENT:
+        inner['status'] = status
     record = {'format':1,'workflowId':owner,'generation':generation,'agentId':executor['id'],
-              'deliveryId':'instruction','phase':phase,'workflow':{'id':owner,'execute':executor}}
+              'deliveryId':'instruction','phase':phase,'workflow':inner}
     raw = json.dumps(record).encode()
     path = directory/'result-delivery'/owner/f'{generation}.json'
     path.parent.mkdir(parents=True,exist_ok=True)
@@ -74,6 +80,96 @@ class BusyWorkflowsTests(unittest.TestCase):
             raw = json.dumps(changed).encode()
             path.write_bytes(raw)
             check({**row,'detail':f'[result-delivery:v1:1:{sha256(raw).hexdigest()}]'}, 'Invalid result-delivery generation')
+
+    def test_stopped_awaiting_delivery_does_not_hold_update(self):
+        """T04-1 / REQ-E14C-04 AC-01: only an awaiting record whose workflow is paused or needs_input is released."""
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            sending = {'id':'sending','number':44,'status':'active','pending':{'stage':'sending'}}
+            for status in ('paused', 'needs_input'):
+                with self.subTest(status=status):
+                    row, _ = protected_fixture(directory, status=status)
+                    state.write_text(json.dumps({'workflows':[row]}))
+                    self.assertEqual(public_runtime.busy_workflows(temporary), [])
+                    # Other workflows are still judged as before.
+                    state.write_text(json.dumps({'workflows':[row,sending]}))
+                    self.assertEqual(public_runtime.busy_workflows(temporary), [44])
+
+    def test_running_or_unknown_awaiting_delivery_holds_update(self):
+        """T04-1 / REQ-E14C-04 AC-02: any other status, including none or a non-string, stays busy."""
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            for status in ('active', 'error', 'completed', '', 'stopped', 'Paused', ' paused', ABSENT, None, 3, ['paused']):
+                with self.subTest(status=status):
+                    row, _ = protected_fixture(directory, status=status)
+                    state.write_text(json.dumps({'workflows':[row]}))
+                    self.assertEqual(public_runtime.busy_workflows(temporary), [45])
+
+    def test_captured_or_forwarding_delivery_holds_update_whatever_the_status(self):
+        """T04-1 / REQ-E14C-04 AC-02: a captured result or one being forwarded is busy even when stopped."""
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            for phase in ('captured', 'forwarding'):
+                for status in ('paused', 'needs_input'):
+                    with self.subTest(phase=phase, status=status):
+                        row, _ = protected_fixture(directory, phase=phase, status=status)
+                        state.write_text(json.dumps({'workflows':[row]}))
+                        self.assertEqual(public_runtime.busy_workflows(temporary), [45])
+
+    def test_stopped_delivery_corruption_still_refuses_update(self):
+        """T04-1 / REQ-E14C-04 AC-03: every existing refusal holds even when the stored workflow is stopped."""
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            def check(row, reason):
+                state.write_text(json.dumps({'workflows':[row]}))
+                with self.assertRaisesRegex(ValueError, reason):
+                    public_runtime.busy_workflows(temporary)
+
+            for status in ('paused', 'needs_input'):
+                with self.subTest(status=status):
+                    row, path = protected_fixture(directory, status=status)
+                    check({**row,'detail':row['detail']+' trailing'}, 'Invalid result-delivery pointer; update refused')
+                    check({**row,'id':'../protected'}, 'Invalid result-delivery pointer; update refused')
+                    check({**row,'plan':None}, 'Invalid result-delivery guard; update refused')
+                    raw = path.read_bytes()
+                    record = json.loads(raw)
+                    for key, value in (('phase','ended'), ('ended',True), ('workflowId','other')):
+                        changed = json.dumps({**record, key:value}).encode()
+                        path.write_bytes(changed)
+                        check({**row,'detail':f'[result-delivery:v1:1:{sha256(changed).hexdigest()}]'},
+                              'Invalid result-delivery generation; update refused')
+                    changed = json.dumps({**record,'workflow':{**record['workflow'],'execute':{'id':'stranger'}}}).encode()
+                    path.write_bytes(changed)
+                    check({**row,'detail':f'[result-delivery:v1:1:{sha256(changed).hexdigest()}]'},
+                          'Invalid result-delivery workflow; update refused')
+                    path.write_bytes(raw+b' ')
+                    check(row, 'fingerprint mismatch; update refused')
+                    undecodable = b'\xff'
+                    path.write_bytes(undecodable)
+                    check({**row,'detail':f'[result-delivery:v1:1:{sha256(undecodable).hexdigest()}]'},
+                          'Invalid result-delivery data; update refused')
+                    path.unlink()
+                    check(row, 'Cannot read result-delivery generation 1; update refused')
+
+    def test_unprotected_judgement_is_unchanged_beside_a_stopped_delivery(self):
+        """T04-1 / REQ-E14C-04 AC-04: active sends, follow-up review and retired families are judged as before."""
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            row, _ = protected_fixture(directory, status='paused')
+            retired = {'id':'retired','number':43,'status':'active','pending':{'stage':'sending'},
+                       'plan':{'id':'rollback-guard:retired:plan'}}
+            sending = {'id':'sending','number':44,'status':'active','pending':{'stage':'sending'}}
+            paused = {'id':'paused','number':47,'status':'paused','pending':{'stage':'sending'}}
+            follow = {'id':'follow','number':46,'status':'needs_input','detail':'[후속검토:1]'}
+            (directory/'follow-up').mkdir(parents=True)
+            (directory/'follow-up/follow.json').write_text(json.dumps({'id':'follow','runtime':{'pending':{'stage':'sending'}}}))
+            state.write_text(json.dumps({'workflows':[row,retired,sending,paused,follow]}))
+            self.assertEqual(public_runtime.busy_workflows(temporary), [44,46])
 
     def test_reader_with_old_pointer_refuses_update_after_generation_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
