@@ -22,6 +22,7 @@
     "autoStart": true,
     "autoResumeQuota": true,
     "autoResumeTransient": true,
+    "autoApproveFollowUpScope": false,
     "shellPushGuard": true,
     "executorPlacement": "ask",
     "threshold": 0.7,

@@ -382,6 +382,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
             ["notifyStopped", "작업 중단 알림"],
             ["autoResumeQuota", "일반·연합개발 사용 한도 자동 재개"],
             ["autoResumeTransient", "일시 오류 자동 재개"],
+            ["autoApproveFollowUpScope", "검증 통과한 범위 밖 후속 계획 자동 승인"],
             ["shellPushGuard", "에이전트 셸 git push 차단"],
             ["notifyCompleted", "작업 완료 알림"],
             ["koreanTitle", "한글 제목"],

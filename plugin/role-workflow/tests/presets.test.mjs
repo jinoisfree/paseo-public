@@ -68,3 +68,12 @@ test('U10 one shared recommended profile list keeps both products and explicit m
   assert.deepEqual(template.profiles.map(p=>p.provider),['claude','codex']);
   assert.equal(template.profiles.find(p=>p.provider==='codex').model,'gpt-6.2-sol');
 });
+
+test('T06-1 the follow-up scope auto-approval is recommended off and a missing key reads as off', async () => {
+  const raw = await json('recommended.json');
+  assert.equal(raw.roleWorkflow.autoApproveFollowUpScope, false);
+  assert.equal(recommendedSettings.autoApproveFollowUpScope, false);
+  assert.equal(settingsSchema.parse({}).autoApproveFollowUpScope, false);
+  assert.equal(settingsSchema.parse({ autoApproveFollowUpScope: true }).autoApproveFollowUpScope, true);
+  assert.equal(settingsSchema.safeParse({ autoApproveFollowUpScope: 'yes' }).success, false);
+});

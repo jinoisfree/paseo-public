@@ -159,3 +159,30 @@ test("REQ-69E0-10.AC-03-T1 the dashboard executor card applies the placement set
     await picker.getByRole("button", { name: "✓ High", exact: true }).waitFor();
     await picker.getByText(/먼저 고를 것: .*다른 작업과 겹칠 때 방법/).waitFor();
 }));
+
+test("T06-1 the settings list the follow-up scope auto-approval, off by default, and save it through the existing path", { timeout: 60_000 }, () => each(async (page, open) => {
+    const label = "검증 통과한 범위 밖 후속 계획 자동 승인";
+    // A stored choice is shown as it is.
+    await open([], { autoApproveFollowUpScope: true });
+    await page.getByTestId("workflow-settings-toggle").click();
+    await page.getByRole("button", { name: `${label}: 켜짐`, exact: true }).waitFor();
+    // A fresh page with the recommended settings shows it off; turning it on saves it through workflow.configure.
+    await page.reload();
+    await page.evaluate(() => {
+      window.rpc["workflow.configure"] = async input => {
+        window.calls.push({ rpc: "workflow.configure", input });
+        return { settings: input.settings, revision: input.expectedRevision + 1 };
+      };
+    });
+    await open([]);
+    await page.getByTestId("workflow-settings-toggle").click();
+    const off = page.getByRole("button", { name: `${label}: 꺼짐`, exact: true });
+    await off.waitFor();
+    await off.click();
+    await page.getByRole("button", { name: `${label}: 켜짐`, exact: true }).waitFor();
+    await page.getByTestId("workflow-save").click();
+    await page.waitForFunction(() => window.calls.some(call => call.rpc === "workflow.configure"));
+    const saved = await page.evaluate(() => window.calls.find(call => call.rpc === "workflow.configure").input);
+    assert.equal(saved.settings.autoApproveFollowUpScope, true);
+    assert.equal(saved.expectedRevision, 0);
+}));

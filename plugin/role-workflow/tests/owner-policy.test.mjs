@@ -170,3 +170,21 @@ test('V8 policy cache reuses validation and invalidates on external atomic repla
  const temporary=f.file+'.external';await writeFile(temporary,JSON.stringify(external,null,2)+'\n');await utimes(temporary,before.atime,before.mtime);await rename(temporary,f.file);
  assert.equal((await store.load()).policy.revision,9);assert.ok(spy.mock.callCount()>count);
 });
+test('T06-1 the follow-up scope auto-approval is saved in the owner policy and read back; a policy without it reads off',async t=>{
+ const f=await fixture(t);
+ const first=await f.store.load();
+ assert.equal(first.error,null);assert.equal(first.settings.autoApproveFollowUpScope,false);
+ await mkdir(path.dirname(f.file),{recursive:true});
+ await writeFile(f.file,JSON.stringify({version:1,revision:3,roleWorkflow:{maxTurns:40},notifications:{},decisions:{roleWorkflow:{date:'2026-12-12'},notifications:{date:'2026-12-12'}}}));
+ const old=await new OwnerPolicyStore(f.file).load();
+ assert.equal(old.error,null);assert.equal(old.settings.autoApproveFollowUpScope,false);assert.equal(old.settings.maxTurns,40);
+ const saved=await f.store.save({...old.settings,autoApproveFollowUpScope:true},3);
+ assert.equal(saved.settings.autoApproveFollowUpScope,true);
+ const policy=JSON.parse(await readFile(f.file,'utf8'));
+ assert.deepEqual(policy.roleWorkflow,{maxTurns:40,autoApproveFollowUpScope:true});
+ assert.equal(ownerPolicySchema.safeParse(policy).success,true);
+ const reread=await new OwnerPolicyStore(f.file).load();
+ assert.equal(reread.error,null);assert.equal(reread.settings.autoApproveFollowUpScope,true);
+ await f.store.save({...reread.settings,autoApproveFollowUpScope:false},4);
+ assert.deepEqual(JSON.parse(await readFile(f.file,'utf8')).roleWorkflow,{maxTurns:40},'the recommended value is not stored');
+});

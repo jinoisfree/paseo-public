@@ -38,6 +38,7 @@ export const settingsSchema = z.object({
   autoStart: settingsValuesSchema.shape.autoStart.default(recommendedSettings.autoStart),
   autoResumeQuota: settingsValuesSchema.shape.autoResumeQuota.default(recommendedSettings.autoResumeQuota),
   autoResumeTransient: settingsValuesSchema.shape.autoResumeTransient.default(recommendedSettings.autoResumeTransient),
+  autoApproveFollowUpScope: settingsValuesSchema.shape.autoApproveFollowUpScope.default(recommendedSettings.autoApproveFollowUpScope),
   shellPushGuard: settingsValuesSchema.shape.shellPushGuard.default(recommendedSettings.shellPushGuard),
   executorPlacement: settingsValuesSchema.shape.executorPlacement.catch(recommendedSettings.executorPlacement).default(recommendedSettings.executorPlacement),
   threshold: settingsValuesSchema.shape.threshold.default(recommendedSettings.threshold),

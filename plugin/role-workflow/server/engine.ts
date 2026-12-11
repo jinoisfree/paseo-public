@@ -77,7 +77,7 @@ import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
 import { Recovery, duplicateNotice, pendingCharged, recoveryCharged, verifiedDuplicateTurns, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
-import { reviewCanAccept, reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
+import { type ScopeProblem, reviewCanAccept, reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
 import { ExecutorChoice } from "./executor-choice";
 import { ManagedPushes } from "./managed-pushes";
@@ -813,6 +813,7 @@ export class WorkflowEngine {
     failed: (w, f, turn, kind) => this.followUpFailed(w, f, turn, kind),
     resend: (w, f) => this.followUpResend(w, f),
     scopeProblems: (w, d) => this.followUpScope(w, d),
+    autoApproveScope: async () => (await this.settings()).autoApproveFollowUpScope,
     ready: (w) => this.followUpReady(w),
     mainFlowPending: (w) => this.mainFlowPending(w),
     enact: (w, d, inbox, instruction) => this.followUpEnact(w, d, inbox, instruction),
@@ -1140,19 +1141,20 @@ export class WorkflowEngine {
     return db;
   }
   /** What a plan asks for, compared with the executor, repositories and Git basis the user already approved. */
-  private async followUpScope(w: Workflow, d: Decision): Promise<string[]> {
-    const reasons: string[] = [];
+  private async followUpScope(w: Workflow, d: Decision): Promise<ScopeProblem[]> {
+    const reasons: ScopeProblem[] = [];
     const executor = w.execute;
     if (d.executorModel && executor && d.executorModel !== executor.config.provider)
-      reasons.push(`구현 모델이 ${executor.config.provider}에서 ${d.executorModel}로 바뀝니다.`);
+      reasons.push({ kind: "model", text: `구현 모델이 ${executor.config.provider}에서 ${d.executorModel}로 바뀝니다.` });
     if (d.executorThinking !== undefined && executor && d.executorThinking !== (executor.config.thinkingOptionId ?? ""))
-      reasons.push(`구현 추론이 ${executor.config.thinkingOptionId ?? "기본값"}에서 ${d.executorThinking}로 바뀝니다.`);
+      reasons.push({ kind: "thinking", text: `구현 추론이 ${executor.config.thinkingOptionId ?? "기본값"}에서 ${d.executorThinking}로 바뀝니다.` });
     const same = (a: readonly string[], b: readonly string[]) => JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
-    if (d.repositories && !same(d.repositories, w.repositories)) reasons.push("저장소 집합이 바뀝니다.");
-    if (d.pushTargets && w.pushTargets.length && pushReviewKey(d.pushTargets) !== pushReviewKey(w.pushTargets)) reasons.push("Git 기준(푸시 대상)이 바뀝니다.");
+    if (d.repositories && !same(d.repositories, w.repositories)) reasons.push({ kind: "repositories", text: "저장소 집합이 바뀝니다." });
+    if (d.pushTargets && w.pushTargets.length && pushReviewKey(d.pushTargets) !== pushReviewKey(w.pushTargets))
+      reasons.push({ kind: "push-targets", text: "Git 기준(푸시 대상)이 바뀝니다." });
     const plan = w.subagents?.plan;
     const ids = (d.branches ?? []).map(row => row && typeof row === "object" && !Array.isArray(row) ? String((row as { id?: unknown }).id ?? "") : "");
-    if (plan && d.branches && !same(ids, plan.branches.map(row => row.id))) reasons.push("갈래 구성이 바뀝니다.");
+    if (plan && d.branches && !same(ids, plan.branches.map(row => row.id))) reasons.push({ kind: "branches", text: "갈래 구성이 바뀝니다." });
     return reasons;
   }
   /** Whether the flow the reviewed plan targets can take its instruction now; `limit` explains a hold by the cycle limit. */

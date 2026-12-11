@@ -27,6 +27,8 @@ export const settingsValuesSchema = z.object({
   autoStart: z.boolean(),
   autoResumeQuota: z.boolean(),
   autoResumeTransient: z.boolean(),
+  // A reviewed follow-up plan outside the approved scope goes out without the user's approval (model, repository and Git changes excepted).
+  autoApproveFollowUpScope: z.boolean(),
   shellPushGuard: z.boolean(),
   executorPlacement: z.enum(["ask", "worktree", "wait"]),
   threshold: z.number().min(0.05).max(0.9),

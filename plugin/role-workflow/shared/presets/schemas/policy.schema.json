@@ -306,6 +306,9 @@
         "autoResumeTransient": {
           "type": "boolean"
         },
+        "autoApproveFollowUpScope": {
+          "type": "boolean"
+        },
         "shellPushGuard": {
           "type": "boolean"
         },
@@ -371,6 +374,16 @@
           "maxLength": 120,
           "pattern": "^codex(?:\\/[^\\s]+)?$"
         },
+        "reviewerMode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "claudeReviewerMode": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
         "executorMode": {
           "type": "string",
           "minLength": 1,
@@ -393,16 +406,6 @@
         },
         "claudeStartMode": {
           "type": "string",
-          "maxLength": 80
-        },
-        "reviewerMode": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 80
-        },
-        "claudeReviewerMode": {
-          "type": "string",
-          "minLength": 1,
           "maxLength": 80
         }
       },

@@ -35,6 +35,12 @@ export const storedFollowUpSchema = followUpSchema.extend({
 type StoredFollowUp = z.infer<typeof storedFollowUpSchema>;
 /** A fixed copy larger than this is refused; reviewer and executor both receive it inline. */
 const DOCUMENT_LIMIT = 200_000;
+/** Why a reviewed plan is outside the delegation the user approved. The text is what the screen shows. */
+export type ScopeKind = "model" | "thinking" | "repositories" | "push-targets" | "branches" |
+  "planner-outside" | "reviewer-outside" | "reviewer-unjudged";
+export interface ScopeProblem { kind: ScopeKind; text: string }
+/** The only reasons the auto-approval setting may approve; a model, repository or Git change always waits for the user. */
+const AUTO_APPROVABLE: readonly ScopeKind[] = ["planner-outside", "reviewer-outside", "branches"];
 
 export interface FollowUpHost {
   save(): Promise<void>;
@@ -61,7 +67,9 @@ export interface FollowUpHost {
   /** Settles a delivery whose arrival is unknown: delivered ones become sent, absent ones are queued again. */
   resend(w: Workflow, f: FollowUp): Promise<void>;
   /** The stored delegation compared with what the plan asks for; one reason per difference. */
-  scopeProblems(w: Workflow, d: Decision): Promise<string[]>;
+  scopeProblems(w: Workflow, d: Decision): Promise<ScopeProblem[]>;
+  /** The owner's setting that approves a reviewed plan whose scope reasons are all auto-approvable. */
+  autoApproveScope(w: Workflow): Promise<boolean>;
   /** Whether the flow the plan targets can take the instruction right now; `limit` explains a hold by the cycle limit. */
   ready(w: Workflow): Promise<{ ok: boolean; limit?: string }>;
   /** Whether the main flow has work outstanding: its pending message, its inbox, or a protected result delivery. */
@@ -713,13 +721,23 @@ export class FollowUpReview {
     const drift = await this.changed(version);
     if (drift) { await this.replaced(w, f, drift); return; }
     const d = this.decisionOf(version);
+    let approvedBySetting = "";
     if (!f.scopeApproved) {
       const reasons = await this.host.scopeProblems(w, d);
-      if (version.planScope !== "within") reasons.push("계획 담당이 위임 범위 밖이라고 선언했습니다.");
-      if (f.verdict?.scope !== "within") reasons.push(f.verdict?.scope === "outside" ? "검토자가 위임 범위 밖이라고 판정했습니다." : "검토자가 위임 범위를 판정하지 않았습니다.");
-      if (reasons.length) {
+      if (version.planScope !== "within") reasons.push({ kind: "planner-outside", text: "계획 담당이 위임 범위 밖이라고 선언했습니다." });
+      if (f.verdict?.scope !== "within") reasons.push(f.verdict?.scope === "outside"
+        ? { kind: "reviewer-outside", text: "검토자가 위임 범위 밖이라고 판정했습니다." }
+        : { kind: "reviewer-unjudged", text: "검토자가 위임 범위를 판정하지 않았습니다." });
+      const listed = reasons.map(reason => reason.text).join(" / ");
+      if (reasons.length && reasons.every(reason => AUTO_APPROVABLE.includes(reason.kind)) && await this.host.autoApproveScope(w)) {
+        // Recorded exactly like the user's approval; the readiness checks and delivery below are the same path.
+        f.scopeApproved = true;
+        approvedBySetting = `자동 승인 설정에 따라 위임 범위 밖 후속 계획을 승인했습니다: ${listed}`;
+        // The card keeps the record; the task's detail shows it when the plan goes out (a busy main flow keeps its own).
+        f.reason = approvedBySetting;
+      } else if (reasons.length) {
         f.resumeStage = "passed";
-        this.approvalWait(w, f, "scope", `사용자가 승인한 위임 범위 밖입니다: ${reasons.join(" / ")}`, "이 변경을 승인하거나 거절하세요.");
+        this.approvalWait(w, f, "scope", `사용자가 승인한 위임 범위 밖입니다: ${listed}`, "이 변경을 승인하거나 거절하세요.");
         return;
       }
     }
@@ -734,7 +752,7 @@ export class FollowUpReview {
     const addendum = `\n\n검토를 통과한 후속 계획 고정 사본입니다. 아래 파일과 내용을 기준으로 구현하세요 (지문 ${version.hash}).\n계획 고정 사본: ${path.join(this.host.vault(), version.folder, "plan.md")}\n` +
       documentSection(this.host.vault(), version, await this.copies(version));
     const delivered = { ...d, next: d.next + addendum } as Decision;
-    this.proceed(w, `후속 계획이 통과해 구현 담당에게 전달합니다 (${f.round}회)`);
+    this.proceed(w, `${approvedBySetting ? `${approvedBySetting} · ` : ""}후속 계획이 통과해 구현 담당에게 전달합니다 (${f.round}회)`);
     f.enacted = true;
     // "Delivered" is claimed only once the executor's instruction is really queued.
     if (!(await this.host.enact(w, delivered, this.inboxOf(version), version.instruction))) {
