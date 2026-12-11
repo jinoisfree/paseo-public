@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
-import { world, document, received, containing, verdict, block } from './follow-up-fixture.mjs';
+import { world, document, received, containing, verdict, block, choice } from './follow-up-fixture.mjs';
 
 /**
  * AT6-14..16: the follow-up channel shares the engine's delivery, turn counting and recovery. Every count here is
@@ -559,3 +559,95 @@ for (const wait of ['planner question', 'held approval', 'push approval', 'expli
     }
   });
 }
+
+for (const action of ['retry', 'reviewer']) {
+  test(`a staged review resumes with the same reviewer and ID after validation recovers through ${action}`, async t => {
+    const x = await failedReviewReceipt(t, transient), { f, reviewer, pending } = x;
+    x.advance(24 * HOUR);
+    const w = await f.live();
+    assert.equal(await f.engine.followUpBeforeRetry(w), true);
+    const attempt = w.followUp.pending.id, receivedBefore = received(f, reviewer).length;
+    assert.notEqual(attempt, pending.id);
+    const reviewerModes = f.port.reviewerModes;
+    f.port.reviewerModes = async () => ({ enabled: false, modes: [] });
+    await f.engine.save();
+    await f.restart();
+    await f.engine.tick();
+    const blocked = await f.live();
+    assert.equal(blocked.status, 'needs_input');
+    assert.equal(blocked.asker, 'reviewer');
+    assert.equal(blocked.followUp.stage, 'blocked');
+    assert.equal(blocked.followUp.verdict, null);
+    assert.equal(blocked.followUp.pending.id, attempt);
+    assert.equal(blocked.followUp.pending.stage, 'queued');
+    assert.equal(blocked.followUp.reviewAttempt.retryOf.agentId, reviewer);
+    assert.equal(received(f, reviewer).length, receivedBefore);
+
+    f.port.reviewerModes = reviewerModes;
+    await f.restart();
+    assert.equal((await f.engine.followUpAction({ id: f.id, action: 'reviewer', ...choice, thinking: 'another' })).ok, false);
+    assert.equal((await f.live()).reviewer.id, reviewer);
+    assert.equal(received(f, reviewer).length, receivedBefore);
+    assert.equal((await f.engine.followUpAction({ id: f.id, action, ...(action === 'reviewer' ? choice : {}) })).ok, true);
+    await quiet(x);
+    const resumed = await f.live();
+    assert.equal(resumed.reviewer.id, reviewer);
+    assert.equal(resumed.followUp.round, 1);
+    assert.equal(resumed.followUp.pending.id, attempt);
+    assert.equal(resumed.followUp.pending.stage, 'sent');
+    assert.deepEqual(received(f, reviewer).slice(receivedBefore).map(row => row.messageId), [attempt]);
+  });
+}
+
+for (const expiry of ['known', 'unknown']) {
+  test(`a staged review respects a reviewer quota for a different logical delivery with ${expiry} expiry`, async t => {
+    const x = await failedReviewReceipt(t), { f, reviewer } = x;
+    x.advance(24 * HOUR);
+    const w = await f.live();
+    assert.equal(await f.engine.followUpBeforeRetry(w), true);
+    const attempt = w.followUp.pending.id, receivedBefore = received(f, reviewer).length;
+    w.status = 'active';
+    w.quotaPause.sourcePendingId = 'other-review-id';
+    w.quotaPause.retryAt = expiry === 'unknown' ? null : Date.UTC(2026, 9, 15, 1);
+    const reservation = structuredClone(w.quotaPause);
+    await f.engine.save();
+    await f.restart();
+    await quiet(x);
+    assert.equal((await f.engine.followUpAction({ id: f.id, action: 'retry' })).ok, false);
+    assert.equal((await f.live()).followUp.pending.id, attempt);
+    assert.equal((await f.live()).followUp.pending.stage, 'queued');
+    assert.deepEqual((await f.live()).quotaPause, reservation);
+    assert.equal(received(f, reviewer).length, receivedBefore);
+
+    if (expiry === 'known') {
+      x.advance(HOUR);
+      await quiet(x);
+      assert.deepEqual(received(f, reviewer).slice(receivedBefore).map(row => row.messageId), [attempt]);
+      assert.deepEqual((await f.live()).quotaPause, reservation);
+    }
+  });
+}
+
+test('canceling a staged review preserves the separate planner question', async t => {
+  const x = await failedReviewReceipt(t, transient), { f, reviewer } = x;
+  x.advance(24 * HOUR);
+  const w = await f.live();
+  assert.equal(await f.engine.followUpBeforeRetry(w), true);
+  const attempt = w.followUp.pending.id;
+  w.status = 'needs_input';
+  w.asker = 'plan';
+  w.detail = '계획 담당의 별도 질문';
+  const before = f.sent.length;
+  await f.engine.save();
+  await f.restart();
+  assert.equal((await f.engine.followUpAction({ id: f.id, action: 'cancel' })).ok, true);
+  await f.engine.tick();
+  const canceled = await f.live();
+  assert.equal(canceled.followUp.stage, 'canceled');
+  assert.equal(canceled.status, 'needs_input');
+  assert.equal(canceled.asker, 'plan');
+  assert.equal(canceled.detail, '계획 담당의 별도 질문');
+  assert.equal(canceled.transientPause, null);
+  assert.equal(f.sent.length, before);
+  assert.ok(received(f, reviewer).every(row => row.messageId !== attempt));
+});

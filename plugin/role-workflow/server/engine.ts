@@ -78,7 +78,7 @@ import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
 import { Recovery, pendingCharged, recoveryCharged, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
-import { reviewCanProceed, reviewerRecovery, storedFollowUpSchema } from "./follow-up";
+import { reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
 import { ExecutorChoice } from "./executor-choice";
 import { ManagedPushes } from "./managed-pushes";
@@ -1177,6 +1177,12 @@ export class WorkflowEngine {
       try {
         if (input.action === "reviewer") {
           if (!input.provider || !input.model) return { ok: false, detail: "검증 제품·모델을 선택하세요." };
+          const attempt = stagedReviewRetry(w.followUp);
+          const reviewer = w.reviewer;
+          if (attempt && (!reviewer || (attempt.agentId && attempt.agentId !== reviewer.id) ||
+              reviewer.config.provider !== `${input.provider}/${input.model}` ||
+              (reviewer.config.thinkingOptionId ?? "") !== (input.thinking === "추론 없음" ? "" : input.thinking ?? "")))
+            return { ok: false, detail: "현재 재시도는 앞선 검토를 받은 담당 대화에서만 진행할 수 있습니다." };
           await this.planReviewGate.chooseFollowUpReviewer(w, { provider: input.provider, model: input.model, thinking: input.thinking });
           const result = await this.planReviewGate.followUpAct(w, "retry");
           await this.save();
@@ -4016,9 +4022,7 @@ export class WorkflowEngine {
       await this.generalMode.deliverGeneral(w);
     }
     const followUp = w.followUp;
-    if (w.status === "active" && reviewCanProceed(w) && reviewerRecovery(w) &&
-        followUp?.pending?.stage === "queued" && followUp.pending.purpose === "review" &&
-        followUp.reviewAttempt?.deliveryId === followUp.pending.id && followUp.reviewAttempt.retryOf) {
+    if (w.status === "active" && reviewCanProceed(w) && reviewerRecovery(w) && stagedReviewRetry(followUp)) {
       // Resume can stop after its active checkpoint and before this staged ID reaches the sender.
       w.status = "paused";
     }
@@ -4146,10 +4150,10 @@ export class WorkflowEngine {
   }
   private async followUpBeforeRetry(w: Workflow) {
     const protectedReview = this.port.readDeliveryTurn && w.followUp?.pending?.purpose === "review";
-    const pending = w.followUp?.pending, attempt = w.followUp?.reviewAttempt;
-    const staged = pending?.purpose === "review" && pending.stage === "queued" && attempt?.deliveryId === pending.id && attempt.retryOf;
+    const staged = stagedReviewRetry(w.followUp);
     if (staged && !protectedReview) return false;
     if (protectedReview && !reviewCanProceed(w, true)) return false;
+    if (protectedReview && reviewerQuotaBlocked(w, this.now())) return false;
     if (protectedReview && w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기") &&
         (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > this.now())) return false;
     if (staged) return true;
@@ -4923,8 +4927,9 @@ export class WorkflowEngine {
     if ([w.plan, w.execute, w.reviewer].some(m => m?.compaction)) return;
     const pending = (channel ? channel.pending : w.pending) as Pending | null;
     if (!pending || pending.stage === "sent" || w.status !== "active") return;
-    const reviewRetry = channel && w.followUp?.reviewAttempt?.deliveryId === pending.id ? w.followUp.reviewAttempt.retryOf : undefined;
-    if (reviewRetry && (!this.port.readDeliveryTurn || !reviewCanProceed(w))) return;
+    const reviewRetry = channel ? stagedReviewRetry(w.followUp) : undefined;
+    if (reviewRetry && (!this.port.readDeliveryTurn || !reviewCanProceed(w) ||
+        (reviewRetry.agentId && reviewRetry.agentId !== w.reviewer?.id) || reviewerQuotaBlocked(w, this.now()))) return;
     const primaryExecute = !channel && this.pendingResultDelivery(w) === pending;
     const resultDelivery = !channel && this.resultDeliveries.get(w.id);
     const primaryReview = !!resultDelivery && resultDelivery.phase === "forwarding" && resultDelivery.reviewDeliveryId === pending.id;

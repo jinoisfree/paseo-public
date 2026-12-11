@@ -16,7 +16,7 @@ import type { DeliveryQuery, DeliveryRead, History, ReadDeliveryTurn, Workflow }
 
 type Inbox = NonNullable<Workflow["inbox"]>;
 type ReviewWaiting = Extract<DeliveryRead, { kind: "waiting" }> | { kind: "waiting"; reason: "later-turn" };
-type RetryProof = { deliveryId: string; turnId: string; receiptId?: string };
+type RetryProof = { deliveryId: string; turnId: string; receiptId?: string; agentId?: string };
 type ReviewRecovery = { kind: "none" | "handled" } | ({ kind: "retry" } & RetryProof) | ReviewWaiting;
 type ReviewFailure = { message: string; code?: string; observedAt?: number };
 export const storedFollowUpSchema = followUpSchema.extend({
@@ -29,7 +29,7 @@ export const storedFollowUpSchema = followUpSchema.extend({
       confirmed: z.boolean().optional(),
       receiptId: z.string().optional(),
     }).optional(),
-    retryOf: z.object({ deliveryId: z.string(), turnId: z.string(), receiptId: z.string().optional() }).optional(),
+    retryOf: z.object({ deliveryId: z.string(), turnId: z.string(), receiptId: z.string().optional(), agentId: z.string().optional() }).optional(),
   }).optional(),
 });
 type StoredFollowUp = z.infer<typeof storedFollowUpSchema>;
@@ -76,6 +76,19 @@ export function reviewerRecovery(w: Workflow) {
   if (pending?.role !== "reviewer" || pending.purpose !== "review") return undefined;
   return [w.quotaPause, w.transientPause].find(record => record?.followUp && record.role === "reviewer" &&
     (record.sourcePendingId === pending.id || record.sourcePendingId === (pending.sourcePendingId ?? pending.id)));
+}
+
+export function stagedReviewRetry(f: StoredFollowUp | null | undefined) {
+  const pending = f?.pending;
+  const attempt = f?.reviewAttempt;
+  if (pending?.role === "reviewer" && pending.purpose === "review" && pending.retry &&
+      pending.stage === "queued" && !pending.deliveryHash && attempt?.deliveryId === pending.id &&
+      attempt.retryOf?.deliveryId && attempt.retryOf.deliveryId !== pending.id) return attempt.retryOf;
+}
+
+export function reviewerQuotaBlocked(w: Workflow, now: number) {
+  const quota = w.quotaPause;
+  return quota?.role === "reviewer" && (quota.retryAt === null || now < quota.retryAt) ? quota : null;
 }
 
 export function reviewCanProceed(w: Workflow, retry = false) {
@@ -294,12 +307,18 @@ export class FollowUpReview {
   }
 
   /** Delivers the generation's own pending message through the engine's common path; false when nothing was due. */
-  private async deliver(w: Workflow, f: FollowUp): Promise<boolean> {
+  private async deliver(w: Workflow, f: StoredFollowUp): Promise<boolean> {
     const pending = f.pending;
     if (!pending || pending.stage === "sent" || w.status !== "active") return false;
     const asker = pending.role === "reviewer" ? "reviewer" : "plan";
     if (pending.role === "reviewer") {
       try {
+        const retry = stagedReviewRetry(f);
+        const reviewer = w.reviewer;
+        if (retry && (!reviewer?.workspaceId || retry.agentId && retry.agentId !== reviewer.id ||
+            reviewer.config.provider !== `${w.reviewSelection.provider}/${w.reviewSelection.model}` ||
+            (reviewer.config.thinkingOptionId ?? "") !== (w.reviewSelection.thinking ?? "")))
+          throw new Error("현재 재시도는 앞선 검토를 받은 담당 대화에서만 진행할 수 있습니다.");
         const mode = await this.host.validateReviewer(w);
         await this.host.prepareReviewer(w);
         w.reviewer!.config.modeId = mode;
@@ -365,8 +384,10 @@ export class FollowUpReview {
     const f = this.active(w);
     const pending = f?.pending;
     const reviewer = w.reviewer;
+    const staged = stagedReviewRetry(f);
     if (!f || !reviewer || !f.version || f.verdict || f.step > 1 ||
-        (f.stage !== "saved" && f.stage !== "reviewing") || pending?.role !== "reviewer" ||
+        (f.stage !== "saved" && f.stage !== "reviewing" && !(f.stage === "blocked" && staged)) ||
+        staged?.agentId && staged.agentId !== reviewer.id || pending?.role !== "reviewer" ||
         pending.purpose !== "review" || pending.hash !== f.version.hash) return;
     return { f, pending, reviewer };
   }
@@ -413,7 +434,7 @@ export class FollowUpReview {
       f.reviewAttempt = { ...currentAttempt, deliveryId, ending: {
         turnId, outcome, failure: currentAttempt?.ending?.failure ?? failure, confirmed: true, receiptId,
       } };
-      return { kind: "retry", deliveryId, turnId, receiptId };
+      return { kind: "retry", deliveryId, turnId, receiptId, agentId };
     }
     const violation = history.evidence?.changed || history.evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "";
     const observedFailure = failure ?? currentAttempt?.ending?.failure;
@@ -450,16 +471,16 @@ export class FollowUpReview {
   retryReviewDelivery(w: Workflow, evidence?: RetryProof): boolean {
     const review = this.currentReview(w);
     if (!review) return false;
-    const { f, pending } = review;
+    const { f, pending, reviewer } = review;
     const ending = f.reviewAttempt?.deliveryId === pending.id ? f.reviewAttempt.ending : undefined;
     if (!evidence && ending?.outcome === "failed" && ending.confirmed)
       evidence = { deliveryId: pending.id, turnId: ending.turnId, receiptId: ending.receiptId };
     if (!evidence) return false;
-    if (pending.id !== evidence.deliveryId || pending.stage === "queued") return false;
+    if (pending.id !== evidence.deliveryId || evidence.agentId && evidence.agentId !== reviewer.id || pending.stage === "queued") return false;
     f.pending = { ...pending, budgetCharged: pending.budgetCharged ?? true,
       sourcePendingId: pending.sourcePendingId ?? pending.id, id: randomUUID(), stage: "queued", retry: true, deliveryHash: undefined };
     f.reviewAttempt = { deliveryId: f.pending.id,
-      retryOf: { deliveryId: evidence.deliveryId, turnId: evidence.turnId, receiptId: evidence.receiptId } };
+      retryOf: { deliveryId: evidence.deliveryId, turnId: evidence.turnId, receiptId: evidence.receiptId, agentId: reviewer.id } };
     if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
     return true;
   }
@@ -698,7 +719,7 @@ export class FollowUpReview {
       if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기") &&
           (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > (this.host.now?.() ?? Date.now()))) return;
       const queued = review.pending.stage === "queued" && !review.pending.deliveryHash;
-      const stagedRetry = queued && review.pending.retry && f.reviewAttempt?.deliveryId === review.pending.id && !!f.reviewAttempt.retryOf;
+      const stagedRetry = stagedReviewRetry(f);
       if (stagedRetry && (reviewRetry || !reviewerRecovery(w))) { await this.deliver(w, f); return; }
       // A newly constructed request is marked unsent. Earlier queued records may instead
       // be a failed or interrupted attempt and must go through the receipt check.
@@ -748,12 +769,17 @@ export class FollowUpReview {
     const f = w.followUp;
     if (!f || !FOLLOW_UP_ACTIVE.includes(f.stage) && f.stage !== "stopped") return { ok: false, detail: "진행 중인 후속 검토가 없습니다." };
     if (action === "cancel") {
+      const separatePlannerQuestion = !!stagedReviewRetry(f) && w.status === "needs_input" && w.asker === "plan";
+      const pending = f.pending;
       const waiting = ["scope", "limit", "blocked"].includes(f.stage) || !!w.quotaPause?.followUp || !!w.transientPause?.followUp ||
         (w.status === "needs_input" && w.asker !== null && !!f.pending);
       f.stage = "canceled"; f.pending = null; f.queued = null; f.reason = "사용자가 후속 검토를 취소했습니다."; f.action = ""; f.notice = "";
-      this.clearRecovery(w);
-      if (waiting) { w.status = "active"; w.asker = null; }
-      this.host.touch(w, f.reason);
+      if (separatePlannerQuestion) this.clearRecovery(w, pending ?? undefined);
+      else {
+        this.clearRecovery(w);
+        if (waiting) { w.status = "active"; w.asker = null; }
+        this.host.touch(w, f.reason);
+      }
       await this.host.save();
       return { ok: true, detail: f.reason };
     }
@@ -788,11 +814,13 @@ export class FollowUpReview {
     if (quota?.followUp && quota.retryAt !== null && (this.host.now?.() ?? Date.now()) < quota.retryAt)
       return { ok: false, detail: `사용량 한도 대기 중입니다. ${new Date(quota.retryAt).toISOString()} 이후 다시 확인하세요.` };
     const current = this.currentReview(w);
-    const staged = f.pending?.stage === "queued" && f.reviewAttempt?.deliveryId === f.pending.id && f.reviewAttempt.retryOf;
+    const staged = stagedReviewRetry(f);
     if ((current || staged) && !reviewCanProceed(w, true))
       return { ok: false, detail: "현재 작업의 사용자 응답 또는 재개를 기다리고 있습니다." };
     if (staged && (!current || !this.host.readDeliveryTurn))
       return { ok: false, detail: "현재 검토 시도의 원본을 확인할 수 없습니다." };
+    if ((current || staged) && reviewerQuotaBlocked(w, this.host.now?.() ?? Date.now()))
+      return { ok: false, detail: "검증 담당의 사용량 한도 해제를 기다립니다." };
     const review = this.host.readDeliveryTurn && current;
     if (review) {
       if (staged) {
