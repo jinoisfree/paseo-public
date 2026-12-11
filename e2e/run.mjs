@@ -4,7 +4,7 @@ import { gitTestEnvironment } from "../plugin/role-workflow/tests/git-test-envir
 // Manual end-to-end check: an isolated Paseo daemon (temporary PASEO_HOME, random port) loads this
 // checkout's role-workflow and talks to a fake Claude model, so no real account or quota is used.
 // The harness shape follows babo-jeonguk/paseo-usage-auto-resume (MIT).
-// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--coordination-only] [--coordination-tools] [--keep]
+// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--coordination-only] [--coordination-tools] [--coordination-web] [--keep]
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -26,6 +26,7 @@ const option = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : u
 const paseo = option("--paseo") ?? "/Applications/Paseo.app/Contents/Resources/bin/paseo";
 const keep = argv.includes("--keep");
 const followUpOnly = argv.includes("--follow-up");
+const coordinationWeb = argv.includes("--coordination-web");
 
 const root = await mkdtemp(join(tmpdir(), "rw-e2e-"));
 const home = join(root, "home");
@@ -100,7 +101,7 @@ writeFileSync(
       enabled: argv.includes("--coordination-tools"), injectIntoAgents: argv.includes("--coordination-tools"),
     } },
     pluginsEnabled: true,
-    features: { webUi: { enabled: false }, dictation: { enabled: false }, voiceMode: { enabled: false } },
+    features: { webUi: { enabled: coordinationWeb }, dictation: { enabled: false }, voiceMode: { enabled: false } },
     agents: {
       providers: {
         claude: {
@@ -144,7 +145,8 @@ const startDaemon = async (extraPath) => {
   daemon = detached(paseo, ["daemon", "run", "--home", home], {
     log: daemonLog,
     env: { ...env, ...(extraPath ? {PATH:extraPath+":"+env.PATH} : {}),
-      PASEO_LISTEN: target, PASEO_RELAY_ENABLED: "false", PASEO_WEB_UI_ENABLED: "false" },
+      PASEO_LISTEN: target, PASEO_RELAY_ENABLED: "false", PASEO_WEB_UI_ENABLED: String(coordinationWeb),
+      ...(coordinationWeb ? { PASEO_WEB_UI_DIST_DIR: resolve(dirname(paseo), "../app-dist") } : {}) },
   });
   await waitFor("daemon", async () => (await cli("ls", "--json")).code === 0);
 };
@@ -1130,7 +1132,7 @@ try {
     writeFileSync(join(root, "coordination-deploy-evidence.json"), JSON.stringify(evidence, null, 2));
   });
 
-  for (const provider of ["claude", "codex"]) await step(`COORDINATION: ${provider} question, restart, answer, and review receipt`, async () => {
+  for (const provider of ["claude", "codex"]) await step(`COORDINATION: ${provider} question survives restart and an unverified answer`, async () => {
     const repository = join(root, `coordination-${provider}`);
     const cloned = await run("git", ["clone", work, repository]);
     assert(cloned.code === 0, cloned.stderr);
@@ -1244,28 +1246,25 @@ try {
       const restored = (await getView()).coordination.find(row => row.itemId === itemId);
       assert(JSON.stringify(restored) === JSON.stringify(item), "restart changed the open question");
       if (secondItem) assert(JSON.stringify((await getView()).coordination.find(row => row.itemId === layout.itemId)) === JSON.stringify(secondItem), "restart changed the second open question");
+      const messagesBefore = (await executorMessages()).length;
+      const callsBefore = readLogs().filter(providerExec).length;
       const answer = { workflowId, approvalId, instructionId, itemId, replyId: "click-once", value: { optionId: "email" } };
-      const accepted = await rpc("workflow.answer-coordination", answer);
-      assert(accepted.ok, accepted.detail);
-      await rpc("workflow.answer-coordination", answer);
-      if (secondItem) {
-        await waitFor("first answer applied while the second question is open", async () => {
-          const items = (await getView()).coordination;
-          return items.some(row => row.itemId === itemId && row.stage === "applied") &&
-            items.some(row => row.itemId === layout.itemId && row.stage === "open");
-        }, 60000);
-        expectText("a", "dependent", "email");
-        assert(!existsSync(file("b", "dependent")), "the first answer also started the second question's dependent work");
-        const other = { ...answer, itemId: layout.itemId, replyId: "click-second", value: { optionId: "wide" } };
-        const reply = await rpc("workflow.answer-coordination", other);
-        assert(reply.ok, reply.detail);
-        await rpc("workflow.answer-coordination", other);
+      for (const attempt of [answer, answer]) {
+        const denied = await rpc("workflow.answer-coordination", attempt);
+        assert(!denied.ok && /사용자.*출처/.test(denied.detail), "an answer without a verified user origin was accepted");
       }
-      const done = await waitFor("the original result after answer application reaches the planner", async () =>
-        state().workflows.find(w => w.id === flow.id && w.lastResult.includes(original) && w.status === "needs_input"), 90000);
-      assert(!done.pushTargets.length && !done.pushApprovalPending, "the selected notification channel changed Git approval");
-      const after = (await getView()).coordination.find(row => row.itemId === itemId);
-      assert(after?.stage === "applied" && after.answer.replyId === answer.replyId, "answer was not received and applied");
+      if (coordinationWeb) {
+        const proof = join(root, `coordination-${provider}-web.json`);
+        console.log(`web checkpoint ${JSON.stringify({ provider, url: `http://${target}/`, planner, proof })}`);
+        await waitFor("web app click and reconnect observation", () => {
+          if (!existsSync(proof)) return false;
+          const observed = JSON.parse(readFileSync(proof, "utf8"));
+          return observed.provider === provider && observed.dashboardCard === true && observed.clickRefused === true && observed.reconnectedOpen === true;
+        }, 180000);
+      }
+      // Let the ordinary observation interval run twice. A refusal must neither wake the
+      // executor nor move an answer or a result into the durable record.
+      await sleep(6500);
       const rows = readLogs();
       const startedRow = rows.find(row => row.role === "execute" && row.request?.includes(`coordination-start-${provider}`));
       const tools = (startedRow?.coordinationTools ?? startedRow?.tools ?? []).filter(name => /coordination/.test(name));
@@ -1275,28 +1274,16 @@ try {
         assert(calls.length === 1 && /coordination_submit$/.test(calls[0]), `${provider} did not invoke exactly one registered question tool`);
         assert(providerRows.some(row => row.toolResult && /"ok":true/.test(JSON.parse(row.toolResult))), `${provider} did not receive the successful tool result`);
       }
-      assert(done.execute.id === executor, "restart replaced the executor");
-      const userMessages = await executorMessages();
-      const applied = (await getView()).coordination.filter(row => expectedCards.some(card => card.itemId === row.itemId));
-      for (const row of applied) {
-        const deliveries = userMessages.filter(({item}) => [item.clientMessageId, item.messageId].includes(row.deliveryId));
-        const selected = row.itemId === question.itemId ? "이메일" : "Wide";
-        assert(row.stage === "applied" && deliveries.length === 1 && deliveries[0].item.text.includes(`사용자 답변: ${selected}`),
-          "the expected user answer did not reach exactly one executor message");
-      }
-      assert(applied.length === expectedCards.length, "a question was lost from the final history");
+      const after = (await getView()).coordination.filter(row => expectedCards.some(card => card.itemId === row.itemId));
+      assert(after.length === expectedCards.length && after.every(row => row.stage === "open" && !row.answer && !row.deliveryId),
+        "an unverified answer changed a question or its delivery");
+      assert(liveGeneration()?.workflow.execute.id === executor, "restart replaced the executor");
+      assert((await executorMessages()).length === messagesBefore && providerRows.length === callsBefore, "an unverified answer woke the executor");
       if (secondItem) {
-        expectText("a", "independent", "independent-a");
-        expectText("b", "independent", "independent-b");
-        expectText("a", "dependent", "email");
-        expectText("b", "dependent", "wide");
-        assert(userMessages.length === 6, `expected one wake per answer, got ${userMessages.length} total messages`);
-        assert(providerRows.filter(row => workCommands.includes(row.coordinationCommand)).length === 4, "the model called an artifact command more than once");
+        assert(!existsSync(file("a", "dependent")) && !existsSync(file("b", "dependent")), "an unverified answer ran dependent work");
       }
-      console.log(`observation ${JSON.stringify({ provider, tools, calls, applied: applied.map(({ itemId, deliveryId, receiptId }) => ({ itemId, deliveryId, receiptId })), independentArtifacts: secondItem ? 2 : 0, dependentArtifacts: secondItem ? 2 : 0, waitingModelCalls: secondItem ? 0 : undefined, reviewed: 1 })}`);
-      assert(rows.filter(row => row.role === "plan" && row.last?.includes(original)).length === 1, "planner did not receive the original result exactly once");
-      assert(!resultGeneration(rawState().workflows.find(w => w.id === done.id)), "released coordination still blocks an update");
-      writeFileSync(join(root, `coordination-${provider}-evidence.json`), JSON.stringify({ provider, tools, original, sent: after.deliveryId, receipt: after.receiptId, stage: after.stage, busy: JSON.parse(busy.stdout) }, null, 2));
+      assert(!rows.some(row => row.role === "plan" && row.last?.includes(original)), "planner received an unverified result");
+      console.log(`observation ${JSON.stringify({ provider, tools, calls, pending: after.map(row => row.itemId), independentArtifacts: secondItem ? 2 : 0, dependentArtifacts: 0, waitingModelCalls: 0, reviewed: 0 })}`);
     } finally {
       if (flow) await rpc("workflow.control", { id: flow.id, action: "pause" }).catch(() => {});
       writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));

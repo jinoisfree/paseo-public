@@ -279,9 +279,9 @@ function deliveryOutcome(
   ended: DeliveryQuery["ended"],
 ): NonNullable<DeliveryQuery["ended"]>["outcome"] | undefined {
   if (ended?.turnId === turnId) return ended.outcome;
-  // Paseo 0.18.2 persists turn_completed metrics on the turn's last assistant
-  // row (or last tool when there is no assistant). SDK 0.15 omits the field
-  // from its type. A footer on a row without turn metadata is unbound.
+  // Paseo 0.18.2 exposes an optional turnMetrics footer on the projected row.
+  // The installed host sends an array of nonempty label/value pairs after
+  // completion. SDK 0.15 omits the field from its type.
   const lastRequest = group.findLastIndex(({ item }) => item.type === "user_message");
   const final = group.slice(lastRequest + 1).findLast(({ item }) => item.type === "assistant_message");
   if (
@@ -289,7 +289,8 @@ function deliveryOutcome(
     final.item.text.trim() &&
     "turnMetrics" in final &&
     Array.isArray(final.turnMetrics) &&
-    final.turnMetrics.some((metric) =>
+    final.turnMetrics.length > 0 &&
+    final.turnMetrics.every((metric) =>
       typeof metric?.label === "string" && metric.label.trim() &&
       typeof metric.value === "string" && metric.value.trim(),
     )

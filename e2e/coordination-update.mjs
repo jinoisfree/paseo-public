@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { block, choice, fixture } from "../plugin/role-workflow/tests/brainstorm-fixture.mjs";
+import { createPort } from "../plugin/role-workflow/server/paseo-port.ts";
 
 const scripts = resolve(dirname(fileURLToPath(import.meta.url)), "../scripts");
 
@@ -77,3 +78,52 @@ test("a planner supplement is received at an independent checkpoint and leaves o
   assert.equal(f.sent.filter(message => message.id === "A").length, beforeReview + 1);
   assert.deepEqual(f.sent.filter(message => message.id === executor), firstDelivery);
 });
+
+for (const evidence of ["hook", "turnMetrics"]) {
+  test(`the protected instruction waits without either completion signal and accepts only its ${evidence}`, async t => {
+    let now = 1_800_000_000_000;
+    const f = await fixture(t, { contract: 10, now: () => now });
+    const entries = [];
+    const realPort = createPort(() => ({ agents: { ref: agentId => ({ timeline: { refetch: async () => ({
+      agentId, agent: { id: agentId, cwd: f.dir, status: "idle", activeTurn: null, pendingPermissions: [] },
+      direction: "tail", projection: "projected", epoch: "fixture", reset: false, staleCursor: false, gap: false,
+      window: { minSeq: 1, maxSeq: entries.length, nextSeq: entries.length + 1 },
+      startCursor: { epoch: "fixture", seq: 1 }, endCursor: { epoch: "fixture", seq: entries.length },
+      hasOlder: false, hasNewer: false, error: null, entries,
+    }) } }) } }));
+    f.port.readDeliveryTurn = realPort.readDeliveryTurn;
+    await f.say("", "plan", {});
+    const holdId = (await f.live()).heldApproval.id;
+    assert.equal((await f.engine.selectExecutor(f.id, { ...choice, holdId, start: true, review: { enabled: false } })).ok, true);
+    const running = await f.live();
+    const executor = running.execute.id;
+    const deliveryId = running.pending.id;
+    const original = `original completion for ${evidence}`;
+    for (const [turnId, item] of [
+      ["original", { type: "user_message", text: "implementation instruction", messageId: deliveryId }],
+      ["original", { type: "assistant_message", text: block("result", {summary: original}) }],
+      ["unrelated", { type: "assistant_message", text: block("result", {summary: "wrong turn"}) }],
+    ]) entries.push({ provider: "codex", turnId, item, seqStart: entries.length + 1, seqEnd: entries.length + 1 });
+    entries[2].turnMetrics = [{ label: "Model", value: "unrelated" }];
+    f.agents.get(executor).status = "idle";
+    const reviews = () => f.sent.filter(row => row.id === "A" && row.prompt.includes(original));
+    now += 60_000;
+    await f.engine.tick();
+    assert.equal((await f.live()).pending.id, deliveryId);
+    assert.match((await f.live()).detail, /completion-unproven/);
+    assert.equal(reviews().length, 0);
+    assert.equal(f.sent.filter(row => row.id === executor).length, 1);
+
+    const ended = { turnId: "original", outcome: "completed" };
+    if (evidence === "hook") await f.engine.deliveryEnded(executor, ended);
+    else entries[1].turnMetrics = [{ label: "Model", value: "original" }];
+    now += 600_000;
+    await f.engine.tick();
+    await f.engine.deliveryEnded(executor, ended);
+    await f.restart();
+    await f.engine.tick();
+    assert.match((await f.live()).lastResult, new RegExp(original));
+    assert.equal(reviews().length, 1);
+    assert.equal(f.sent.filter(row => row.id === executor).length, 1);
+  });
+}

@@ -91,7 +91,7 @@ export const coordinationSubmitSchema = z.strictObject({
 export type CoordinationSubmit = z.infer<typeof coordinationSubmitSchema>;
 export const coordinationCheckpointSchema = z.strictObject({});
 
-// Only the authenticated user surface uses this schema.
+// Validates the reply contents. It does not establish who submitted them.
 export const coordinationAnswerSchema = coordinationKeySchema.omit({ workflowId: true }).extend(answer.shape);
 export const coordinationAckSchema = z.strictObject({
   itemId: identifier,

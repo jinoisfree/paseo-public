@@ -893,7 +893,7 @@ test("delivery history restores the exact turn from an empty completion hook, pa
 });
 
 test("delivery history requires the target turn's hook or recorded final-response footer", async () => {
-  const { rows } = historicalFixture();
+  const { items, rows } = historicalFixture();
   const turnFooter = rows.findLast((row) => row.turnId === "turn-1");
   rows.at(-1).turnMetrics = [{ label: "Model", value: "later model" }];
   const read = (query) => historicalPort(historicalPages(rows)).delivery(query);
@@ -902,13 +902,19 @@ test("delivery history requires the target turn's hook or recorded final-respons
     await read({ ended: { turnId: "turn-2", outcome: "completed" } }),
     { kind: "waiting", reason: "turn-ambiguous" },
   );
+  const ended = { turnId: "turn-1", outcome: "completed" };
+  const expected = {
+    kind: "settled", receiptId: "push-request", ...ended,
+    history: readTurn(items, "/repo", items.map(() => ended.turnId)),
+  };
+  assert.deepEqual(await read({ ended }), expected);
+  assert.deepEqual(await read(), { kind: "waiting", reason: "completion-unproven" });
+  turnFooter.turnMetrics = [];
+  assert.deepEqual(await read(), { kind: "waiting", reason: "completion-unproven" });
+  turnFooter.turnMetrics = [{ label: "Model", value: "original model" }, { label: "Time" }];
+  assert.deepEqual(await read(), { kind: "waiting", reason: "completion-unproven" });
   turnFooter.turnMetrics = [{ label: "Model", value: "original model" }];
-  const recovered = await read();
-  assert.equal(recovered.kind, "settled");
-  assert.equal(recovered.outcome, "completed");
-  assert.equal(recovered.turnId, "turn-1");
-  assert.match(recovered.history.text, /작업상태: 푸시/);
-  assert.doesNotMatch(recovered.history.text, /받은 설치 파일/);
+  assert.deepEqual(await read(), expected);
   rows.splice(rows.indexOf(turnFooter) + 1, 0, {
     item: { type: "assistant_message", text: "후속 중간 응답" },
     turnId: "turn-1",

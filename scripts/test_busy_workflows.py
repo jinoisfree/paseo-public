@@ -75,6 +75,29 @@ class BusyWorkflowsTests(unittest.TestCase):
             path.write_bytes(raw)
             check({**row,'detail':f'[result-delivery:v1:1:{sha256(raw).hexdigest()}]'}, 'Invalid result-delivery generation')
 
+    def test_reader_with_old_pointer_refuses_update_after_generation_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            old, old_file = protected_fixture(directory)
+            new, new_file = protected_fixture(directory, 2, 'captured')
+            state.write_text(json.dumps({'workflows':[old]}))
+            replacement = directory/'state.new'
+            replacement.write_text(json.dumps({'workflows':[new]}))
+            read_bytes = Path.read_bytes
+
+            def replace_before_read(path):
+                if path == old_file:
+                    replacement.replace(state)
+                    old_file.unlink()
+                return read_bytes(path)
+
+            with mock.patch.object(Path, 'read_bytes', replace_before_read):
+                with self.assertRaisesRegex(ValueError, 'Cannot read result-delivery generation 1; update refused'):
+                    public_runtime.busy_workflows(temporary)
+            self.assertTrue(new_file.exists())
+            self.assertEqual(public_runtime.busy_workflows(temporary), [45])
+
     def test_retired_parallel_family_never_blocks_or_refuses_an_update(self):
         """A contract 8·9 parallel task is kept read-only; whatever its files hold, it neither blocks nor fails an update."""
         with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):

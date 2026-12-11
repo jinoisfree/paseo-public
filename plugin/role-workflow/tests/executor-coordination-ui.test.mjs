@@ -5,6 +5,8 @@ import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { chromium } from "playwright";
 
+const originRejection = "이 Paseo 호스트에서 답변의 사용자 출처를 확인할 수 없어 질문을 열린 상태로 유지했습니다.";
+
 test("coordination renderer and dashboard read the same question and submit a scoped reply", { timeout: 60_000 }, async t => {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const bundle = await build({
@@ -58,6 +60,7 @@ const questions = () => [
 window.rpc = {
   'workflow.status': async () => status.output.parse({ ...state, error: window.readError || null,
     workflows: [{ ...workflow, coordination: [old, ...questions(), supplement],
+      detail: window.independentProgress || workflow.detail,
       coordinationCardPending: [...unmatched, ...(window.publication ? [key] : [])],
       coordinationCardFailed: [...unmatched, ...(window.publication === 'failed' ? [key] : [])],
     }, state.workflows[1]],
@@ -67,6 +70,7 @@ window.rpc = {
     const question = questions().find(item => Object.keys(key).every(field => item[field] === input[field]));
     if (!question) throw new Error('답변과 일치하는 질문이 없습니다.');
     if (window.replyMode === 'rejected') return { ok: false, detail: '현재 승인 회차를 확인하세요.' };
+    if (window.replyMode === 'unverified-origin') return { ok: false, detail: ${JSON.stringify(originRejection)} };
     if (window.replyMode === 'uncertain') throw new Error('연결 끊김');
     if (window.replyMode === 'delayed' && question === current) await new Promise(resolve => { window.release = resolve; });
     question.answer = { replyId: input.replyId, value: input.value };
@@ -303,7 +307,58 @@ createRoot(document.getElementById('root')).render(<App />);
     assert.equal((await calls()).length, previousCallCount + 2);
   });
 
-  await t.test("mobile push and email render as product choices while independent work stays active", async () => {
+  await t.test("host refusal keeps the notification question open after remount and status recovery", async () => {
+    const previousCallCount = (await calls()).length;
+    await page.setViewportSize({ width: 390, height: 800 });
+    await page.evaluate(() => {
+      window.includeFilterQuestion = false;
+      window.includeNotificationQuestion = true;
+      window.replyMode = "unverified-origin";
+      window.showNotification();
+    });
+    const questionText = "알림은 모바일 푸시로 할까요, 이메일로 할까요?";
+    const notificationCard = surface => surface.getByTestId("executor-coordination-card").filter({ hasText: questionText });
+    const choice = (card, name) => card.getByRole("button", { name, exact: true });
+    const pending = card => card.getByText("사용자 답변 대기", { exact: true });
+    const timelineCard = notificationCard(page);
+    await pending(timelineCard).waitFor();
+    await choice(timelineCard, "모바일 푸시").click();
+    await timelineCard.getByRole("alert").filter({ hasText: originRejection }).waitFor();
+    assert.ok(await pending(timelineCard).isVisible());
+    assert.ok(await choice(timelineCard, "이메일").isEnabled());
+    assert.equal(await timelineCard.getByText(/기록된 답변/).count(), 0);
+
+    await page.evaluate(() => { window.readError = "연결 끊김"; window.openDashboard(); });
+    const card = notificationCard(dashboard);
+    await page.getByTestId("workflow-error").filter({ hasText: "연결 끊김" }).waitFor();
+    await pending(card).waitFor();
+    assert.equal(await choice(card, "이메일").count(), 0);
+    await page.evaluate(() => {
+      window.readError = null;
+      window.independentProgress = "독립 작업 산출물 저장 완료";
+    });
+    await page.getByRole("button", { name: "다시 확인", exact: true }).click();
+    await dashboard.getByText("독립 작업 산출물 저장 완료", { exact: true }).waitFor();
+    assert.ok(await dashboard.getByText(/내보내기 ·\s*연합개발 · 진행 중/).isVisible());
+    assert.ok(await pending(card).isVisible());
+    await choice(card, "이메일").click();
+    await card.getByRole("alert").filter({ hasText: originRejection }).waitFor();
+    assert.ok(await pending(card).isVisible());
+    assert.equal(await card.getByText(/기록된 답변/).count(), 0);
+
+    await page.evaluate(() => { window.independentProgress = null; window.showNotification(); });
+    await dashboard.waitFor({ state: "detached" });
+    await pending(timelineCard).waitFor();
+    assert.ok(await choice(timelineCard, "모바일 푸시").isEnabled());
+    assert.ok(await choice(timelineCard, "이메일").isEnabled());
+    assert.equal(await timelineCard.getByText(/기록된 답변/).count(), 0);
+    assert.deepEqual((await calls()).slice(previousCallCount).map(({ replyId, ...request }) => request), [
+      { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "notification-channel", value: { optionId: "mobile-push" } },
+      { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "notification-channel", value: { optionId: "email" } },
+    ]);
+  });
+
+  await t.test("mobile push and email render and display a reply accepted by the RPC fixture", async () => {
     const previousCallCount = (await calls()).length;
     await page.setViewportSize({ width: 390, height: 800 });
     await page.evaluate(() => {

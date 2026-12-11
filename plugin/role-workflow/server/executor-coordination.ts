@@ -44,6 +44,11 @@ export function createCoordinationTools(handlers: CoordinationToolHandlers) {
   };
 }
 
+export function rejectUnverifiedCoordinationAnswer() {
+  // Paseo's public RPC handler context supplies only its API, with no answer provenance.
+  return { ok: false, detail: "이 Paseo 호스트에서 답변의 사용자 출처를 확인할 수 없어 질문을 열린 상태로 유지했습니다." };
+}
+
 export type CoordinationScope = Omit<Key, "itemId"> & {
   planAgentId: string;
   executeAgentId: string;

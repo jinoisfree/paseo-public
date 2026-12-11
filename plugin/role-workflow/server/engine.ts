@@ -921,6 +921,9 @@ export class WorkflowEngine {
       detail: `구현 결과 전달 보호 중입니다. 새 버전에서 이어집니다. ${marker}`,
     };
   }
+  private async pruneResultDelivery(id: string, active?: StagedResultDelivery) {
+    await this.resultJournal.prune(id, active).catch(error => console.error("role-workflow: result-delivery cleanup:", error));
+  }
   private async restoreResultDeliveries(db: Database) {
     for (let i = 0; i < db.workflows.length; i++) {
       const w = db.workflows[i];
@@ -928,6 +931,7 @@ export class WorkflowEngine {
         if (!retiredParallel(w)) {
           const history = await this.resultJournal.history(w.id);
           this.coordinationHistory.set(w.id, history.flatMap(record => record.coordination.items));
+          await this.pruneResultDelivery(w.id);
         }
         continue;
       }
@@ -943,8 +947,8 @@ export class WorkflowEngine {
             (restored.inbox?.key !== delivery.turnKey && !restored.processed.includes(delivery.turnKey)))) ||
           (delivery.phase === "forwarding" && (pending?.id !== delivery.reviewDeliveryId || pending?.role !== "plan")))
           throw new Error("저장된 작업·담당·전달 연결 불일치");
-        const history = await this.resultJournal.history(w.id);
-        this.coordinationHistory.set(w.id, history.filter(record => record.generation < staged.pointer.generation).flatMap(record => record.coordination.items));
+        const history = await this.resultJournal.history(w.id, delivery.deliveryId);
+        this.coordinationHistory.set(w.id, history.flatMap(record => record.coordination.items));
         this.resultJournal.commit(staged);
         // Older records tracked a single boundary for the instruction. Existing questions
         // may already have received that continuation, so only new IDs can request one.
@@ -952,6 +956,7 @@ export class WorkflowEngine {
           ? delivery.coordination.items.filter(item => item.payload.kind === "question").map(item => item.itemId) : [];
         this.resultDeliveries.set(w.id, delivery);
         db.workflows[i] = restored;
+        await this.pruneResultDelivery(w.id, staged);
       } catch (error) {
         db.workflows[i] = this.resultDeliverySafeWait(w, w.detail.slice(w.detail.indexOf("[result-delivery:")));
         db.workflows[i].detail = `전달 복구 확인 필요 (${error instanceof Error ? error.message.slice(0, 120) : "기록 읽기 실패"}). ${w.detail.slice(w.detail.indexOf("[result-delivery:"))}`;
@@ -1242,12 +1247,13 @@ export class WorkflowEngine {
         }
         await this.store.write(persisted as Database);
         for (const staged of stagedDeliveries) {
-          this.resultJournal.commit(staged);
-          if (!staged.ended) continue;
-          const delivery = this.resultDeliveries.get(staged.workflowId)!;
-          this.resultDeliveries.delete(staged.workflowId);
-          this.coordinationHistory.set(staged.workflowId, [...(this.coordinationHistory.get(staged.workflowId) ?? []), ...delivery.coordination.items]);
-          await this.resultJournal.prune(staged.workflowId).catch(error => console.error("role-workflow: result-delivery cleanup:", error));
+          if (!this.resultJournal.commit(staged)) continue;
+          if (staged.ended) {
+            const delivery = this.resultDeliveries.get(staged.workflowId)!;
+            this.resultDeliveries.delete(staged.workflowId);
+            this.coordinationHistory.set(staged.workflowId, [...(this.coordinationHistory.get(staged.workflowId) ?? []), ...delivery.coordination.items]);
+          }
+          await this.pruneResultDelivery(staged.workflowId, staged.ended ? undefined : staged);
         }
         for (const id of this.savedAuthorityIds) {
           if (!db.workflows.some(w => w.id === id)) {

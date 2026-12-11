@@ -38,10 +38,11 @@ const generationRecord = metadata.extend({ generation, workflow: z.record(z.stri
 export type ResultDelivery = z.output<typeof metadata>;
 type GenerationRecord = z.output<typeof generationRecord>;
 type Pointer = { generation: number; hash: string };
-export type StagedResultDelivery = { workflowId: string; pointer: Pointer; content: string; ended: boolean };
+export type StagedResultDelivery = { workflowId: string; deliveryId: string; pointer: Pointer; content: string; ended: boolean };
 
 const MARKER = "[result-delivery:";
 const pointerPattern = /\[result-delivery:v1:([1-9][0-9]*):([0-9a-f]{64})\]$/;
+const generationName = /^([1-9][0-9]*)\.json$/;
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
 
 export function hasResultDeliveryMarker(detail: string) {
@@ -78,7 +79,8 @@ export class ResultDeliveryJournal {
     const { generation: _, workflow, ...delivery } = record;
     return {
       delivery, workflow,
-      staged: { workflowId: id, pointer: { generation: number, hash: marker[2] }, content: JSON.stringify({ ...delivery, workflow }), ended: false },
+      staged: { workflowId: id, deliveryId: delivery.deliveryId, pointer: { generation: number, hash: marker[2] },
+        content: JSON.stringify({ ...delivery, workflow }), ended: false },
     };
   }
 
@@ -88,11 +90,13 @@ export class ResultDeliveryJournal {
     const content = JSON.stringify({ ...delivery, workflow });
     if (previous?.content === content) return previous;
     const folder = this.folder(id);
+    // A restarted, released workflow has no active pointer but may still have completed history.
+    const last = previous?.pointer.generation ?? (await this.history(id)).at(-1)?.generation ?? 0;
     await mkdir(folder, { recursive: true, mode: 0o700 });
     const temporary = path.join(folder, `${randomUUID()}.tmp`);
     try {
       // Reuse the same bytes after a failed state write. A different orphan owns its number.
-      for (let i = (previous?.pointer.generation ?? 0) + 1; ; i++) {
+      for (let i = last + 1; ; i++) {
         const file = this.file(id, i);
         const bytes = JSON.stringify({ ...delivery, generation: i, workflow }, null, 2);
         const fingerprint = digest(bytes);
@@ -103,7 +107,7 @@ export class ResultDeliveryJournal {
           if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
           if (digest(await readFile(file)) !== fingerprint) continue;
         }
-        return { workflowId: id, pointer: { generation: i, hash: fingerprint }, content, ended: !!delivery.ended };
+        return { workflowId: id, deliveryId: delivery.deliveryId, pointer: { generation: i, hash: fingerprint }, content, ended: !!delivery.ended };
       }
     } finally {
       await rm(temporary, { force: true });
@@ -111,39 +115,51 @@ export class ResultDeliveryJournal {
   }
 
   commit(staged: StagedResultDelivery) {
+    if (this.committed.get(staged.workflowId) === staged) return false;
     this.committed.set(staged.workflowId, staged);
+    return true;
   }
 
-  async history(id: string) {
+  private async names(id: string) {
     if (!workflowId.safeParse(id).success) return [];
-    let names: string[];
-    try { names = await readdir(this.folder(id)); }
+    try { return await readdir(this.folder(id)); }
     catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
+  }
+
+  private async records(id: string, activeDeliveryId?: string) {
+    const names = await this.names(id);
     const records: GenerationRecord[] = [];
     for (const name of names) {
-      const number = Number(/^([1-9][0-9]*)\.json$/.exec(name)?.[1]);
+      const number = Number(generationName.exec(name)?.[1]);
       if (!generation.safeParse(number).success) continue;
       try {
         const record = generationRecord.safeParse(JSON.parse(await readFile(this.file(id, number), "utf8")));
-        if (record.success && record.data.workflowId === id && record.data.generation === number && record.data.ended && record.data.coordination.items.length)
+        if (record.success && record.data.workflowId === id && record.data.generation === number && record.data.ended &&
+          record.data.deliveryId !== activeDeliveryId && record.data.coordination.items.length)
           records.push(record.data);
       } catch (error) {
         if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     }
-    return records.sort((a, b) => a.generation - b.generation);
+    return { names, history: records.sort((a, b) => a.generation - b.generation) };
   }
 
-  /** Only called after the main state has durably released the pointer. */
-  async prune(id: string) {
-    const history = new Set((await this.history(id)).map(record => `${record.generation}.json`));
-    const folder = this.folder(id);
-    for (const name of await readdir(folder)) {
-      if ((/^[1-9][0-9]*\.json$/.test(name) && !history.has(name)) || /^[0-9a-f-]{36}\.tmp$/.test(name))
-        await rm(path.join(folder, name), { force: true });
+  async history(id: string, activeDeliveryId?: string) {
+    return (await this.records(id, activeDeliveryId)).history;
+  }
+
+  /** The main state on disk selects which pending generation, if any, must survive. */
+  async prune(id: string, active?: StagedResultDelivery) {
+    // A staged end of the active delivery can be left behind before an interrupted state write.
+    const { names, history } = await this.records(id, active?.deliveryId);
+    const keep = new Set(history.map(record => `${record.generation}.json`));
+    if (active) keep.add(`${active.pointer.generation}.json`);
+    for (const name of names) {
+      if (!keep.has(name) && (generationName.test(name) || /^[0-9a-f-]{36}\.tmp$/.test(name)))
+        await rm(path.join(this.folder(id), name), { force: true });
     }
   }
 }

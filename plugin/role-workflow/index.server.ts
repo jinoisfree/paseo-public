@@ -1,7 +1,7 @@
 import { appendTimelineCard, eventItems, type OperationalApi } from "./server/timeline-cards";
 import { SCREEN_SELECTION_PROMPT } from "./server/executor-selection";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { createCoordinationTools } from "./server/executor-coordination";
+import { createCoordinationTools, rejectUnverifiedCoordinationAnswer } from "./server/executor-coordination";
 import type { PaseoApi, PaseoAgentConfig } from "@getpaseo/client";
 import { randomUUID } from "node:crypto";
 import { paseoHome, ownerPolicyPath, legacyPublicConfigs } from "./server/paths";
@@ -452,10 +452,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(reviewOptions, async (input, context) => { attach(context.paseo); return engine.reviewOptions(input.id); });
   server.handle(selectPlanReview, async (input, context) => { attach(context.paseo); return engine.selectPlanReview(input.id, input); });
   server.handle(followUpAction, async (input, context) => { attach(context.paseo); return engine.followUpAction(input); });
-  server.handle(answerCoordination, async ({ workflowId, ...input }, context) => {
-    attach(context.paseo);
-    return engine.coordinationAnswer(workflowId, input);
-  });
+  server.handle(answerCoordination, rejectUnverifiedCoordinationAnswer);
   server.handle(selectExecutor, async (input, context) => {
     attach(context.paseo);
     return engine.selectExecutor(input.id, input);

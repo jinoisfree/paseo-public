@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, readdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { WorkflowEngine } from "../server/engine.ts";
 import { createRepoProbe, git } from "../server/git.ts";
@@ -79,6 +79,43 @@ async function start(t, { withPushTarget = false } = {}) {
 function reviews(f) {
   return f.sent.filter(row => row.id === "A");
 }
+
+async function generationFiles(f) {
+  return (await readdir(path.join(f.dir, "result-delivery", f.id))).filter(name => /^[1-9][0-9]*\.json$/.test(name)).sort();
+}
+
+test("usage-only saves retain one generation and keep both sides readable during pointer replacement", async t => {
+  const { f, executor } = await start(t);
+  const initial = (await generation(f)).value;
+  const during = [];
+  const after = [];
+  const write = f.engine.store.write.bind(f.engine.store);
+  f.engine.store.write = async db => {
+    const previous = await generation(f);
+    const next = marker.exec(db.workflows.find(row => row.id === f.id).detail);
+    const nextPath = path.join(path.dirname(previous.file), `${next[1]}.json`);
+    const nextBytes = await readFile(nextPath);
+    assert.equal(createHash("sha256").update(nextBytes).digest("hex"), next[2]);
+    assert.notEqual(nextPath, previous.file);
+    during.push((await generationFiles(f)).length);
+    await write(db);
+    assert.deepEqual((await generation(f)).bytes, nextBytes);
+    assert.deepEqual(await readFile(previous.file), previous.bytes);
+  };
+  for (const usage of [0.01, 0.02, 0.03, 0.04, 0.05, 0.06, 0.07, 0.08]) {
+    f.agents.get(executor).usage = usage;
+    await f.engine.tick();
+    const { value } = await generation(f);
+    assert.equal(value.workflow.execute.usage, usage);
+    assert.deepEqual({ ...value, generation: initial.generation, workflow: {
+      ...value.workflow, execute: { ...value.workflow.execute, usage: initial.workflow.execute.usage },
+    } }, initial);
+    after.push((await generationFiles(f)).length);
+  }
+  assert.deepEqual(after, Array(8).fill(1));
+  assert.deepEqual(during, Array(8).fill(2));
+  assert.equal(f.sent.length, 1);
+});
 
 for (const source of ["tick", "hook", "deferred failure"]) {
   test(`a successful review send stays protected until ${source} observes its receipt after restart`, async t => {
@@ -231,6 +268,7 @@ for (const base of ["d2d597994b0f58059dd89c1974ddfe8d5220d78f", "8fc147b14d774a4
       assert.equal(rows.find(row => row.id === f.id).executeAgentId, executor);
       assert.equal(rows.find(row => row.id === f.id).retired, false);
       assert.equal(rows.find(row => row.id === other).status, "paused");
+      assert.deepEqual(await generationFiles(f), [path.basename(before.file)]);
     }
 
     await throughOld("awaiting");
@@ -358,21 +396,30 @@ test("an unreferenced captured generation cannot advance the workflow after a fa
   const { f, executor, deliveryId, observations, later } = await start(t);
   const write = f.engine.store.write.bind(f.engine.store);
   let orphan;
+  let previous;
   f.engine.store.write = async db => {
     const mark = marker.exec(db.workflows[0].detail);
     const file = path.join(f.dir, "result-delivery", f.id, `${mark[1]}.json`);
     const candidate = JSON.parse(await readFile(file, "utf8"));
-    if (candidate.phase === "captured") { orphan = file; throw new Error("interrupted state pointer change"); }
+    if (candidate.phase === "captured") {
+      orphan = file;
+      previous = await generation(f);
+      throw new Error("interrupted state pointer change");
+    }
     await write(db);
   };
   f.agents.get(executor).status = "idle";
   observations.set(deliveryId, matched(deliveryId));
   await assert.rejects(() => f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" }), /interrupted state pointer change/);
   assert.ok(orphan);
-  assert.equal((await generation(f)).value.phase, "awaiting");
+  assert.equal(previous.value.phase, "awaiting");
+  assert.deepEqual((await generation(f)).bytes, previous.bytes);
+  assert.deepEqual(await generationFiles(f), [previous.file, orphan].map(file => path.basename(file)).sort());
   assert.equal(reviews(f).length, 0);
   observations.set(deliveryId, waiting("completion-unproven"));
   await f.restart();
+  assert.deepEqual((await generation(f)).bytes, previous.bytes);
+  assert.deepEqual(await generationFiles(f), [path.basename(previous.file)]);
   await f.engine.tick();
   assert.equal((await f.live()).lastResult, "");
   assert.equal(reviews(f).length, 0);
@@ -383,26 +430,60 @@ test("an unreferenced captured generation cannot advance the workflow after a fa
   assert.equal(marker.test((await f.state()).detail), false);
 });
 
+test("restart after pointer promotion restores the new generation and removes the old one", async t => {
+  const { f, executor, deliveryId, observations } = await start(t);
+  const initial = await generation(f);
+  f.engine.resultJournal.prune = async () => { throw new Error("interrupted cleanup after active pointer promotion"); };
+  f.agents.get(executor).usage = 0.04;
+  await f.engine.tick();
+  const promoted = await generation(f);
+  assert.notEqual(promoted.file, initial.file);
+  assert.equal(promoted.value.workflow.execute.usage, 0.04);
+  assert.deepEqual(await readFile(initial.file), initial.bytes);
+  assert.deepEqual(await generationFiles(f), [initial.file, promoted.file].map(file => path.basename(file)).sort());
+  await f.restart();
+  assert.deepEqual((await generation(f)).bytes, promoted.bytes);
+  assert.deepEqual(await generationFiles(f), [path.basename(promoted.file)]);
+  assert.equal(reviews(f).length, 0);
+
+  observations.set(deliveryId, matched(deliveryId));
+  f.agents.get(executor).status = "idle";
+  await f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
+  await f.restart();
+  await f.engine.tick();
+  assert.equal(reviews(f).length, 1);
+  assert.match(reviews(f)[0].prompt, /승인한 구현의 원래 결과/);
+  assert.equal(marker.test((await f.state()).detail), false);
+  assert.deepEqual(await generationFiles(f), []);
+});
+
 test("the first turn hook after restart restores the delivery and no cleanup gap can replay it", async t => {
   const { f, executor, deliveryId, observations } = await start(t);
   await f.engine.close();
-  const initial = await generation(f);
   const fromHook = new WorkflowEngine(f.file, f.port);
   t.after(() => fromHook.close());
-  let rejectedCleanup = false;
-  fromHook.resultJournal.prune = async () => { rejectedCleanup = true; throw new Error("interrupted generation cleanup"); };
+  const prune = fromHook.resultJournal.prune.bind(fromHook.resultJournal);
+  let beforeRelease;
+  fromHook.resultJournal.prune = async (id, active) => {
+    if (active) {
+      beforeRelease = await generation(f);
+      await prune(id, active);
+      return;
+    }
+    throw new Error("interrupted generation cleanup after release");
+  };
   observations.set(deliveryId, matched(deliveryId));
   f.agents.get(executor).status = "idle";
   await fromHook.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
-  assert.equal(rejectedCleanup, true);
   assert.equal(marker.test((await f.state()).detail), false);
-  assert.deepEqual(await readFile(initial.file), initial.bytes);
+  assert.deepEqual(await readFile(beforeRelease.file), beforeRelease.bytes);
   await fromHook.close();
   const fromTick = new WorkflowEngine(f.file, f.port);
   t.after(() => fromTick.close());
   await fromTick.tick();
   assert.equal(reviews(f).length, 1);
   assert.equal((await fromTick.db()).workflows[0].processed.filter(key => key === "original-turn-response").length, 1);
+  assert.deepEqual(await generationFiles(f), []);
 });
 
 test("restoration opens the protected workflow before its existing follow-up and leaves a true retired guard untouched", async t => {
@@ -661,11 +742,42 @@ test("distinct question continuations, their replies, and the original result su
   assert.equal(f.sent.filter(row => row.id === executor).length, 5);
   assert.equal(reviews(f).length, 1);
   assert.match((await f.live()).lastResult, /검증된 실제 구현/);
-  assert.deepEqual((await list()).map(item => item.stage), ["applied", "applied"]);
+  const finished = await list();
+  assert.deepEqual(finished.map(item => item.stage), ["applied", "applied"]);
+  const locker = path.join(f.dir, "result-delivery", f.id);
+  const history = await generationFiles(f);
+  assert.equal(history.length, 1);
+  const historyPath = path.join(locker, history[0]);
+  const historyBytes = await readFile(historyPath);
+  const historyRecord = JSON.parse(historyBytes);
+  assert.equal(historyRecord.ended, true);
   const previous = await previousBuild("c19f6275868e99c12a620171895b68378c163dc3");
   t.after(() => previous.dispose());
   await f.restart(undefined, previous.WorkflowEngine);
-  assert.deepEqual((await list()).map(item => item.stage), ["applied", "applied"]);
+  assert.deepEqual(await list(), finished);
+
+  await f.restart();
+  await f.say("", "plan", { next: "후속 구현" });
+  const active = await generation(f);
+  assert.ok(active.value.generation > historyRecord.generation);
+  assert.notEqual(active.value.deliveryId, historyRecord.deliveryId);
+  assert.deepEqual(await readFile(historyPath), historyBytes);
+  const baseline = await previousBuild("594b5482ae39636fa57074777669cd3cc9af64a2");
+  t.after(() => baseline.dispose());
+  await f.restart(undefined, baseline.WorkflowEngine);
+  assert.deepEqual(await list(), finished);
+  assert.deepEqual((await generation(f)).bytes, active.bytes);
+
+  // Earlier builds could restart generation numbering below retained history.
+  const legacyHistory = { ...historyRecord, generation: active.value.generation + 5 };
+  const orphanEnd = { ...legacyHistory, generation: legacyHistory.generation + 1, deliveryId: active.value.deliveryId };
+  const legacyFile = path.join(locker, `${legacyHistory.generation}.json`);
+  await writeFile(legacyFile, JSON.stringify(legacyHistory));
+  await writeFile(path.join(locker, `${orphanEnd.generation}.json`), JSON.stringify(orphanEnd));
+  await rm(historyPath);
+  await f.restart();
+  assert.deepEqual(await list(), finished);
+  assert.deepEqual(await generationFiles(f), [legacyFile, active.file].map(file => path.basename(file)).sort());
 });
 
 test("a reply's pending receipt can settle while another question continuation is running", async t => {
