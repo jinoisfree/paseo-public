@@ -57,6 +57,9 @@ export class ManagedPushes {
       !inbox.canceled && !inbox.answers ? parseDecision(inbox.text) : null;
     const approvalRequest = w.progress === "done" && decision?.status === "input" &&
       !!decision.pushTargets?.length && pushReviewKey(decision.pushTargets) === pushReviewKey(w.pushTargets);
+    // A stopped flow whose executor result was never received cannot finish its delivery by itself; the user resumes it.
+    if (w.pending?.role === "execute" && (w.status === "needs_input" || w.status === "paused"))
+      throw new Error("구현 결과를 아직 받지 못한 전달이 남아 있습니다. 작업을 재개해 결과를 받은 뒤 푸시 대상을 확인하세요.");
     if (w.mode === "undecided" || w.generalTransition || w.pending || (inbox && !approvalRequest))
       throw new Error("현재 작업 전달이 끝난 뒤 푸시 대상을 확인하세요.");
     for (const member of [w.plan, w.execute, w.reviewer]) {

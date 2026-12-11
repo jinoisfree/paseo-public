@@ -383,6 +383,9 @@ function inertRecord(w: Workflow) {
 function resultWaitStopped(check: { reason: string; attempts: number } | null | undefined) {
   return !!check?.reason.startsWith(RESULT_WAIT) && check.attempts > RESULT_WAIT_DEFERRALS;
 }
+/** Part of the sub-agent check's reason for a changed file that no branch and no shared file owns (shared/subagent-plan.ts). */
+const UNOWNED_FILE = "어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다";
+const UNOWNED_FILE_ADVICE = "그 변경이 승인된 것이면 계획 담당에게 그 파일을 sharedFiles에 넣은 새 계획을 요청하세요(새 계획이 승인되면 기준을 다시 잡습니다).";
 const DELIVERY_RECOVERY_REFUSAL = "전달 복구 확인 필요: 구현 결과 전달 기록을 복구하지 못해 이 작업을 진행하지 않습니다. 기록은 보존됩니다.";
 
 function describeExecutionStart(w: Workflow) {
@@ -6065,7 +6068,10 @@ export class WorkflowEngine {
       // A stop, not a question: nobody owes an answer, so a plain resume sends the reasons to the executor again.
       w.status = "needs_input";
       w.asker = null;
-      this.touch(w, `하위 에이전트 실행 기록이 ${MAX_RUN_REPAIRS}회 되돌린 뒤에도 배정과 맞지 않습니다. 확인 후 재개하세요.\n${state.issue}`);
+      // The rule stays; an approved change outside every branch is resolved by a new plan that lists the file.
+      const unowned = problems.some(problem => problem.includes(UNOWNED_FILE));
+      this.touch(w, `하위 에이전트 실행 기록이 ${MAX_RUN_REPAIRS}회 되돌린 뒤에도 배정과 맞지 않습니다. 확인 후 재개하세요.` +
+        (unowned ? ` ${UNOWNED_FILE_ADVICE}` : "") + `\n${state.issue}`);
       return true;
     }
     this.queue(w, "execute", subagentReturn(problems), "execute", true);

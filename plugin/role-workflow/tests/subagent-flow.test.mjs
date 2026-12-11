@@ -322,6 +322,34 @@ test('AC5 after three returns the task stops for the user instead of looping', a
   assert.equal((await f.live()).pending?.role, 'plan');
 });
 
+// REQ-E14C-05.AC-01 (T05-1): the stop explains how an approved change outside every branch is resolved; the rule stays.
+const SHARED_FILES_ADVICE = '그 변경이 승인된 것이면 계획 담당에게 그 파일을 sharedFiles에 넣은 새 계획을 요청하세요(새 계획이 승인되면 기준을 다시 잡습니다).';
+test('T05-1 a stop with a file outside every branch tells how to add it to sharedFiles; other stops keep their text', async t => {
+  const { f, repository } = await parallelTask(t);
+  await f.say('', 'plan', { branches });
+  assert.equal((await start(f)).ok, true);
+  await writeFile(path.join(repository, 'README.md'), 'outside\n');
+  for (let i = 1; i <= 4; i++) await answerMain(f, 'execute', 'result', { subagentRuns: [branchRun('A'), branchRun('B')] });
+  const w = await f.live();
+  assert.deepEqual([w.status, w.asker], ['needs_input', null]);
+  assert.match(w.detail, /3회 되돌린 뒤에도 배정과 맞지 않습니다\. 확인 후 재개하세요\./);
+  assert.ok(w.detail.includes(SHARED_FILES_ADVICE), w.detail);
+  assert.match(w.detail, /실제 변경 파일 README\.md이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다/);
+  // The check itself is unchanged: the stray file is still a reason and the return count is still three.
+  assert.equal(w.subagents.repairs, 4);
+  assert.equal(w.pending, null);
+});
+test('T05-1 a stop without a file outside every branch has the same text as before', async t => {
+  const { f } = await parallelTask(t);
+  await f.say('', 'plan', { branches });
+  assert.equal((await start(f)).ok, true);
+  for (let i = 1; i <= 4; i++) await answerMain(f, 'execute', 'result', {});
+  const w = await f.live();
+  assert.equal(w.status, 'needs_input');
+  assert.equal(w.detail, `하위 에이전트 실행 기록이 3회 되돌린 뒤에도 배정과 맞지 않습니다. 확인 후 재개하세요.\n${w.subagents.issue}`);
+  assert.ok(!w.detail.includes('sharedFiles에 넣은 새 계획'));
+});
+
 for (const [contract, runtimeVersion] of [[8, 2], [9, 3]]) test(`AC8 a retired contract ${contract} parallel task loads read-only: nothing runs, nothing is offered, its files stay byte for byte`, async t => {
   const f = await fixture(t, { contract: 10, mode: 'federated' });
   const snapshot = JSON.parse(await readFile(f.file, 'utf8'));

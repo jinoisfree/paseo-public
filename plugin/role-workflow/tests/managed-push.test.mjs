@@ -732,3 +732,41 @@ test("paused exact planner approval request does not require resuming implementa
   w.pushTargets = [{ ...target, commit: old }];
   await assert.rejects(engine.prepareManagedPush(w.id), /작업 전달/);
 });
+
+// REQ-E14C-05.AC-02 (T05-2): a stopped task with an unreceived executor delivery explains the resume; the refusal stays.
+test("T05-2 a pending executor delivery of a stopped task refuses push preparation with the resume advice", async (t) => {
+  const f = await fixture(t);
+  const commit = await f.commit();
+  const target = { ...f.target, commit };
+  const w = {
+    id: "fixture", number: 1, cwd: f.repository, mode: "federated", isolation: "shared", worktree: null,
+    pushTargets: [target], integration: null, pushEpoch: 1, progress: "done", status: "needs_input",
+    pending: { id: "delivery", role: "execute", phase: "execute", stage: "sent", prompt: "구현" }, inbox: null,
+    plan: { id: "planner" }, execute: { id: "executor" }, reviewer: null, managedPush: null,
+  };
+  const engine = new ManagedPushes({
+    runner: () => f.runner, executions: () => new Map(), checking: () => new Set(),
+    port: () => ({ inspect: async () => ({ status: "idle" }), send: async () => {} }), probe: () => null,
+    stopped: () => false, serial: (work) => work(), db: async () => ({ workflows: [w] }), save: async () => {},
+    now: () => Date.now(), touch: (flow, detail) => { flow.detail = detail; },
+    settings: async () => ({ titleMarker: false, autoArchiveWorktree: true }), invalidatePush: () => {},
+    setPushUnverified: () => {}, renameWorkspaces: async () => {}, queuePushReview: async () => {},
+    cleanupWorktree: async () => {}, quiet: () => true, busyWriter: async () => null,
+  });
+  const advice = "구현 결과를 아직 받지 못한 전달이 남아 있습니다. 작업을 재개해 결과를 받은 뒤 푸시 대상을 확인하세요.";
+  const old = "현재 작업 전달이 끝난 뒤 푸시 대상을 확인하세요.";
+  for (const status of ["needs_input", "paused"]) {
+    w.status = status;
+    await assert.rejects(engine.prepareManagedPush(w.id), (error) => error.message === advice, status);
+  }
+  // Any other state, or a delivery that is not the executor's, keeps the old refusal.
+  for (const status of ["active", "error"]) {
+    w.status = status;
+    await assert.rejects(engine.prepareManagedPush(w.id), (error) => error.message === old, status);
+  }
+  w.status = "needs_input";
+  w.pending = { ...w.pending, role: "plan", phase: "plan" };
+  await assert.rejects(engine.prepareManagedPush(w.id), (error) => error.message === old);
+  assert.equal(w.managedPush, null);
+  assert.equal(pushes(f.calls).length, 0);
+});
