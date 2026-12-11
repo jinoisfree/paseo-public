@@ -16,7 +16,7 @@ export const planReviewVerdictSchema = z.object({
     ctx.addIssue({ code: "custom", message: "BLOCKED는 차단 지적이 필요하고 APPROVED는 차단 지적을 허용하지 않습니다." });
 });
 export const reviewSelectionSchema = executorSelectionSchema.extend({ enabled: z.boolean().nullable().default(null) });
-export const DEFAULT_REVIEW_ROUNDS = 5;
+export const DEFAULT_REVIEW_ROUNDS = 20;
 export const planReviewSchema = z.object({
   stage: z.enum(["off", "waiting_choice", "reviewing", "revising", "passed", "limit", "unverified_approved", "done"]).default("waiting_choice"),
   round: z.number().int().nonnegative().default(0),

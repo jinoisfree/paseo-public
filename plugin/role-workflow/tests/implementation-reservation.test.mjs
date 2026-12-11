@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { realpath } from 'node:fs/promises';
 import { fixture, block, choice } from './brainstorm-fixture.mjs';
+import { DEFAULT_REVIEW_ROUNDS } from '../shared/plan-review.ts';
 
 async function reply(f,role,status,extra={}) {
  const w=await f.live(), a=w[role], key=`reservation-${role}-${f.sent.length}`, text=block(status,extra), id=w.pending?.id;
@@ -43,9 +44,10 @@ for(const kind of ['none','cancel','off','not-ready'])test(`AC-7: ${kind} cannot
  const w=await f.live();assert.equal(w.approvedHold,0);assert.equal(w.execute,null);assert.equal(f.created.filter(c=>c.role==='execute').length,0);
  if(kind==='off')assert.equal(w.implementationReserved,false);
 });
-test('AC-7: BLOCKED and the five-round limit never consume the reservation as approval',async t=>{
+test('AC-7: BLOCKED and the default round limit never consume the reservation as approval',async t=>{
  const f=await setup(t);const blocked=()=>({planHash:'',verdict:'BLOCKED',findings:[{id:'F1',severity:'차단',text:'보완',evidence:'설계'}]});
- for(let round=1;round<=5;round++){
+ assert.equal((await f.live()).planReview.maxRounds,DEFAULT_REVIEW_ROUNDS);
+ for(let round=1;round<=DEFAULT_REVIEW_ROUNDS;round++){
   await reply(f,'reviewer','result',{planReview:{...blocked(),planHash:(await f.live()).heldApproval.decisionHash}});
   assert.equal((await f.live()).approvedHold,0);await reply(f,'plan','plan',{summary:`수정${round}`});
  }

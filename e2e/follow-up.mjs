@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
+import { build } from "esbuild";
 import { withOfficialUpdate } from "./official-update.mjs";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, rm, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const previous = "0eb04562fe2de0bd6b9ff8fda7edd737a24b6378";
 const sha = file => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -445,23 +447,28 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
     }
 
     if (cases.includes("limit")) {
-      // AT6-06: every version is BLOCKED; the sixth never reaches the reviewer, the executor gets nothing, a person decides.
+      // AT6-06: every version is BLOCKED; the version after the limit never reaches the reviewer, the executor gets nothing, a person decides.
+      // The limit is the product's own constant (compiled, not copied), and the wait grows with it (48 s per round as before).
+      const constants = join(root, "plan-review-constants.mjs");
+      await build({ stdin: { contents: `export { DEFAULT_REVIEW_ROUNDS } from "./shared/plan-review";`, resolveDir: pluginDir }, bundle: true, platform: "node", format: "esm", outfile: constants });
+      const { DEFAULT_REVIEW_ROUNDS: limit } = await import(pathToFileURL(constants).href);
+      assert(Number.isInteger(limit) && limit > 0, `review limit ${limit}`);
       const d = await newDoc("limit", "횟수 시험 문서");
-      const versions = [1, 2, 3, 4, 5, 6].map(n => submission(`B${n} 지시`, "within", [d]));
+      const versions = Array.from({ length: limit + 1 }, (_, i) => submission(`B${i + 1} 지시`, "within", [d]));
       const ctx = await begin("limit", null, { ...standard,
         plan: [standard.plan[0], standard.plan[1], ...versions, block({ status: "input", next: "끝" })],
-        reviewer: [verdictBlock("APPROVED"), ...[1, 2, 3, 4, 5].map(() => verdictBlock("BLOCKED"))] });
-      const waiting = await waitFor("limit wait", async () => (await view(ctx.flow.id))?.stage === "limit" && (await view(ctx.flow.id)), 240000);
-      assert(waiting.round === 5 && waiting.maxRounds === 5, `rounds ${waiting.round}/${waiting.maxRounds}`);
-      assert(sentToReviewer(ctx.from).length === 5, `reviewer receipts ${sentToReviewer(ctx.from).length}`);
-      assert(sentToReviewer(ctx.from, "B6 지시").length === 0, "the sixth version reached the reviewer");
+        reviewer: [verdictBlock("APPROVED"), ...Array.from({ length: limit }, () => verdictBlock("BLOCKED"))] });
+      const waiting = await waitFor("limit wait", async () => (await view(ctx.flow.id))?.stage === "limit" && (await view(ctx.flow.id)), limit * 48000);
+      assert(waiting.round === limit && waiting.maxRounds === limit, `rounds ${waiting.round}/${waiting.maxRounds}`);
+      assert(sentToReviewer(ctx.from).length === limit, `reviewer receipts ${sentToReviewer(ctx.from).length}`);
+      assert(sentToReviewer(ctx.from, `B${limit + 1} 지시`).length === 0, `version ${limit + 1} reached the reviewer`);
       assert(sentToExecutor(ctx.from, "고정 사본").length === 0, "the executor received a follow-up version");
       assert(waiting.reason && waiting.action, "the limit shows no reason and action");
       assert((await status(ctx.flow.id)).status === "needs_input", "the job is not waiting for a person");
       await quietFor(6000, ctx.from, "limit");
-      assert((await view(ctx.flow.id)).round === 5, "a new version reset the round count");
+      assert((await view(ctx.flow.id)).round === limit, "a new version reset the round count");
       await act(ctx.flow.id, "cancel");
-      evidence.limit = { receipts: { reviewer: 5, executor: 0 }, round: waiting.round, stage: waiting.stage };
+      evidence.limit = { receipts: { reviewer: limit, executor: 0 }, round: waiting.round, stage: waiting.stage };
     }
 
     if (cases.includes("scope")) {

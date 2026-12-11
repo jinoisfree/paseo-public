@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { parse } from '@babel/parser';
-import { reviewProgress } from '../shared/plan-review.ts';
+import { DEFAULT_REVIEW_ROUNDS, reviewProgress } from '../shared/plan-review.ts';
 
 // Independently transcribed from handoff REQ-2's old column (unchanged '구현 모델' excluded).
 export const oldLabels = ['끄기','켜기','검증 선택·시작','검증 끄기 확정','검토 1회 더','미통과로 승인','이 담당으로 확정','워크트리','앞 작업 대기',
@@ -52,7 +52,7 @@ test('WAIT: distinguish first plan, review start, off and incomplete settings', 
     [ready,false,'첫 계획 기다리는 중'], [ready,true,'검증 시작 대기'],
   ]) {
     const text = reviewProgress({stage:'waiting_choice'}, {selection,hasPlan});
-    assert.ok(text.startsWith(`검증 0/5회 · ${label} · 판정: 아직 없음`));
+    assert.ok(text.startsWith(`검증 0/${DEFAULT_REVIEW_ROUNDS}회 · ${label} · 판정: 아직 없음`));
     assert.equal(text.split('\n').length,3);
     assert.equal(text.includes('검증 설정이 저장되었습니다. 계획 담당이 첫 계획을 제출하면 자동으로 검증합니다.'),label==='첫 계획 기다리는 중');
   }

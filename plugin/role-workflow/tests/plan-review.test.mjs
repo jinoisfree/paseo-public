@@ -11,6 +11,7 @@ import { pathToFileURL } from 'node:url';
 import { composeCurrentPrompt, composePrompt } from '../server/roles.ts';
 import { recommendedSettings } from '../shared/recommended.ts';
 import { ownerPolicySchema } from '../shared/owner-policy.ts';
+import { DEFAULT_REVIEW_ROUNDS } from '../shared/plan-review.ts';
 
 async function setup(t) {
   const f = await fixture(t, { contract: 7 });
@@ -71,30 +72,36 @@ test('AC-4/5: read-only review precedes approval and executor delivery', async t
   assert.equal(f.sent.filter(s=>s.id===w.reviewer.id).length,1);
 });
 
+test('REQ-E14C-01.AC-01: a new workflow defaults to twenty review rounds', async t => {
+  assert.equal(DEFAULT_REVIEW_ROUNDS, 20);
+  const f = await setup(t);
+  assert.equal((await f.live()).planReview.maxRounds, 20);
+});
 async function blockedToLimit(f) {
-  assert.equal((await f.live()).planReview.maxRounds, 5);
+  const limit = DEFAULT_REVIEW_ROUNDS;
+  assert.equal((await f.live()).planReview.maxRounds, limit);
   await enable(f);
-  for (let round = 1; round <= 5; round++) {
+  for (let round = 1; round <= limit; round++) {
     let w = await f.live();
     assert.equal(w.planReview.round, round);
     assert.equal(w.planReview.stage, 'reviewing');
     assert.equal(w.cycles, 0);
     await reply(f, 'reviewer', 'result', { planReview: verdict(w.heldApproval.decisionHash, true) });
-    if (round === 5) assert.match(f.sent.at(-1).prompt, /다음 자동 검토 없음/);
+    if (round === limit) assert.match(f.sent.at(-1).prompt, /다음 자동 검토 없음/);
     await reply(f, 'plan', 'plan', { summary: `수정${round}`, next: 'docs/changes/test/handoff.md 수정 구현' });
     w = await f.live();
-    if (round === 4) {
-      assert.equal(w.planReview.round, 5);
+    if (round === limit - 1) {
+      assert.equal(w.planReview.round, limit);
       assert.equal(w.planReview.stage, 'reviewing');
     }
   }
   const w = await f.live();
   assert.equal(w.planReview.stage, 'limit');
   assert.equal(w.status, 'needs_input');
-  assert.equal(f.sent.filter(s => s.id === w.reviewer.id).length, 5);
+  assert.equal(f.sent.filter(s => s.id === w.reviewer.id).length, limit);
   assert.equal(f.created.filter(c => c.role === 'execute').length, 0);
 }
-test('AC-6/7: five blocked rounds wait for user; unverified approval dispatches once',async t=>{
+test('AC-6/7: the default number of blocked rounds waits for user; unverified approval dispatches once',async t=>{
   const f=await setup(t); await blockedToLimit(f); const w=await f.live();
   assert.equal((await f.engine.selectExecutor(f.id,{...choice,holdId:w.heldApproval.id})).ok,false);
   assert.equal((await f.engine.selectExecutor(f.id,{...choice,holdId:w.heldApproval.id,unverified:true})).ok,true);
@@ -105,8 +112,8 @@ test('AC-7: explicit additional round authorizes exactly one further review',asy
   const f=await setup(t);await blockedToLimit(f);
   await assert.rejects(f.engine.selectPlanReview(f.id,{...choice,enabled:true,holdId:(await f.live()).heldApproval.id}),/검증 횟수/);
   await f.engine.selectPlanReview(f.id,{enabled:true,extra:true,holdId:(await f.live()).heldApproval.id});
-  const w=await f.live(); assert.equal(w.planReview.round,6);assert.equal(w.planReview.maxRounds,6);
-  assert.equal(f.sent.filter(s=>s.id===w.reviewer.id).length,6);
+  const w=await f.live(); assert.equal(w.planReview.round,DEFAULT_REVIEW_ROUNDS+1);assert.equal(w.planReview.maxRounds,DEFAULT_REVIEW_ROUNDS+1);
+  assert.equal(f.sent.filter(s=>s.id===w.reviewer.id).length,DEFAULT_REVIEW_ROUNDS+1);
 });
 for(const kind of ['hash','changed','push','format'])test(`AC-8: invalid verdict ${kind} consumes no round and never dispatches executor`,async t=>{
   const f=await setup(t);await enable(f); const w=await f.live();
