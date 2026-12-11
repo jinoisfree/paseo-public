@@ -8,16 +8,17 @@ import { block, fixture } from "./brainstorm-fixture.mjs";
 import { createPort } from "../server/paseo-port.ts";
 
 const originRejection = "이 Paseo 호스트에서 답변의 사용자 출처를 확인할 수 없어 질문을 열린 상태로 유지했습니다.";
+const recoveryDeliveryId = "dashboard-recovery-receipt";
 
-async function recoverFromTimeline(t, outputs) {
-  const f = await fixture(t, { contract: 1 });
+async function recoverFromTimeline(t, outputs, { now = Date.now, incompleteTurn = -1 } = {}) {
+  const f = await fixture(t, { contract: 1, now });
   const workflow = await f.live();
-  const id = "dashboard-recovery-receipt";
   workflow.status = "error";
-  workflow.pending = { id, role: "plan", phase: "plan", stage: "sent", instruction: false, prompt: "복구할 계획 지시" };
+  workflow.pending = { id: recoveryDeliveryId, role: "plan", phase: "plan", stage: "sent", instruction: false, prompt: "복구할 계획 지시" };
   const entries = outputs.flatMap((text, i) => [
-    { turnId: `turn-${i}`, item: { type: "user_message", clientMessageId: id, text: workflow.pending.prompt } },
-    { turnId: `turn-${i}`, turnMetrics: [{ label: "Tokens", value: "1" }], item: { type: "assistant_message", text } },
+    { turnId: `turn-${i}`, item: { type: "user_message", clientMessageId: recoveryDeliveryId, text: workflow.pending.prompt } },
+    { turnId: `turn-${i}`, ...(i === incompleteTurn ? {} : { turnMetrics: [{ label: "Tokens", value: "1" }] }),
+      item: { type: "assistant_message", text } },
   ]).map((row, i) => ({ provider: "claude", seqStart: i + 1, seqEnd: i + 1, ...row }));
   const agentId = workflow.plan.id;
   const timeline = {
@@ -28,9 +29,14 @@ async function recoverFromTimeline(t, outputs) {
     hasOlder: false, hasNewer: false, error: null, entries,
   };
   const port = createPort(() => ({ agents: { ref: () => ({ timeline: { refetch: async () => timeline } }) } }));
-  f.port.readDeliveryTurn = port.readDeliveryTurn;
+  let reads = 0;
+  f.port.readDeliveryTurn = query => {
+    reads += 1;
+    return port.readDeliveryTurn(query);
+  };
+  const original = structuredClone({ pending: workflow.pending, processed: workflow.processed, inbox: workflow.inbox });
   await f.engine.tick();
-  return f;
+  return Object.assign(f, { original, reads: () => reads });
 }
 
 test("coordination renderer and dashboard read the same question and submit a scoped reply", { timeout: 60_000 }, async t => {
@@ -84,6 +90,7 @@ const state = { settings: settingsSchema.parse({}), settingsRevision: 0, federat
 const unmatched = [{ ...key, workflowId: 'other' }, { ...key, approvalId: 'other-approval' },
   { ...key, instructionId: 'other-instruction' }, { ...key, itemId: 'other-item' }];
 window.calls = [];
+window.openedAgents = [];
 window.publication = 'pending';
 window.coordinationClick = { supported: true, reason: null };
 const questions = () => [
@@ -128,6 +135,7 @@ const register = (map, id) => item => { map.set(item[id], item); return () => ma
 const noop = () => () => {};
 const rpc = (contract, input) => window.rpc[contract.name](input);
 const openScreen = ({ params }) => window.show({ params });
+const navigation = { openAgent: ({ agentId }) => window.openedAgents.push(agentId) };
 contribute({ rpc, openScreen, addTimelineTransformer: noop, addTimelineRenderer: register(timeline, 'kind'),
   addSlashCommand: noop, addScreen: register(screens, 'id'), addSidebarHeaderItem: noop,
   addCommandCenterItem: register(commands, 'id'),
@@ -148,7 +156,7 @@ function App() {
   return surface.key
     ? <Card item={{ type: 'plugin', kind: renderer.kind, version: renderer.version, data: renderer.schema.parse(surface.key) }}
         agentId='planner' theme={theme} host={host} layout={layout} timestamp={new Date()} />
-    : <Dashboard params={surface.params} theme={theme} host={host} layout={layout} />;
+    : <Dashboard params={surface.params} theme={theme} host={host} layout={layout} navigation={navigation} />;
 }
 createRoot(document.getElementById('root')).render(<App />);
 `,
@@ -532,11 +540,61 @@ createRoot(document.getElementById('root')).render(<App />);
       return card;
     };
 
-    const duplicate = await recoverFromTimeline(t, ["첫 번째 실행 결과", "두 번째 실행 결과"]);
-    await showEngineStatus(duplicate);
-    await recoverySummary.getByText("중복 실행 1건 (측정 1건 · 미확인 0건)", { exact: true }).waitFor();
-    assert.ok(await recoverySummary.getByText("수동 재전달 미측정 (측정 0건 · 미확인 1건)", { exact: true }).isVisible());
-    assert.equal(duplicate.sent.length, 0);
+    const assertNothingConsumed = async f => {
+      const { pending, processed, inbox } = await f.live();
+      assert.deepEqual({ pending, processed, inbox }, f.original);
+      assert.equal(f.sent.length, 0);
+    };
+    let duplicateNow = Date.UTC(2026, 10, 26, 10);
+    const outputs = ["첫 번째 실행 결과", "두 번째 실행 결과"];
+    const duplicate = await recoverFromTimeline(t, outputs, { now: () => duplicateNow });
+    const planAgentId = (await duplicate.live()).plan.id;
+    const showDuplicate = async decision => {
+      const card = await showEngineStatus(duplicate);
+      const [{ recoveryDiagnostics: { current } }] = (await duplicate.engine.list()).workflows;
+      assert.equal(current.decision, decision);
+      assert.equal(current.duplicate, true);
+      assert.equal(current.receivedAt, null);
+      assert.match(current.duplicateNotice, /중복/);
+      assert.match(current.duplicateNotice, /원본.*(보류|대기)/);
+      assert.ok(current.duplicateNotice.includes(recoveryDeliveryId));
+      assert.match(current.duplicateNotice, new RegExp(`\\b${planAgentId}\\b`));
+      await card.getByText(current.duplicateNotice).waitFor();
+      assert.equal(await card.getByText(current.duplicateNotice).count(), 1);
+      assert.ok(await recoverySummary.getByText("표시 중인 작업 1개 중 기록 범위 1개 · 사건 1건", { exact: true }).isVisible());
+      assert.ok(await recoverySummary.getByText("중복 실행 1건 (측정 1건 · 미확인 0건)", { exact: true }).isVisible());
+      assert.ok(await recoverySummary.getByText("수동 재전달 미측정 (측정 0건 · 미확인 1건)", { exact: true }).isVisible());
+      await assertNothingConsumed(duplicate);
+      return { card, notice: current.duplicateNotice };
+    };
+    const scheduled = await showDuplicate("wait");
+    assert.equal(duplicate.reads(), 1);
+    assert.match(scheduled.notice, /다음.*확인/);
+    assert.ok(scheduled.notice.includes(new Date(duplicateNow + 60_000).toISOString()));
+
+    for (const minutes of [1, 3, 10, 30, 60]) {
+      duplicateNow += minutes * 60_000;
+      await duplicate.engine.tick();
+    }
+    const exhausted = await showDuplicate("decision");
+    assert.match(exhausted.notice, /자동.*(한도.*(사용|소진)|중단|멈|종료|중지)/);
+    assert.match(exhausted.notice, /대화.*확인/);
+    assert.doesNotMatch(exhausted.notice, /\d{4}-\d{2}-\d{2}T/);
+    assert.equal(duplicate.reads(), 6);
+    const opened = await page.evaluate(() => window.openedAgents.length);
+    await exhausted.card.getByRole("button", { name: /기획·설계·검증 열기/ }).click();
+    assert.deepEqual(await page.evaluate(offset => window.openedAgents.slice(offset), opened), [planAgentId]);
+    duplicateNow += 60 * 60_000;
+    await duplicate.engine.tick();
+    assert.equal(duplicate.reads(), 6);
+    await assertNothingConsumed(duplicate);
+
+    const ambiguous = await recoverFromTimeline(t, outputs, { incompleteTurn: 1 });
+    const ambiguousCard = await showEngineStatus(ambiguous);
+    await ambiguousCard.getByTestId(`recovery-diagnostic-${ambiguous.id}`).filter({ hasText: "turn-ambiguous" }).waitFor();
+    assert.equal(await ambiguousCard.getByText(/중복/).count(), 0);
+    assert.ok(await recoverySummary.getByText("중복 실행 미측정 (측정 0건 · 미확인 1건)", { exact: true }).isVisible());
+    await assertNothingConsumed(ambiguous);
 
     let now = Date.UTC(2026, 10, 26, 10);
     const quota = await fixture(t, { contract: 1, now: () => now });

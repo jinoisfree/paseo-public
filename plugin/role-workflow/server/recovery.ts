@@ -23,6 +23,15 @@ function instruction(pending: Workflow["pending"]) {
 
 type Role = "plan" | "execute" | "reviewer";
 type Settled = Extract<DeliveryRead, { kind: "settled" }>;
+type Recipient = { role: Role; agentId: string; deliveryId: string };
+
+export function duplicateNotice({ role, agentId, deliveryId }: Recipient, nextCheckAt: number | "exhausted" | null) {
+  const label = { plan: "계획 담당", execute: "구현 담당", reviewer: "계획 검토 담당" }[role];
+  const next = nextCheckAt === "exhausted" ? " 자동 이력 확인 한도를 모두 사용했습니다." :
+    nextCheckAt === null ? "" : ` 다음 확인 예정 시각은 ${new Date(nextCheckAt).toISOString()}입니다.`;
+  return `전달 ID ${deliveryId}에서 중복 실행을 확인했습니다. 원본 결과를 확정할 수 없어 인계를 보류합니다.${next} ${label} 대화(${agentId})에서 두 실행 결과를 확인하세요.`;
+}
+
 export function verifiedDuplicateTurns(read: Extract<DeliveryRead, { kind: "waiting" }>): boolean {
   const turns = read.duplicateTurns;
   return !!(turns?.[0].trim() && turns[1].trim() && turns[0] !== turns[1]);
@@ -91,7 +100,10 @@ export class Recovery {
     const recorded = (key: string) => w.recoveryDiagnostics?.current?.eventKey === key ||
       w.recoveryDiagnostics?.recent.some(event => event.eventKey === key);
     const diagnosticKey = eventKey !== deliveryKey && !recorded(deliveryKey) && recorded(eventKey) ? eventKey : deliveryKey;
-    return { pending, member, deliveryId, eventKey, diagnosticKey, failureTurn };
+    // A late candidate's failure is not a fresh recovery budget for a known duplicate.
+    const checkKey = check?.deliveryId === deliveryId && check.agentId === member.id && this.hasDuplicate(w, diagnosticKey)
+      ? check.eventKey : eventKey;
+    return { pending, member, deliveryId, eventKey: checkKey, diagnosticKey, failureTurn };
   }
 
   due(w: Workflow): number | null {
@@ -105,6 +117,39 @@ export class Recovery {
 
   eventKey(logicalId: string, turnKey: string) {
     return createHash("sha256").update(JSON.stringify([logicalId, turnKey])).digest("hex");
+  }
+
+  hasDuplicate(w: Workflow, eventKey: string) {
+    const event = w.recoveryDiagnostics?.current;
+    return event?.eventKey === eventKey && !event.closed && event.duplicate;
+  }
+
+  pendingDuplicate(w: Workflow) {
+    const pending = w.pending;
+    if (!pending || !w.recoveryDiagnostics?.current?.duplicate || this.host.protectedDelivery(w)) return false;
+    const active = this.candidate(w);
+    if (active) return this.hasDuplicate(w, active.diagnosticKey);
+    const logicalId = pending.sourcePendingId ?? pending.id;
+    if (this.hasDuplicate(w, this.eventKey(logicalId, pending.id))) return true;
+    // Pausing removes the schedule. A legacy event may still be keyed by its saved, same-owner failed turn.
+    const failure = w.inbox;
+    return !!failure?.failureTurnId && failure.agentId === w[pending.role]?.id &&
+      this.hasDuplicate(w, this.eventKey(logicalId, failure.failureTurnId));
+  }
+
+  duplicateCheckTime(w: Workflow, item: NonNullable<ReturnType<Recovery["candidate"]>>) {
+    const check = w.recoveryCheck;
+    if (check?.delivery?.eventKey !== item.eventKey || check.delivery.agentId !== item.member.id ||
+        check.delivery.deliveryId !== item.deliveryId) return null;
+    if (check.attempts >= MAX_RECOVERY_READS) return "exhausted";
+    return check.delivery.stopped ? null : check.nextCheckAt;
+  }
+
+  clearDuplicateNotice(w: Workflow) {
+    const event = w.recoveryDiagnostics?.current;
+    if (!event?.duplicateNotice) return;
+    if (w.detail === event.duplicateNotice) this.host.touch(w, "현재 전달 상태를 확인하고 있습니다.");
+    delete event.duplicateNotice;
   }
 
   observe(w: Workflow, eventKey: string, category: string, decision: RecoveryDecision["kind"], reason: string,
@@ -125,6 +170,7 @@ export class Recovery {
         duplicate: duplicateKnown, manuallyRedelivered: manualKnown };
       return;
     }
+    if (summary.current?.eventKey !== eventKey || options.closed) this.clearDuplicateNotice(w);
     if (summary.current && summary.current.eventKey !== eventKey) {
       const past = summary.current;
       summary.recent.unshift({ ...past, closed: true, unattended: false,
@@ -137,6 +183,7 @@ export class Recovery {
       eventKey, category: previous?.category ?? category, observedAt: previous?.observedAt ?? this.host.now(),
       decision, reason, receivedAt: options.receivedAt ?? previous?.receivedAt ?? null, closed: options.closed ?? false,
       unattended, duplicate, manuallyRedelivered,
+      ...(previous?.duplicateNotice && !options.closed ? { duplicateNotice: previous.duplicateNotice } : {}),
       observationKnown: { unattended: unattended || options.closed === true || options.unattended !== undefined ||
         previous?.observationKnown?.unattended === true, duplicate: duplicateKnown, manuallyRedelivered: manualKnown },
     };
@@ -189,7 +236,9 @@ export class Recovery {
     if (!explicitAfterStop && trigger !== "event" && previous &&
         (!previous.delivery || previous.delivery.eventKey === eventKey) && previous.nextCheckAt > now)
       return wait(previous.reason, previous.nextCheckAt);
-    if (trigger === "request" && saved.failure && !explicitAfterStop) return wait("retry-preflight", previous?.nextCheckAt ?? now);
+    const previouslyDuplicated = this.hasDuplicate(w, diagnosticKey);
+    if (trigger === "request" && saved.failure && !explicitAfterStop)
+      return wait("retry-preflight", previous?.nextCheckAt ?? now);
     const snapshot = await this.host.port().inspect(member.id).catch(() => null);
     if (!snapshot) return finishWait("recipient-unavailable", explicitAfterStop ? attempts : attempts + 1);
     if (snapshot.archived || snapshot.permission) return finishWait(snapshot.archived ? "recipient-archived" : "permission", attempts, "decision");
@@ -200,7 +249,7 @@ export class Recovery {
       finishWait(explicitAfterStop ? "explicit-check-interrupted" : "lookup-interrupted", readCount);
       await this.host.checkpoint();
     };
-    if (saved.failure && trigger !== "event" && !explicitAfterStop) {
+    if (saved.failure && trigger !== "event" && !explicitAfterStop && !previouslyDuplicated) {
       const settings = await this.host.settings();
       const quotaRetryAt = saved.failure.quotaRetryAt;
       if (modeLimit(w, settings, pending) || (quotaRetryAt === undefined ? !settings.autoResumeTransient : !settings.autoResumeQuota))
@@ -227,6 +276,7 @@ export class Recovery {
       if (verifiedDuplicateTurns(read)) duplicate = true;
       return finishWait(read.reason, readCount);
     }
+    if (previouslyDuplicated) return finishWait("turn-ambiguous", readCount);
     const { receiptId, turnId, history, outcome } = read;
     if (!receiptId || !turnId || !history.key || history.maintenance || !history.messageIds.includes(receiptId) ||
         (receiptId !== deliveryId && (!query.deliveryHash || createHash("sha256").update(history.request ?? "").digest("hex") !== query.deliveryHash)) ||

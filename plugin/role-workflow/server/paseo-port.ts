@@ -379,6 +379,7 @@ function observedDuplicateTurns(
     latestEnd = Math.max(latestEnd, seqEnd);
   }
   const verified = new Map<string, string>();
+  let latestPair: readonly [string, string] | undefined;
   for (const { entry } of receipts) {
     const { item, turnId } = entry;
     if (item.type !== "user_message" || !isExplicitDeliveryReceipt(item, query.deliveryId) ||
@@ -399,9 +400,11 @@ function observedDuplicateTurns(
     const outcome = deliveryOutcome(group, turnId, query.ended);
     if (!outcome || (outcome === "completed" && !turnItemsComplete(group))) continue;
     const previous = verified.get(item.text);
-    if (previous && previous !== turnId) return [previous, turnId];
+    // Receipts are in timeline order. Each match supersedes an older pair.
+    if (previous && previous !== turnId) latestPair = [turnId, previous];
     verified.set(item.text, turnId);
   }
+  return latestPair;
 }
 
 async function readDeliveryTurn(api: OperationalApi, query: DeliveryQuery): Promise<DeliveryRead> {

@@ -103,6 +103,7 @@ export const recoveryDiagnosticSchema = z.object({
   closed: z.boolean(),
   unattended: z.boolean(),
   duplicate: z.boolean(),
+  duplicateNotice: z.string().optional(),
   manuallyRedelivered: z.boolean(),
   observationKnown: z.object({
     unattended: z.boolean(),

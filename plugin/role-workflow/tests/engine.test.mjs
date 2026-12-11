@@ -1,5 +1,5 @@
 import { test } from "node:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import { mkdtemp, rm, readFile, writeFile, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7617,33 +7617,112 @@ test("verified duplicate turns stay one diagnostic across late failure hooks and
   assert.deepEqual(first.observationKnown, { unattended: true, duplicate: true, manuallyRedelivered: false });
   assert.equal(first.unattended, false);
   assert.equal(first.receivedAt, null);
+  assert.ok(first.duplicateNotice.includes(receipt));
+  assert.match(first.duplicateNotice, /계획 담당 대화\(planner\)에서 두 실행 결과를 확인/);
+  assert.match(first.duplicateNotice, /2026-10-14T00:01:00.000Z/);
+  w.status = "active";
+  await f.engine.deferredFailure("planner", "turn-A", "HTTP 503");
   const signal = { turnId: "turn-A", outcome: "failed" };
   for (let i = 0; i < 2; i++) {
     await f.engine.ended("planner", "duplicate-failure-hook", "", "HTTP 503", "", false, "", false,
       [receipt], undefined, undefined, signal.turnId, undefined, signal);
   }
   await f.engine.tick();
-  assert.equal(reads.length, 2);
-  assert.deepEqual(reads.map(({ agentId, deliveryId }) => [agentId, deliveryId]), [["planner", receipt], ["planner", receipt]]);
+  assert.equal(reads.length, 1, "late hooks cannot spend or reset a verified duplicate's lookup budget");
   assert.deepEqual((await f.view()).recoveryDiagnostics, { current: first, recent: [] });
+  assert.equal((await stored(f)).inbox, null);
   assert.equal((await stored(f)).recoveryCheck.delivery.failure, undefined);
   await f.engine.close();
   observed = { kind: "waiting", reason: "completion-unproven" };
   const restarted = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
   t.after(() => restarted.close());
   await restarted.tick();
-  assert.equal(reads.length, 2);
+  assert.equal(reads.length, 1);
   now += 60_000;
   await restarted.tick();
-  const { current, recent } = (await restarted.list()).workflows[0].recoveryDiagnostics;
+  const { detail, recoveryDiagnostics: { current, recent } } = (await restarted.list()).workflows[0];
   assert.deepEqual(recent, []);
   assert.equal(current.eventKey, first.eventKey);
   assert.equal(current.observedAt, first.observedAt);
   assert.equal(current.reason, "completion-unproven");
   assert.equal(current.duplicate, true);
   assert.equal(current.receivedAt, null);
+  assert.equal(detail, current.duplicateNotice);
+  assert.match(detail, /원본 결과를 확정할 수 없어 인계를 보류/);
+  assert.match(detail, /2026-10-14T00:04:00.000Z/);
   assert.equal((await stored(f)).pending.id, receipt);
-  assert.equal(reads.length, 3);
+  assert.deepEqual(reads.map(({ agentId, deliveryId }) => [agentId, deliveryId]), [["planner", receipt], ["planner", receipt]]);
+  assert.equal(f.sent.length, 0);
+});
+
+test("an exhausted verified duplicate stays held after a legacy restart and one explicit comparison", async t => {
+  let now = Date.UTC(2026, 9, 14);
+  const f = await fixture(t, undefined, "federated", true, "claude", null, () => now, undefined, 1);
+  const w = (await f.engine.db()).workflows[0];
+  const receipt = recoverySeed(w, "exhausted-duplicate", "sending");
+  const loneResult = originalRecoveryTurn(receipt);
+  let reads = 0;
+  f.port.readDeliveryTurn = async () => ++reads === 1
+    ? { kind: "waiting", reason: "turn-ambiguous", duplicateTurns: ["turn-A", "turn-B"] } : loneResult;
+  for (const minutes of [0, 1, 3, 10, 30, 60]) {
+    now += minutes * 60_000;
+    await f.engine.tick();
+  }
+  assert.equal(reads, 6);
+  await f.engine.close();
+
+  const database = JSON.parse(await readFile(f.file, "utf8"));
+  const legacy = database.workflows[0];
+  delete legacy.recoveryDiagnostics.current.duplicateNotice;
+  legacy.detail = "일반 전달 원본 확인 대기 (turn-ambiguous)";
+  await writeFile(f.file, JSON.stringify(database));
+  const restarted = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
+  t.after(() => restarted.close());
+  await restarted.tick();
+  const view = (await restarted.list()).workflows[0];
+  assert.equal(view.recoveryDiagnostics.current.decision, "decision");
+  assert.equal(view.detail, view.recoveryDiagnostics.current.duplicateNotice);
+  assert.ok(view.detail.includes(receipt));
+  assert.match(view.detail, /자동 이력 확인 한도를 모두 사용/);
+  assert.doesNotMatch(view.detail, /다음 확인 예정 시각|보존 지시|turn-A|turn-B/);
+  assert.equal(reads, 6, "an old exhausted duplicate needs no additional lookup to display guidance");
+
+  const end = { turnId: loneResult.turnId, outcome: "completed" };
+  await restarted.ended("planner", loneResult.history.key, loneResult.history.text, null, "", false, "", false,
+    [receipt], undefined, undefined, end.turnId, undefined, end);
+  await assert.rejects(restarted.control(f.id, "resend"), /두 실행 결과/);
+  await assert.rejects(restarted.control(f.id, "resume"), /두 실행 결과/);
+  assert.equal((await restarted.requestRecovery(f.id, "planner")).ok, true);
+  assert.equal((await restarted.requestRecovery(f.id, "planner")).ok, false);
+  assert.equal(reads, 7);
+  const saved = await stored(f);
+  assert.equal(saved.pending.id, receipt);
+  assert.equal(saved.inbox, null);
+  assert.ok(!saved.processed.includes(loneResult.history.key));
+  assert.equal(f.sent.length, 0);
+
+  await restarted.control(f.id, "pause");
+  const paused = (await restarted.list()).workflows[0];
+  assert.equal(paused.recoveryDiagnostics.current.duplicate, true);
+  assert.equal(paused.recoveryDiagnostics.current.duplicateNotice, undefined);
+  assert.match(paused.detail, /일시정지/);
+
+  await restarted.close();
+  const pausedDatabase = JSON.parse(await readFile(f.file, "utf8"));
+  const legacyPause = pausedDatabase.workflows[0];
+  const failureTurnId = "older-saved-failed-turn";
+  legacyPause.inbox = { key: "older-saved-failed-hook", agentId: "planner", text: "", failed: "HTTP 503", failureTurnId };
+  legacyPause.recoveryDiagnostics.current.eventKey = createHash("sha256").update(JSON.stringify([receipt, failureTurnId])).digest("hex");
+  await writeFile(f.file, JSON.stringify(pausedDatabase));
+  const pausedRestart = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
+  t.after(() => pausedRestart.close());
+  await pausedRestart.ended("planner", loneResult.history.key, loneResult.history.text, null, "", false, "", false,
+    [receipt], undefined, undefined, end.turnId, undefined, end);
+  const restored = (await pausedRestart.db()).workflows[0];
+  assert.equal(restored.status, "paused");
+  assert.equal(restored.pending.id, receipt);
+  assert.equal(restored.inbox.failureTurnId, failureTurnId);
+  assert.ok(!restored.processed.includes(loneResult.history.key));
   assert.equal(f.sent.length, 0);
 });
 
@@ -7655,6 +7734,7 @@ test("ambiguous receipt or a repeated row for one turn has no verified duplicate
   await f.engine.tick();
   const event = (await f.view()).recoveryDiagnostics.current;
   assert.equal(event.duplicate, false);
+  assert.equal(event.duplicateNotice, undefined);
   assert.deepEqual(event.observationKnown, { unattended: true, duplicate: false, manuallyRedelivered: false });
   assert.equal((await stored(f)).pending.id, receipt);
   assert.equal(f.sent.length, 0);
@@ -7705,6 +7785,9 @@ test("a protected implementation duplicate stays in the journal without replacin
   assert.equal(row.recoveryDiagnostics, undefined);
   assert.deepEqual(record.workflow.recoveryDiagnostics, { current: first, recent: [] });
   assert.equal(first.duplicate, true);
+  assert.ok(first.duplicateNotice.includes(pending.id));
+  assert.ok(first.duplicateNotice.includes(`구현 담당 대화(${execute.id})`));
+  assert.match(first.duplicateNotice, /2026-10-14T00:01:00.000Z/);
   assert.deepEqual(first.observationKnown, { unattended: true, duplicate: true, manuallyRedelivered: false });
   assert.equal(record.phase, "awaiting");
   assert.equal(record.turnId, null);
@@ -7713,9 +7796,19 @@ test("a protected implementation duplicate stays in the journal without replacin
   await f.engine.close();
   const restarted = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
   t.after(() => restarted.close());
+  f.port.readDeliveryTurn = async query => {
+    reads.push(query);
+    return originalRecoveryTurn(pending.id);
+  };
   now += 60_000;
   await restarted.tick();
-  assert.deepEqual((await restarted.list()).workflows[0].recoveryDiagnostics, { current: first, recent: [] });
+  const { detail, recoveryDiagnostics: { current, recent } } = (await restarted.list()).workflows[0];
+  assert.deepEqual(recent, []);
+  assert.deepEqual(current, { ...first, duplicateNotice: first.duplicateNotice.replace("00:01:00", "00:04:00") });
+  assert.equal(detail, current.duplicateNotice);
+  const restored = (await restarted.db()).workflows[0];
+  assert.equal(restored.pending.id, pending.id);
+  assert.equal(restored.inbox, null);
   assert.deepEqual(reads.map(({ agentId, deliveryId }) => [agentId, deliveryId]), [[execute.id, pending.id], [execute.id, pending.id]]);
   assert.deepEqual(f.sent.map(({ id, messageId }) => [id, messageId]), [[execute.id, pending.id]]);
 });

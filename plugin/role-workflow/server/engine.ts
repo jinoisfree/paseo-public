@@ -77,7 +77,7 @@ import { WorktreeCleanup } from "./worktree-cleanup";
 import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
-import { Recovery, pendingCharged, recoveryCharged, verifiedDuplicateTurns, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
+import { Recovery, duplicateNotice, pendingCharged, recoveryCharged, verifiedDuplicateTurns, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
 import { reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
 import { ExecutorChoice } from "./executor-choice";
@@ -1234,6 +1234,7 @@ export class WorkflowEngine {
     const marked: [Workflow, Workflow["notifiedStatus"]][] = [];
     const markedWaits = this.markWriterWaits(db, events);
     for (const w of db.workflows) {
+      if (!retiredParallel(w)) this.syncDuplicateNotice(w);
       if (w.notifiedStatus === w.status) continue;
       const previous = w.notifiedStatus;
       marked.push([w, previous]);
@@ -2228,7 +2229,7 @@ export class WorkflowEngine {
       const role = memberRole(w, agentId)!;
       if (role === "execute" && (this.pendingResultDelivery(w) || this.resultDeliveries.has(w.id))) return;
       if (w.pending) {
-        if (w.pending.stage === "queued" || w.pending.role !== role) return;
+        if (w.pending.stage === "queued" || w.pending.role !== role || this.recovery.pendingDuplicate(w)) return;
       } else if (!turnId || !(automates(w) || capabilities(w).standalone) || this.floor(w) !== role ||
           this.recovery.quotaBlocked(w, role) || !this.recovery.quotaLimit(w, role, failure, failureCode)) return;
       const key = `failed-event:${turnId ?? w.pending!.id}`;
@@ -2291,6 +2292,11 @@ export class WorkflowEngine {
       if (!w || retiredParallel(w)) return;
       // Internal callers without a provider lifecycle identity still require the exact port read.
       if (this.port.readDeliveryTurn && w.execute?.id === agentId && await this.handleDeliveryEnded(w)) return;
+      // Pausing removes the automatic check, but an exact late hook still belongs to the duplicate delivery.
+      const duplicatePending = w.pending;
+      if (duplicatePending && w[duplicatePending.role]?.id === agentId && this.recovery.pendingDuplicate(w) &&
+          (messageIds?.includes(duplicatePending.id) || duplicatePending.deliveryHash &&
+            createHash("sha256").update(request).digest("hex") === duplicatePending.deliveryHash)) return;
       const forwarding = this.resultDeliveries.get(w.id);
       if (forwarding?.phase === "forwarding" && w.plan?.id === agentId) {
         const pending = w.pending;
@@ -2489,7 +2495,9 @@ export class WorkflowEngine {
     }
     // An agent runs one turn at a time, so while an instruction is in flight to it, the turn
     // it ends is that instruction's, even when the user steered or interrupted it on the way.
+    const duplicatePending = w.pending?.role === role && this.recovery.pendingDuplicate(w);
     let mine =
+      !duplicatePending &&
       !!w.pending &&
       w.pending.stage !== "queued" &&
       w.pending.role === role &&
@@ -2497,7 +2505,7 @@ export class WorkflowEngine {
     // A lifecycle event may omit the delivered message, as when the user steered a long turn
     // or a compaction cut it from view. Only this exact completed response, read from the same
     // member's history, can establish that it ends the delivered instruction's turn.
-    if (!mine && w.pending?.role === role && w.pending.stage === "sent" && failed === null &&
+    if (!mine && !duplicatePending && w.pending?.role === role && w.pending.stage === "sent" && failed === null &&
         this.sideDecision(w, role, text))
       mine = await this.received(w, turn, w.pending.id);
     const answers = w.inbox ? this.supersedes(w, role, agentId, text, failed, mine) : mine;
@@ -2559,7 +2567,7 @@ export class WorkflowEngine {
       createHash("sha256").update(request).digest("hex") === item.pending.deliveryHash;
     if (!direct && !fingerprint) return true;
     const receiptId = direct ? item.deliveryId : messageIds?.[0];
-    if (!receiptId) return true;
+    if (!receiptId || this.recovery.hasDuplicate(w, item.diagnosticKey)) return true;
     if (ending.outcome === "failed" && turn.failed !== null && !turn.canceled) {
       if (w.inbox?.failureTurnId !== ending.turnId) {
         w.inbox = { ...turn, failureTurnId: ending.turnId, answers: false };
@@ -3795,6 +3803,8 @@ export class WorkflowEngine {
     automatic = false,
   ): Promise<Workflow["status"]> {
     // Refusals come before any change, so a rejected resume leaves the flow as it was.
+    if (!automatic && !w.asker && !w.held && !w.heldApproval && this.recovery.pendingDuplicate(w))
+      throw new Error("중복 실행이 확인되어 인계를 보류합니다. 담당 대화에서 두 실행 결과를 확인하세요.");
     await this.checkResume(w, message);
     await this.prepareResume(w, automatic);
     if (w.status !== "active") { await this.save(); return w.status; }
@@ -4063,15 +4073,43 @@ export class WorkflowEngine {
     if (outcome.kind === "decision" && outcome.reason === "explicit-check-used") return outcome;
     if (outcome.kind === "decision" || outcome.kind === "wait") {
       if (w.quotaPause || w.transientPause || outcome.kind === "wait" && !w.recoveryCheck?.delivery) return outcome;
-      const next = outcome.kind === "wait" && outcome.nextCheckAt !== null
-        ? ` · 다음 확인 ${new Date(outcome.nextCheckAt).toISOString()}` : " · 담당 대화의 전달 내역을 확인하세요.";
-      const detail = `일반 전달 원본 확인 대기 (${outcome.reason})${next}`;
-      if (w.detail !== detail) this.touch(w, detail);
+      if (!this.recovery.hasDuplicate(w, item.diagnosticKey)) {
+        const next = outcome.kind === "wait" && outcome.nextCheckAt !== null
+          ? ` · 다음 확인 ${new Date(outcome.nextCheckAt).toISOString()}` : " · 담당 대화의 전달 내역을 확인하세요.";
+        const detail = `일반 전달 원본 확인 대기 (${outcome.reason})${next}`;
+        if (w.detail !== detail) this.touch(w, detail);
+      }
       await this.save();
       return outcome;
     }
     await this.applyRecovery(w, item, outcome);
     return outcome;
+  }
+
+  private syncDuplicateNotice(w: Workflow) {
+    const event = w.recoveryDiagnostics?.current;
+    if (!event) return;
+    if (!event.duplicate || event.closed) return this.recovery.clearDuplicateNotice(w);
+    const item = this.recovery.candidate(w);
+    const protectedResult = this.resultDeliveries.get(w.id);
+    let notice: string | undefined;
+    if (item?.diagnosticKey === event.eventKey && !w.quotaPause && !w.transientPause && !this.asking.has(w.id) &&
+        (!w.recoveryCheck?.delivery || w.recoveryCheck.delivery.agentId === item.member.id)) {
+      notice = duplicateNotice({ role: item.pending.role, agentId: item.member.id, deliveryId: item.deliveryId },
+        this.recovery.duplicateCheckTime(w, item));
+    } else if (protectedResult && !w.asker && !w.held && !w.heldApproval && !w.pushApprovalPending &&
+        !w.quotaPause && !w.transientPause && !this.asking.has(w.id) && ["active", "error"].includes(w.status)) {
+      const target = this.resultObservation(w, protectedResult);
+      if (target?.eventKey === event.eventKey) {
+        const check = w.recoveryCheck;
+        const next = w.status === "active" && check?.reason.startsWith("구현 결과 확인 대기") ? check.nextCheckAt : null;
+        notice = duplicateNotice({ ...target.query, role: "execute" }, next);
+      }
+    }
+    if (notice) {
+      event.duplicateNotice = notice;
+      if (w.detail !== notice) this.touch(w, notice);
+    } else this.recovery.clearDuplicateNotice(w);
   }
 
   private async applyRecovery(w: Workflow, item: NonNullable<ReturnType<Recovery["candidate"]>>,
@@ -4309,14 +4347,23 @@ export class WorkflowEngine {
     await this.save();
     return delivery;
   }
-  private async readPendingResult(w: Workflow, delivery: ResultDelivery, ended?: DeliveryQuery["ended"]) {
+  private resultObservation(w: Workflow, delivery: ResultDelivery) {
     const pending = w.pending;
-    if (delivery.phase === "forwarding" || pending?.id !== delivery.deliveryId || pending.stage === "queued") return;
+    if (delivery.ended || delivery.phase === "forwarding" || pending?.id !== delivery.deliveryId || pending.stage === "queued" ||
+        w.execute?.id !== delivery.agentId) return;
     const continuation = delivery.continuation;
     if (continuation?.stage === "queued" || (!continuation && (delivery.phase !== "awaiting" || delivery.coordinationBoundary))) return;
     if (w.inbox && w.inbox.agentId !== delivery.agentId) return;
     const query = { agentId: delivery.agentId, deliveryId: continuation?.id ?? delivery.deliveryId,
       deliveryHash: continuation?.hash ?? delivery.deliveryHash };
+    const eventKey = this.recovery.eventKey(pending.sourcePendingId ?? pending.id, query.deliveryId);
+    return { pending, continuation, query, eventKey };
+  }
+  private async readPendingResult(w: Workflow, delivery: ResultDelivery, ended?: DeliveryQuery["ended"]) {
+    const target = this.resultObservation(w, delivery);
+    if (!target) return;
+    const { pending, continuation, query, eventKey } = target;
+    const knownDuplicate = this.recovery.hasDuplicate(w, eventKey);
     const read = this.port.readDeliveryTurn!;
     let duplicate = false;
     const attempt = async (observation?: DeliveryQuery["ended"]): Promise<DeliveryRead> => {
@@ -4328,14 +4375,15 @@ export class WorkflowEngine {
     };
     let observed = await attempt(ended ?? delivery.endings.at(-1));
     // Old lifecycle events may arrive after newer or unrelated turns. Only the port can bind an event to this receipt.
-    if (observed.kind === "waiting" && !ended && (observed.reason === "completion-unproven" || observed.reason === "turn-ambiguous")) {
+    if (observed.kind === "waiting" && !duplicate && !knownDuplicate && !ended &&
+        (observed.reason === "completion-unproven" || observed.reason === "turn-ambiguous")) {
       for (const earlier of delivery.endings.slice(0, -1).reverse()) {
         const candidate = await attempt(earlier);
-        if (candidate.kind === "settled") { observed = candidate; break; }
+        if (candidate.kind === "settled" || duplicate) { observed = candidate; break; }
       }
-      if (observed.kind === "waiting" && delivery.endings.length) observed = await attempt();
+      if (observed.kind === "waiting" && !duplicate && delivery.endings.length) observed = await attempt();
     }
-    const eventKey = this.recovery.eventKey(pending.sourcePendingId ?? pending.id, query.deliveryId);
+    if (knownDuplicate && observed.kind === "settled") observed = { kind: "waiting", reason: "turn-ambiguous" };
     const diagnosed = duplicate || w.recoveryDiagnostics?.current?.eventKey === eventKey;
     if (observed.kind === "waiting") {
       if (diagnosed) this.recovery.observe(w, eventKey, "delivery-recovery", "wait", observed.reason,
@@ -5091,6 +5139,8 @@ export class WorkflowEngine {
     const pending = w.pending;
     if (this.resultDeliveries.has(w.id) || this.pendingResultDelivery(w))
       throw new Error("보호 중인 전달은 수신 이력을 확인할 때까지 다시 보내지 않습니다.");
+    if (this.recovery.pendingDuplicate(w))
+      throw new Error("중복 실행이 확인되어 인계를 보류합니다. 담당 대화에서 두 실행 결과를 확인하세요.");
     if (!pending || pending.stage !== "sending" || w.status === "active")
       throw new Error("다시 보낼 미확인 전달이 없습니다.");
     const member = w[pending.role];

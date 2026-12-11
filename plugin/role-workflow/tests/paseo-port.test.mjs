@@ -1032,7 +1032,7 @@ test("two explicit terminal delivery turns remain ambiguous and provide duplicat
   const rows = duplicateDeliveryRows("first", "second");
   rows[2].item.messageId = rows[2].item.clientMessageId;
   delete rows[2].item.clientMessageId;
-  const expected = { kind: "waiting", reason: "turn-ambiguous", duplicateTurns: ["first", "second"] };
+  const expected = { kind: "waiting", reason: "turn-ambiguous", duplicateTurns: ["second", "first"] };
   for (const sizes of [[4], [2, 2]]) {
     const fixture = historicalPort(historicalPages(rows, sizes));
     assert.deepEqual(await fixture.delivery(), expected);
@@ -1056,13 +1056,44 @@ test("two explicit terminal delivery turns remain ambiguous and provide duplicat
   }
 });
 
-test("duplicate evidence selects the first two verified turns when three are visible", async () => {
+test("duplicate evidence selects the newest two distinct verified turns across page boundaries", async () => {
   const rows = duplicateDeliveryRows("first", "second", "third");
   rows.splice(1, 0, structuredClone(rows[0]));
-  const result = await historicalPort(historicalPages(rows)).delivery();
-  assert.deepEqual(result, {
-    kind: "waiting", reason: "turn-ambiguous", duplicateTurns: ["first", "second"],
+  for (const sizes of [[7], [4, 3], [2, 2, 3]]) {
+    const fixture = historicalPort(historicalPages(rows, sizes));
+    assert.deepEqual(await fixture.delivery(), {
+      kind: "waiting", reason: "turn-ambiguous", duplicateTurns: ["third", "second"],
+    });
+    assert.equal(fixture.calls.length, sizes.length);
+  }
+});
+
+test("duplicate evidence selects the newest pair for the same explicit delivery and content", async () => {
+  const rows = duplicateDeliveryRows("first", "second", "third", "fourth", "fifth");
+  rows[2].item.text = rows[4].item.text = "another prompt using the same ID";
+  rows[8].item.clientMessageId = "other-attempt";
+  const read = (query) => historicalPort(historicalPages(rows)).delivery(query);
+  const waiting = { kind: "waiting", reason: "turn-ambiguous" };
+  assert.deepEqual(await read(), { ...waiting, duplicateTurns: ["fourth", "first"] });
+  const workHash = createHash("sha256").update("work").digest("hex");
+  assert.deepEqual(await read({ deliveryHash: workHash }), {
+    ...waiting, duplicateTurns: ["fourth", "first"],
   });
+  const otherHash = createHash("sha256").update("another prompt using the same ID").digest("hex");
+  assert.deepEqual(await read({ deliveryHash: otherHash }), {
+    ...waiting, duplicateTurns: ["third", "second"],
+  });
+});
+
+test("duplicate evidence requires two distinct terminal turns even when newer receipts match", async () => {
+  const rows = duplicateDeliveryRows("first", "second", "third");
+  const waiting = { kind: "waiting", reason: "turn-ambiguous" };
+  delete rows[5].turnMetrics;
+  assert.deepEqual(await historicalPort(historicalPages(rows)).delivery(), {
+    ...waiting, duplicateTurns: ["second", "first"],
+  });
+  delete rows[3].turnMetrics;
+  assert.deepEqual(await historicalPort(historicalPages(rows)).delivery(), waiting);
 });
 
 test("delivery duplicate evidence checks the older boundary of a receipt at the page edge", async () => {
@@ -1073,7 +1104,7 @@ test("delivery duplicate evidence checks the older boundary of a receipt at the 
   const pages = () => historicalPages(rows, [4, 1]);
   const expected = { kind: "waiting", reason: "turn-ambiguous" };
   const fixture = historicalPort(pages());
-  assert.deepEqual(await fixture.delivery(), { ...expected, duplicateTurns: ["first", "second"] });
+  assert.deepEqual(await fixture.delivery(), { ...expected, duplicateTurns: ["second", "first"] });
   assert.equal(fixture.calls.length, 2);
   for (const transform of [
     (p) => { p[1].entries[0].turnId = "first"; },

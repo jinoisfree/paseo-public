@@ -793,13 +793,18 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
             {modeNames[w.mode]} · {workflowLabel(w)}
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>
-          <Text style={s.text}>{w.detail}</Text>
+          <Text style={s.text} selectable={!!w.recoveryDiagnostics?.current?.duplicateNotice}>{w.detail}</Text>
           {w.recoveryDiagnostics?.current && (() => {
             const event = w.recoveryDiagnostics.current;
             const elapsed = recoveryDuration((event.receivedAt ?? Date.now()) - event.observedAt);
-            return <Text style={s.muted} testID={`recovery-diagnostic-${w.id}`}>
-              {event.receivedAt === null ? `수신 확인 전 · ${elapsed} 경과` : `수신까지 ${elapsed}`} · {event.reason}
-            </Text>;
+            const notice = event.duplicate ? event.duplicateNotice : undefined;
+            return <>
+              {notice && !w.detail.includes(notice) && <Text style={s.text} selectable>{notice}</Text>}
+              <Text style={s.muted} testID={`recovery-diagnostic-${w.id}`}>
+                {event.receivedAt === null ? `수신 확인 전 · ${elapsed} 경과` : `수신까지 ${elapsed}`}
+                {!notice && ` · ${event.reason}`}
+              </Text>
+            </>;
           })()}
           {w.coordination?.map(item => {
             const identity = coordinationIdentity(item);
