@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { stripFences } from "./fences";
+import { FULL_OID } from "./git-oid";
 
 export const verdictSchema = z.object({
   path: z.string().min(1).max(1000),
@@ -20,13 +21,13 @@ export const pushTargetSchema = z.object({
   repository: z.string().trim().min(1).max(4096),
   remote: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,100}$/),
   branch: z.string().trim().min(1).max(250),
-  commit: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
+  commit: z.string().regex(FULL_OID),
   publicIntegration: z.object({
-    developmentCommit: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
-    publicBase: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
+    developmentCommit: z.string().regex(FULL_OID),
+    publicBase: z.string().regex(FULL_OID),
   }).strict().optional(),
   snapshot: z.object({
-    developmentCommit: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
+    developmentCommit: z.string().regex(FULL_OID),
   }).strict().optional(),
 });
 export const pushTargetsSchema = z.array(pushTargetSchema).max(8).refine(
@@ -37,7 +38,7 @@ export type PushTarget = z.infer<typeof pushTargetSchema>;
 export const verificationSchema = z.object({
   command: z.string().min(1).max(4000),
   cwd: z.string().min(1).max(4096),
-  commit: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/),
+  commit: z.string().regex(FULL_OID),
   exitCode: z.number().int().nullable(),
   logPath: z.string().min(1).max(4096),
   criterion: z.string().max(1000).default(""),

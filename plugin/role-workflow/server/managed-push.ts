@@ -16,7 +16,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { managedPushSchema, type ManagedPush } from "../shared/managed-push";
 import { pushTargetSchema, type PushTarget } from "../shared/artifacts";
-import { gitEnvironment, GIT_REMOTE_READ_OPTIONS, GIT_REMOTE_QUERY_TIMEOUT_MS } from "./git-environment";
+import { advertisedRefHash, gitEnvironment, GIT_REMOTE_READ_OPTIONS, GIT_REMOTE_QUERY_TIMEOUT_MS } from "./git-environment";
 
 export interface ManagedGitResult {
   stdout: string;
@@ -26,7 +26,6 @@ export interface ManagedGitResult {
 export type ManagedPushDriver = (cwd: string, args: string[]) => Promise<ManagedGitResult>;
 type Target = ManagedPush["targets"][number];
 
-const hashPattern = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
 const now = () => new Date().toISOString();
 const unavailable = "푸시 기록을 읽거나 저장하지 못했습니다. 다시 푸시하지 말고 기록을 확인하세요.";
 
@@ -315,9 +314,8 @@ export class ManagedPushRunner {
     if (dirty || head !== dev || source !== tree || dev.length !== value.commit.length || parents.length !== 1) throw safeError(fail);
     const ref = `refs/heads/${value.branch.replace(/^refs\/heads\//, "")}`;
     const advertised = await this.required(repository, [...GIT_REMOTE_READ_OPTIONS, "ls-remote", "--exit-code", "--", remoteUrl, ref], fail);
-    const rows = advertised.split(/\r?\n/).map(row => row.split(/\s+/)).filter(row => row[1] === ref);
-    if (rows.length !== 1 || !hashPattern.test(rows[0][0])) throw safeError(fail);
-    const remote = rows[0][0];
+    const remote = advertisedRefHash(advertised, ref);
+    if (remote === null) throw safeError(fail);
     if (remote !== parents[0]) {
       const included = await this.git(repository, ["merge-base", "--is-ancestor", value.commit, remote]);
       if (included.exitCode !== 0) throw safeError(fail);
@@ -489,13 +487,8 @@ export class ManagedPushRunner {
       ref,
     ]);
     if (result.exitCode !== 0) return null;
-    const matches = result.stdout
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map((line) => line.split(/\s+/))
-      .filter((row) => row[1] === ref);
-    if (matches.length !== 1 || !hashPattern.test(matches[0][0])) return null;
-    const remote = matches[0][0];
+    const remote = advertisedRefHash(result.stdout, ref);
+    if (remote === null) return null;
     if (remote === target.commit) return true;
     const object = await this.git(target.repository, ["cat-file", "-t", remote]);
     if (object.exitCode !== 0 || object.stdout.trim() !== "commit") return null;

@@ -1,6 +1,7 @@
 import path from "node:path";
 import { proseArtifacts, pushTargetsSchema, type PushTarget } from "../shared/artifacts";
 import { stripFences } from "../shared/fences";
+import { isFullOid } from "../shared/git-oid";
 import { resolvedPushTargets } from "./artifacts";
 import type { History, WorkflowPort } from "./engine";
 import type { RepoProbe } from "./git";
@@ -71,7 +72,7 @@ async function executions(row: Row, probe: RepoProbe): Promise<PushTarget[]> {
     if (!push.callId || !/^[a-f0-9]{7,64}$/.test(push.commit))
       throw new Error("push execution must contain an observed hash");
     const repository = await probe.repository?.(push.cwd);
-    const commit = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(push.commit)
+    const commit = isFullOid(push.commit)
       ? push.commit
       : await probe.commit?.(push.cwd, push.commit);
     if (!repository || !commit?.startsWith(push.commit))

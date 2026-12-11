@@ -1,6 +1,7 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import { pushTargetSchema } from "./artifacts";
+import { FULL_OID } from "./git-oid";
 
 export const managedPushStateSchema = z.enum([
   "prepared",
@@ -12,7 +13,7 @@ export const managedPushStateSchema = z.enum([
 ]);
 export const managedPushTargetSchema = pushTargetSchema.extend({
   remoteUrl: z.string(),
-  snapshotTree: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/).optional(),
+  snapshotTree: z.string().regex(FULL_OID).optional(),
   exitCode: z.number().int().nullable().default(null),
   verified: z.boolean().nullable().default(null),
   alreadyIncluded: z.boolean().default(false),

@@ -6,7 +6,8 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { PushTarget } from "../shared/artifacts";
 import { resolvedFolder } from "./workspaces";
-import { gitEnvironment, GIT_REMOTE_READ_OPTIONS, GIT_REMOTE_QUERY_TIMEOUT_MS } from "./git-environment";
+import { FULL_OID, isFullOid } from "../shared/git-oid";
+import { advertisedRefHash, gitEnvironment, GIT_REMOTE_READ_OPTIONS, GIT_REMOTE_QUERY_TIMEOUT_MS } from "./git-environment";
 
 export class CleanupQueryLimitError extends Error {}
 
@@ -124,7 +125,7 @@ async function dirty(run: typeof git, cwd: string) {
 
 const SUBAGENT_PATH_LIMIT = 400;
 const SUBAGENT_BYTE_LIMIT = 64 * 1024 * 1024;
-const OID = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+const OID = FULL_OID;
 const EVIDENCE = { evidence: true };
 
 function nulRows(output: string): string[] {
@@ -326,12 +327,7 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
       } catch (error) {
         return (error as { code?: unknown }).code === 2 ? "" : null;
       }
-      const rows = output
-        .split(/\r?\n/)
-        .map((line) => line.split(/\s+/))
-        .filter((row) => row[1] === ref);
-      if (rows.length !== 1 || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(rows[0][0])) return null;
-      return rows[0][0];
+      return advertisedRefHash(output, ref);
     } catch {
       return null;
     }
@@ -462,7 +458,7 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
       }
     },
     async commitInfo(cwd, commit) {
-      const hash = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/;
+      const hash = FULL_OID;
       if (!hash.test(commit)) return null;
       try {
         const [tree, ...parents] = (await run(cwd, ["show", "-s", "--format=%T %P", `${commit}^{commit}`])).trim().split(/\s+/);
@@ -471,7 +467,7 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
       } catch { return null; }
     },
     async isAncestor(cwd, ancestor, commit) {
-      if (![ancestor, commit].every(hash => /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(hash))) return null;
+      if (![ancestor, commit].every(isFullOid)) return null;
       try {
         await run(cwd, ["cat-file", "-e", `${ancestor}^{commit}`]);
         await run(cwd, ["cat-file", "-e", `${commit}^{commit}`]);
@@ -497,7 +493,7 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
         if (modules.split("\n").some(row => /^[+\-U]/.test(row))) hazards.push("submodule 상태가 기준과 다릅니다");
         const hashes = [...new Set(reflog.split(/\s+/).filter(Boolean))];
         if (hashes.length > 2000) throw new CleanupQueryLimitError("HEAD reflog가 2000개를 넘어 전체 포함 여부를 확인하지 못했습니다");
-        if (!hashes.every(hash => /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(hash))) return null;
+        if (!hashes.every(isFullOid)) return null;
         if (hashes.length && (await run(cwd, ["rev-list", "--max-count=1", ...hashes, "--not", integrated, "--"])).trim())
           hazards.push("반영되지 않은 worktree HEAD reflog 커밋이 있습니다");
         // Git itself enters each initialized module, avoiding ambiguous path parsing.
@@ -541,7 +537,7 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
       }
     },
     async hasCommit(cwd, hash) {
-      if (!/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(hash)) return null;
+      if (!isFullOid(hash)) return null;
       try {
         const resolved = (await run(cwd, ["rev-parse", "--verify", "--quiet", `${hash}^{commit}`])).trim();
         return resolved === hash ? true : null;

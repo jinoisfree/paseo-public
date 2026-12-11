@@ -2,6 +2,7 @@ import path from "node:path";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { parseLoggedPush } from "./shell-push-log";
 import { stripFences } from "../shared/fences";
+import { isFullOid } from "../shared/git-oid";
 
 export interface PushExecution {
   callId: string;
@@ -41,7 +42,7 @@ function gitCommand(tokens: string[], directory: string) {
 }
 
 function porcelainHash(source: string, branch: string, output: string, known?: string) {
-  const exact = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(source);
+  const exact = isFullOid(source);
   // --porcelain prints flag<TAB>source:destination<TAB>summary, not "source -> destination".
   // Match both refs and the successful flag before trusting an exact source hash.
   if (!/^To\s+\S+/m.test(output)) return null;
@@ -67,7 +68,7 @@ function pushedHash(
   known?: string,
   porcelain = false,
 ) {
-  const exact = /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(source);
+  const exact = isFullOid(source);
   if (porcelain) return porcelainHash(source, branch, output, known);
   if (/^Everything up-to-date\s*$/m.test(output)) return exact ? source : (known ?? "");
   // A successful process alone is not enough: require Git's actual update line.

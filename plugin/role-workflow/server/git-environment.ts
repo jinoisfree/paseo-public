@@ -1,3 +1,5 @@
+import { isFullOid } from "../shared/git-oid";
+
 /** Read remote refs without enabling Git's command-based ext transport. */
 export const GIT_REMOTE_READ_OPTIONS = ["-c", "protocol.ext.allow=never"] as const;
 export const GIT_REMOTE_QUERY_TIMEOUT_MS = 20_000;
@@ -20,4 +22,16 @@ export function gitEnvironment(): NodeJS.ProcessEnv {
       delete env[key];
   }
   return env;
+}
+
+/**
+ * ls-remote matches patterns as ref-name suffixes; only a single row naming exactly `ref`
+ * with a full hash counts. Anything else is null.
+ */
+export function advertisedRefHash(stdout: string, ref: string): string | null {
+  const rows = stdout
+    .split(/\r?\n/)
+    .map((line) => line.split(/\s+/))
+    .filter((row) => row[1] === ref);
+  return rows.length === 1 && isFullOid(rows[0][0]) ? rows[0][0] : null;
 }

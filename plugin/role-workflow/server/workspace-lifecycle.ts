@@ -2,10 +2,7 @@ import { CALL_BUDGETS_MS, readArchiveInspection } from "./paseo-port";
 import { withBudget } from "./call-budget";
 import type { ArchiveInspection } from "./archive";
 import { operationalApi } from "./timeline-cards";
-import { createRepoProbe } from "./git";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { gitEnvironment } from "./git-environment";
+import { createRepoProbe, git } from "./git";
 import { readFile, lstat, realpath } from "node:fs/promises";
 import path from "node:path";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
@@ -198,8 +195,8 @@ function createWorkspacePins(home: string) {
 
 /** Protect native/external linked worktrees too; no Git mutation is used. */
 async function verifyOrdinaryWorktree(cwd: string) {
-  const run = async (args: string[]) => (await promisify(execFile)("git", ["-c", "core.fsmonitor=false", ...args],
-    { cwd, env: gitEnvironment(), timeout: 5000, maxBuffer: 32 * 1024 * 1024 })).stdout.trim();
+  // Same options as git(): core.fsmonitor=false, gitEnvironment(), 5s, 32MB.
+  const run = async (args: string[]) => (await git(cwd, args)).trim();
   // Locate an enclosing Git directory too: a workspace may start in a worktree subfolder.
   let folder: string;
   try { folder = await realpath(cwd); } catch { throw new Error("디렉터리를 확인하지 못해 작업 공간을 보존합니다."); }
