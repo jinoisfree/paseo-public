@@ -50,7 +50,7 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       block({ status: "input", next: "끝" }),
     ],
     reviewer: [verdictBlock("APPROVED"), verdictBlock("BLOCKED"), verdictBlock("APPROVED")],
-    execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "input", next: "후속 구현 완료" })],
+    execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "input" })],
   };
   const script = (gate, tag, lists = standard) => ({
     mode: "role", scenario: `follow-up-${tag}`, followUpLog: true, ...(gate ? { followUpGate: gate } : {}), ...lists,
@@ -319,7 +319,7 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       // AT6-09 (b): a plain, in-scope revision without a review request reaches the executor once and starts no review.
       const ctx = await begin("plain", null, { ...standard,
         plan: [standard.plan[0], standard.plan[1], block({ status: "plan", next: "P 지시: 범위 안의 보완" }), block({ status: "input", next: "끝" })],
-        execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "input", next: "보완 완료" })] });
+        execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "input" })] });
       await waitFor("the revision reaches the executor", async () => sentToExecutor(ctx.from, "P 지시").length >= 1, 180000);
       await quietFor(6000, ctx.from, "plain");
       assert(sentToExecutor(ctx.from, "P 지시").length === 1, `executor receipts ${sentToExecutor(ctx.from, "P 지시").length}`);

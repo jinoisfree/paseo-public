@@ -1194,7 +1194,14 @@ try {
       let cwd, secondItem;
       const file = (branch, name) => join(cwd, `coord-${branch}`, `${name}.txt`);
       const expectText = (branch, name, line) => assert(readFileSync(file(branch, name), "utf8") === `${line}\n`, `${branch}/${name} ran more than once or wrote an unexpected value`);
-      if (!nativeTool) {
+      if (nativeTool) {
+        // The tool can publish a card before the provider finishes its current turn.
+        // This case restarts a waiting executor after the host has persisted its checkpoint.
+        await waitFor("native question checkpoint", async () => {
+          const generation = liveGeneration();
+          return generation?.coordinationBoundary && !generation.continuation;
+        }, 60000);
+      } else {
         const execution = liveGeneration()?.workflow;
         cwd = execution?.worktree?.path ?? execution?.cwd;
         assert(cwd, "the protected execution did not identify its checkout");
