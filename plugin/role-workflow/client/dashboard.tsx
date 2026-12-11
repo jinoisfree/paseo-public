@@ -20,6 +20,7 @@ import {
   setProgress,
   testNotification,
   models,
+  type RecoveryDiagnostic,
   type RuntimeCopyStatus,
   type Settings,
 } from "../shared/contracts";
@@ -39,6 +40,15 @@ import {
 const modeNames = { federated: "연합개발", general: "일반개발", undecided: "방식 미선택" };
 const selectedState = { selected: true };
 const unselectedState = { selected: false };
+const unconfirmedRecovery = new Set([
+  "receipt-missing", "turn-ambiguous", "completion-unproven", "history-incomplete", "read-failed", "identity-unverified",
+  "manual-turn-unattributed", "later-turn",
+]);
+
+function recoveryDuration(milliseconds: number) {
+  const seconds = Math.max(0, Math.floor(milliseconds / 1000));
+  return seconds < 60 ? `${seconds}초` : `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
+}
 
 function runtimeCopyReason(copy: RuntimeCopyStatus, reason: RuntimeCopyStatus["reasons"][number]) {
   switch (reason) {
@@ -100,6 +110,18 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   ).sort(
     (left, right) => Number(right.id === pushFocus.id) - Number(left.id === pushFocus.id),
   );
+  const recoveryEvents = visibleWorkflows.flatMap(({ recoveryDiagnostics }) => {
+    if (!recoveryDiagnostics) return [];
+    const { current, recent } = recoveryDiagnostics;
+    const unique = new Map(recent.map((event) => [event.eventKey, event]));
+    if (current) unique.set(current.eventKey, current);
+    return [...unique.values()];
+  });
+  const receivedEvents = recoveryEvents.filter((event): event is RecoveryDiagnostic & { receivedAt: number } => event.receivedAt !== null);
+  const coveredWorkflows = visibleWorkflows.filter((row) => row.recoveryDiagnostics !== undefined).length;
+  const averageRecovery = receivedEvents.length
+    ? recoveryDuration(receivedEvents.reduce((sum, event) => sum + Math.max(0, event.receivedAt - event.observedAt), 0) / receivedEvents.length)
+    : null;
   const c = theme.colors;
   const s = useMemo(
     () => ({
@@ -741,6 +763,18 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
       {data && visibleWorkflows.length === 0 && (
         <Text style={s.text}>{executorAgentId ? "이 대화에 연결된 구현 작업이 없습니다." : "이 필터에 해당하는 작업이 없습니다."}</Text>
       )}
+      {visibleWorkflows.length > 0 && (
+        <View testID="workflow-recovery-summary" style={s.card}>
+          <Text style={s.title}>오류 복구</Text>
+          <Text style={s.muted}>표시 중인 작업 {visibleWorkflows.length}개 중 기록 범위 {coveredWorkflows}개 · 사건 {recoveryEvents.length}건</Text>
+          {recoveryEvents.length === 0 ? <Text style={s.muted}>복구 기록 없음 · 미측정</Text> : (
+            <>
+              <Text style={s.text}>방치 {recoveryEvents.filter(event => !event.closed && event.unattended).length}건 · 중복 실행 {recoveryEvents.filter(event => event.duplicate).length}건 · 수동 재전달 {recoveryEvents.filter(event => event.manuallyRedelivered).length}건</Text>
+              <Text style={s.muted}>귀속 미확인 {recoveryEvents.filter(event => !event.closed && unconfirmedRecovery.has(event.reason)).length}건 · 평균 수신 시간 {averageRecovery ? `${averageRecovery} (${receivedEvents.length}건)` : "미측정"}</Text>
+            </>
+          )}
+        </View>
+      )}
       {visibleWorkflows.map((w) => (
         <View key={w.id} testID={`workflow-${w.id}`} style={s.card}>
           <Text style={s.title}>
@@ -749,10 +783,18 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>
           <Text style={s.text}>{w.detail}</Text>
+          {w.recoveryDiagnostics?.current && (() => {
+            const event = w.recoveryDiagnostics.current;
+            const elapsed = recoveryDuration((event.receivedAt ?? Date.now()) - event.observedAt);
+            return <Text style={s.muted} testID={`recovery-diagnostic-${w.id}`}>
+              {event.receivedAt === null ? `수신 확인 전 · ${elapsed} 경과` : `수신까지 ${elapsed}`} · {event.reason}
+            </Text>;
+          })()}
           {w.coordination?.map(item => {
             const identity = coordinationIdentity(item);
             return <ExecutorCoordinationCard key={identity} item={item} theme={theme} refresh={load}
               publication={coordinationPublication(w, identity)}
+              coordinationClick={w.coordinationClick}
               canAnswer={!w.retired && w.status !== "completed" && !loadError && !data?.error} />;
           })}
           {w.retired && <Text style={s.muted} testID={`retired-${w.id}`}>지원 종료(읽기 전용): 예전 병렬개발 작업입니다. 기록과 worktree·브랜치는 그대로 보존하며 이어서 진행할 수 없습니다.</Text>}

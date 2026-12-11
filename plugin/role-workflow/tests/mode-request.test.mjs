@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { requestsFederation } from "../shared/mode-request.ts";
+import { requestsFederation, requestsWorkflowResume } from "../shared/mode-request.ts";
 
 test("federation resume accepts affirmative mentions and trims whitespace", () => {
   for (const text of [
@@ -76,4 +76,57 @@ test("federation resume rejects questions, stops, explanations and quoted mentio
     ...['"', "'", "“", "”", "‘", "’", "`"].map((quote) => `${quote}연합개발${quote}`),
   ])
     assert.equal(requestsFederation(text), false, text);
+});
+
+test("workflow resume recognizes direct requests in each mode", () => {
+  for (const text of [
+    "재개",
+    "  재개해 주세요!\n",
+    "이 작업을 재개 부탁드립니다.",
+    "일시 정지된 자동 작업을 재개해줘",
+    "중지된 연합개발 다시 해줘",
+    "연합개발 계속",
+    "연합개발로 다시 진행해",
+    "병렬개발 이어서 진행해 주세요",
+    "일반개발 마저 해줘",
+    "계속 진행해줘",
+    "이어서 진행",
+    "다시 재개해줘",
+    "Please resume the workflow.",
+    "Continue this task, please!",
+  ])
+    assert.equal(requestsWorkflowResume(text), true, text);
+});
+
+test("workflow resume ignores negatives, questions, quotations and other chat", () => {
+  for (const text of [
+    "",
+    "연합개발",
+    "아니, 재개하지 마세요.",
+    "작업은 재개하지 말아줘",
+    "작업 재개 말고 중지해줘",
+    "재개해줘?",
+    "재개해 주세요？",
+    "작업을 재개할까",
+    "지금 작업을 재개하면 어떻게 돼",
+    "재개할 수 있나요",
+    "재개해 주세요라고 했어",
+    "‘재개해줘’",
+    '"이 작업 재개해줘"',
+    "`재개해 주세요`",
+    "> 작업 재개해줘",
+    "```\n작업 재개해줘\n```",
+    "다음 문장을 번역해줘.\n작업 재개해줘",
+    "작업 ID: example\n이번 지시:\n작업 재개해줘",
+    "재개해줘. 아니, 멈춰줘.",
+    "재개했습니다.",
+    "작업을 재개할게요.",
+    "작업 재개 방법을 알려줘",
+    "재개 버튼 문구를 수정해줘",
+    "다시 해줘",
+    "Please don't resume the workflow.",
+    "Can you resume the task?",
+    'The user wrote "resume the workflow".',
+  ])
+    assert.equal(requestsWorkflowResume(text), false, text);
 });

@@ -44,6 +44,13 @@ const workflow = workflowViewSchema.parse({ id: 'job', number: 50, title: '내�
   planAgentId: 'planner', executeAgentId: 'executor', planGeneration: 1, executeGeneration: 1,
   planCompactions: 0, executeCompactions: 0, planUsage: null, executeUsage: null,
 });
+const observedAt = Date.now() - 120_000;
+const recoveryDiagnostics = {
+  current: { eventKey: 'export-awaiting-receipt', category: 'delivery', observedAt, decision: 'wait',
+    reason: 'receipt-missing', receivedAt: null, closed: false, unattended: true, duplicate: false, manuallyRedelivered: false },
+  recent: [{ eventKey: 'export-recovered', category: 'delivery', observedAt, decision: 'recover',
+    reason: 'receipt-found', receivedAt: observedAt + 11_000, closed: true, unattended: false, duplicate: true, manuallyRedelivered: true }],
+};
 const state = { settings: settingsSchema.parse({}), settingsRevision: 0, federation: { available: true, reason: null },
   workflows: [workflow, { ...workflow, id: 'other', title: '다른 작업', executeAgentId: 'other-executor' }], error: null,
   devices: 0, runtimeCopy: { state: 'ok', root: null, branch: null, dirty: 0, ahead: 0, worktrees: 1, reasons: [] },
@@ -52,6 +59,7 @@ const unmatched = [{ ...key, workflowId: 'other' }, { ...key, approvalId: 'other
   { ...key, instructionId: 'other-instruction' }, { ...key, itemId: 'other-item' }];
 window.calls = [];
 window.publication = 'pending';
+window.coordinationClick = { supported: true, reason: null };
 const questions = () => [
   ...(window.includeFilterQuestion ? [filterQuestion] : []),
   ...(window.includeNotificationQuestion ? [notificationQuestion] : []),
@@ -61,6 +69,8 @@ window.rpc = {
   'workflow.status': async () => status.output.parse({ ...state, error: window.readError || null,
     workflows: [{ ...workflow, coordination: [old, ...questions(), supplement],
       detail: window.independentProgress || workflow.detail,
+      recoveryDiagnostics,
+      ...(window.coordinationClick === undefined ? {} : { coordinationClick: window.coordinationClick }),
       coordinationCardPending: [...unmatched, ...(window.publication ? [key] : [])],
       coordinationCardFailed: [...unmatched, ...(window.publication === 'failed' ? [key] : [])],
     }, state.workflows[1]],
@@ -104,7 +114,7 @@ window.showNotification = () => window.show({ key: { ...key, itemId: notificatio
 window.showOld = () => window.show({ key: { ...key, approvalId: old.approvalId, instructionId: old.instructionId } });
 window.showMissing = () => window.show({ key: { ...key, instructionId: 'missing' } });
 window.openDashboard = () => openScreen({ params: {} });
-window.openExecutor = () => commands.get('executor-coordination').onSelect({ agent: { id: 'executor' }, openScreen });
+window.openExecutor = (id = 'executor') => commands.get('executor-coordination').onSelect({ agent: { id }, openScreen });
 function App() {
   const [surface, setSurface] = useState({ key });
   window.show = setSurface;
@@ -230,8 +240,20 @@ createRoot(document.getElementById('root')).render(<App />);
   assert.equal(await dashboard.getByTestId("executor-coordination-card").count(), 3);
   assert.ok(await dashboard.getByText("계획 담당 보완 지시", { exact: true }).isVisible());
   assert.ok(await page.getByTestId("workflow-other").isVisible());
+
+  const recoverySummary = page.getByTestId("workflow-recovery-summary");
+  await recoverySummary.getByText("표시 중인 작업 2개 중 기록 범위 1개 · 사건 2건", { exact: true }).waitFor();
+  assert.ok(await recoverySummary.getByText("방치 1건 · 중복 실행 1건 · 수동 재전달 1건", { exact: true }).isVisible());
+  assert.ok(await recoverySummary.getByText("귀속 미확인 1건 · 평균 수신 시간 11초 (1건)", { exact: true }).isVisible());
+  await page.evaluate(() => window.openExecutor("other-executor"));
+  await dashboard.waitFor({ state: "detached" });
+  await recoverySummary.getByText("표시 중인 작업 1개 중 기록 범위 0개 · 사건 0건", { exact: true }).waitFor();
+  assert.ok(await recoverySummary.getByText("복구 기록 없음 · 미측정", { exact: true }).isVisible());
+  assert.equal(await recoverySummary.getByText(/방치/).count(), 0);
+
   await page.evaluate(() => window.openExecutor());
   await page.getByTestId("workflow-other").waitFor({ state: "detached" });
+  await recoverySummary.getByText("표시 중인 작업 1개 중 기록 범위 1개 · 사건 2건", { exact: true }).waitFor();
   assert.ok(await recorded.isVisible());
 
   // Direct input is validated by the same schema and backend rejections leave the question open.
@@ -356,6 +378,63 @@ createRoot(document.getElementById('root')).render(<App />);
       { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "notification-channel", value: { optionId: "mobile-push" } },
       { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "notification-channel", value: { optionId: "email" } },
     ]);
+  });
+
+  await t.test("missing or unsupported click provenance disables both surfaces before and after reconnect", async () => {
+    const previousCallCount = (await calls()).length;
+    const notificationCard = surface => surface.getByTestId("executor-coordination-card")
+      .filter({ hasText: "알림은 모바일 푸시로 할까요, 이메일로 할까요?" });
+    const checkDisabled = async card => {
+      const reason = card.getByTestId("executor-coordination-click-unavailable");
+      await reason.waitFor();
+      assert.match(await reason.textContent(), /답변의 사용자 출처를 확인할 수 없어 선택을 비활성화했습니다/);
+      assert.equal(await card.getByTestId("executor-coordination-stage").textContent(), "사용자 답변 대기");
+      assert.match(await card.getByTestId("executor-coordination-update-guidance").textContent(),
+        /업데이트와 답변이 필요한 작업은 대기합니다.*답변이 필요 없는 작업은 계속할 수 있습니다/);
+      assert.ok(await card.getByText("대상 NOTIFICATIONS", { exact: false }).isVisible());
+      const push = card.getByRole("button", { name: "모바일 푸시", exact: true });
+      const email = card.getByRole("button", { name: "이메일", exact: true });
+      const send = card.getByRole("button", { name: "직접 입력 답변 보내기", exact: true });
+      for (const button of [push, email, send]) {
+        assert.ok(await button.isVisible());
+        assert.ok(await button.isDisabled());
+      }
+      assert.equal(await card.getByRole("textbox", { name: "직접 입력 답변" }).isEditable(), false);
+      await push.click({ force: true });
+      await send.click({ force: true });
+      assert.equal(await card.getByText(/기록된 답변/).count(), 0);
+      assert.equal((await calls()).length, previousCallCount);
+    };
+    for (const supported of [false, null]) {
+      await page.evaluate(supported => {
+        window.coordinationClick = supported === false
+          ? { supported: false, reason: "user-provenance-unavailable" }
+          : undefined;
+        window.includeFilterQuestion = false;
+        window.includeNotificationQuestion = true;
+        window.independentProgress = "독립 작업 진행 중";
+        window.openDashboard();
+      }, supported);
+      await dashboard.getByText("독립 작업 진행 중", { exact: true }).waitFor();
+      await checkDisabled(notificationCard(dashboard));
+
+      await page.evaluate(() => { window.readError = "연결 끊김"; window.showNotification(); });
+      await page.getByText("조율 상태를 불러오지 못했습니다. 연결 끊김").waitFor();
+      await page.evaluate(() => { window.readError = null; window.independentProgress = "독립 작업 산출물 저장 완료"; });
+      await page.getByRole("button", { name: "조율 상태 다시 확인" }).click();
+      await checkDisabled(notificationCard(page));
+
+      await page.evaluate(() => window.openDashboard());
+      await dashboard.getByText("독립 작업 산출물 저장 완료", { exact: true }).waitFor();
+      await checkDisabled(notificationCard(dashboard));
+      await page.evaluate(() => window.showOld());
+      await dashboard.waitFor({ state: "detached" });
+      await page.getByText("이전 승인 질문", { exact: true }).waitFor();
+    }
+    await page.evaluate(() => {
+      window.coordinationClick = { supported: true, reason: null };
+      window.independentProgress = null;
+    });
   });
 
   await t.test("mobile push and email render and display a reply accepted by the RPC fixture", async () => {

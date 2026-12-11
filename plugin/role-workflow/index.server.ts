@@ -1,9 +1,10 @@
 import { appendTimelineCard, eventItems, type OperationalApi } from "./server/timeline-cards";
 import { SCREEN_SELECTION_PROMPT } from "./server/executor-selection";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
 import { createCoordinationTools, rejectUnverifiedCoordinationAnswer } from "./server/executor-coordination";
 import type { PaseoApi, PaseoAgentConfig } from "@getpaseo/client";
 import { randomUUID } from "node:crypto";
+import { z } from "zod";
 import { paseoHome, ownerPolicyPath, legacyPublicConfigs } from "./server/paths";
 import { OwnerPolicyStore } from "./server/owner-policy";
 import path from "node:path";
@@ -116,6 +117,15 @@ export default function contribute(server: PluginServerContext) {
     console.error("role-workflow:", fatal);
   };
   const { submit, checkpoint, ack } = createCoordinationTools(engine);
+  const reconcile = defineAgentTool({
+    name: "workflow_reconcile",
+    description: "담당 작업의 미결 전달을 기존 증거와 조회 한도로 대조합니다.",
+    input: z.strictObject({ workflowId: z.string().min(1).max(120) }),
+    execute: async ({ workflowId }, { agent }) => {
+      const result = await engine.requestRecovery(workflowId, agent.id);
+      return { text: result.detail, structuredContent: result };
+    },
+  });
   const removers = [
     server.addHook("agent.create.before", async ({ request }, context) => {
       attach(context.paseo);
@@ -206,7 +216,7 @@ export default function contribute(server: PluginServerContext) {
         : null;
       const candidates = role === "execute"
         ? [submit, checkpoint, ack]
-        : role === "plan" ? [submit] : [];
+        : role === "plan" ? [submit, reconcile] : [];
       const existingTools = request.tools ?? [];
       const additions = candidates.filter(tool => !existingTools.some(current => current.name === tool.name));
       // Re-applied on every open, so resumed and reloaded sessions keep the guard too.
@@ -250,7 +260,8 @@ export default function contribute(server: PluginServerContext) {
       const failure = event.outcome.kind === "failed"
         ? { message: event.outcome.error.message, code: event.outcome.error.code, observedAt: failureObservedAt }
         : event.outcome.kind === "canceled" && event.outcome.reason ? { message: event.outcome.reason } : undefined;
-      const claimed = await engine.deliveryEnded(event.agent.id, event.turnId ? { turnId: event.turnId, outcome: event.outcome.kind } : undefined, failure)
+      const ending = event.turnId ? { turnId: event.turnId, outcome: event.outcome.kind } : undefined;
+      const claimed = await engine.deliveryEnded(event.agent.id, ending, failure)
         .catch((error: unknown) => { report(error); return true; });
       if (claimed) return;
       const turn = await readCompletedTurn(eventItems(event), event.agent.cwd, () =>
@@ -288,6 +299,7 @@ export default function contribute(server: PluginServerContext) {
           event.outcome.kind === "failed" ? event.outcome.error.code : undefined,
           turn.turnId,
           failureObservedAt,
+          ending,
         )
         .catch(report);
       void engine.auditPushes().catch(report);
@@ -333,7 +345,12 @@ export default function contribute(server: PluginServerContext) {
       settingsReadError = null;
       const error = listed.error ?? fatal;
       settingsReadable = !error;
-      return { ...listed, error, devices: await notifier.activeCount(), runtimeCopy };
+      // The installed public RPC context supplies no authenticated answer origin.
+      const workflows = listed.workflows.map(workflow => ({
+        ...workflow,
+        coordinationClick: { supported: false, reason: "user-provenance-unavailable" } as const,
+      }));
+      return { ...listed, workflows, error, devices: await notifier.activeCount(), runtimeCopy };
     } catch (error) {
       report(error);
       settingsReadable = false;

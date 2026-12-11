@@ -56,6 +56,8 @@ export function resultDeliveryMarker(pointer: Pointer) {
 /** The engine prepares the immutable generation before committing the state's pointer. */
 export class ResultDeliveryJournal {
   private readonly committed = new Map<string, StagedResultDelivery>();
+  // Only cached while the serial writer has no unreferenced generations for this active delivery.
+  private readonly prunedHistory = new Map<string, number>();
 
   constructor(private readonly root: string) {}
 
@@ -88,27 +90,23 @@ export class ResultDeliveryJournal {
     const id = delivery.workflowId;
     const previous = this.committed.get(id);
     const content = JSON.stringify({ ...delivery, workflow });
-    if (previous?.content === content) return previous;
+    const active = previous?.ended ? undefined : previous;
+    // A failed state write leaves an unreferenced candidate. Discard it before staging another.
+    const historyGeneration = this.prunedHistory.get(id) ?? await this.removeUnreferenced(id, active);
+    // Older readers only display completed history below the active pointer.
+    const last = Math.max(previous?.pointer.generation ?? 0, historyGeneration);
+    if (previous?.content === content && previous.pointer.generation === last) return previous;
+    const number = generation.parse(last + 1);
+    this.prunedHistory.delete(id);
     const folder = this.folder(id);
-    // A restarted, released workflow has no active pointer but may still have completed history.
-    const last = previous?.pointer.generation ?? (await this.history(id)).at(-1)?.generation ?? 0;
     await mkdir(folder, { recursive: true, mode: 0o700 });
     const temporary = path.join(folder, `${randomUUID()}.tmp`);
     try {
-      // Reuse the same bytes after a failed state write. A different orphan owns its number.
-      for (let i = last + 1; ; i++) {
-        const file = this.file(id, i);
-        const bytes = JSON.stringify({ ...delivery, generation: i, workflow }, null, 2);
-        const fingerprint = digest(bytes);
-        await writeFile(temporary, bytes, { mode: 0o600 });
-        try {
-          await link(temporary, file);
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-          if (digest(await readFile(file)) !== fingerprint) continue;
-        }
-        return { workflowId: id, deliveryId: delivery.deliveryId, pointer: { generation: i, hash: fingerprint }, content, ended: !!delivery.ended };
-      }
+      const bytes = JSON.stringify({ ...delivery, generation: number, workflow }, null, 2);
+      const fingerprint = digest(bytes);
+      await writeFile(temporary, bytes, { mode: 0o600 });
+      await link(temporary, this.file(id, number));
+      return { workflowId: id, deliveryId: delivery.deliveryId, pointer: { generation: number, hash: fingerprint }, content, ended: !!delivery.ended };
     } finally {
       await rm(temporary, { force: true });
     }
@@ -153,6 +151,11 @@ export class ResultDeliveryJournal {
 
   /** The main state on disk selects which pending generation, if any, must survive. */
   async prune(id: string, active?: StagedResultDelivery) {
+    await this.removeUnreferenced(id, active);
+  }
+
+  private async removeUnreferenced(id: string, active?: StagedResultDelivery) {
+    this.prunedHistory.delete(id);
     // A staged end of the active delivery can be left behind before an interrupted state write.
     const { names, history } = await this.records(id, active?.deliveryId);
     const keep = new Set(history.map(record => `${record.generation}.json`));
@@ -161,5 +164,8 @@ export class ResultDeliveryJournal {
       if (!keep.has(name) && (generationName.test(name) || /^[0-9a-f-]{36}\.tmp$/.test(name)))
         await rm(path.join(this.folder(id), name), { force: true });
     }
+    const latest = history.at(-1)?.generation ?? 0;
+    if (active) this.prunedHistory.set(id, latest);
+    return latest;
   }
 }

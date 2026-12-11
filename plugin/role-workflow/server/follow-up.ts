@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { z } from "zod";
 import { parseDecision, type Decision } from "../shared/decision";
 import { decisionHash } from "../shared/plan-approval";
 import {
   FOLLOW_UP_ACTIVE,
+  followUpSchema,
   type FollowUp,
   type FollowUpPending,
   type FollowUpRequest,
@@ -13,9 +15,24 @@ import {
 import type { DeliveryQuery, DeliveryRead, History, ReadDeliveryTurn, Workflow } from "./engine";
 
 type Inbox = NonNullable<Workflow["inbox"]>;
-type ReviewWaiting = Extract<DeliveryRead, { kind: "waiting" }>;
-type ReviewRecovery = { kind: "none" | "handled" } | { kind: "retry"; reason: "failed" | "receipt-missing" } | ReviewWaiting;
+type ReviewWaiting = Extract<DeliveryRead, { kind: "waiting" }> | { kind: "waiting"; reason: "later-turn" };
+type RetryProof = { deliveryId: string; turnId: string; receiptId?: string };
+type ReviewRecovery = { kind: "none" | "handled" } | ({ kind: "retry" } & RetryProof) | ReviewWaiting;
 type ReviewFailure = { message: string; code?: string; observedAt?: number };
+export const storedFollowUpSchema = followUpSchema.extend({
+  reviewAttempt: z.object({
+    deliveryId: z.string(),
+    ending: z.object({
+      turnId: z.string(),
+      outcome: z.enum(["completed", "failed", "canceled"]),
+      failure: z.object({ message: z.string(), code: z.string().optional(), observedAt: z.number().optional() }).optional(),
+      confirmed: z.boolean().optional(),
+      receiptId: z.string().optional(),
+    }).optional(),
+    retryOf: z.object({ deliveryId: z.string(), turnId: z.string(), receiptId: z.string().optional() }).optional(),
+  }).optional(),
+});
+type StoredFollowUp = z.infer<typeof storedFollowUpSchema>;
 /** A fixed copy larger than this is refused; reviewer and executor both receive it inline. */
 const DOCUMENT_LIMIT = 200_000;
 
@@ -33,6 +50,8 @@ export interface FollowUpHost {
   deliver(w: Workflow, f: FollowUp): Promise<void>;
   /** The addressee's latest finished turn for a delivered message, or null while it is not known. */
   lastTurn(w: Workflow, pending: FollowUpPending): Promise<{ agentId: string; history: History; failed: string | null } | null>;
+  /** Latest turn identity is checked separately before a failed request may be sent again. */
+  readLatest?(agentId: string): Promise<History>;
   /** Reads the result bound to the current reviewer delivery. */
   readDeliveryTurn?: ReadDeliveryTurn;
   deferReview?(w: Workflow, reason: ReviewWaiting["reason"]): void;
@@ -61,7 +80,7 @@ function documentSection(copyRoot: string, version: FollowUpVersion, contents: M
 export class FollowUpReview {
   constructor(private readonly host: FollowUpHost) {}
 
-  active(w: Workflow): FollowUp | null {
+  active(w: Workflow): StoredFollowUp | null {
     return w.followUp && FOLLOW_UP_ACTIVE.includes(w.followUp.stage) ? w.followUp : null;
   }
 
@@ -172,7 +191,9 @@ export class FollowUpReview {
   }
 
   /** Queues the version for the reviewer, or stops with the one reason and action that explain why not. */
-  private async queueReview(w: Workflow, f: FollowUp, version: FollowUpVersion) {
+  private async queueReview(w: Workflow, f: StoredFollowUp, version: FollowUpVersion) {
+    delete f.reviewAttempt;
+    if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
     f.version = version; f.queued = null; f.verdict = null; f.error = ""; f.reason = ""; f.action = ""; f.step = 0;
     f.scopeApproved = false; f.enacted = false; f.resumeStage = null; f.asked = { format: false, resubmit: false }; f.notice = "";
     if (f.round >= f.maxRounds) {
@@ -285,6 +306,12 @@ export class FollowUpReview {
     try {
       await this.host.deliver(w, f);
     } catch (error) {
+      if (pending.purpose === "review" && pending.stage === "sending" && this.host.readDeliveryTurn) {
+        // A rejected send can still have arrived. Keep the durable attempt ID until the reader proves its outcome.
+        this.host.touch(w, "후속 검토 원본 확인 대기 (read-failed)");
+        await this.host.save();
+        return true;
+      }
       const message = error instanceof Error ? error.message : String(error);
       if (pending.purpose === "notice") {
         f.pending = null;
@@ -345,40 +372,47 @@ export class FollowUpReview {
     const { f, pending, reviewer } = request;
     const generation = f.generation, hash = pending.hash, agentId = reviewer.id, deliveryId = pending.id;
     const quota = w.quotaPause;
-    // A known limit failure can be re-read from its original turn when the retry comes due.
-    const failedTurnId = retry && quota?.followUp && quota.role === "reviewer" && quota.sourcePendingId === pending.id ? quota.failedTurnId : null;
-    const transient = w.transientPause;
-    const knownFailure = retry && transient?.followUp && transient.role === "reviewer" && transient.kind === "turn" &&
-      transient.sourcePendingId === pending.id && transient.failure === f.error;
+    const currentAttempt = f.reviewAttempt?.deliveryId === deliveryId ? f.reviewAttempt : undefined;
+    // A duplicate hook cannot replace a bound outcome or make the new queued attempt look sent.
+    if (pending.stage === "queued" && currentAttempt?.retryOf) return { kind: "none" };
+    if (ended && currentAttempt?.retryOf?.turnId === ended.turnId) return { kind: "none" };
+    const expected = ended ?? currentAttempt?.ending ??
+      (retry && quota?.followUp && quota.role === "reviewer" && quota.sourcePendingId === (pending.sourcePendingId ?? pending.id) && quota.failedTurnId
+        ? { turnId: quota.failedTurnId, outcome: "failed" as const } : undefined);
     const query: DeliveryQuery = { agentId, deliveryId, deliveryHash: pending.deliveryHash };
     let read: DeliveryRead;
     try {
-      read = await readDeliveryTurn(ended ? { ...query, ended } : query);
-      if (read.kind === "waiting" && read.reason === "completion-unproven" && failedTurnId)
-        read = await readDeliveryTurn({ ...query, ended: { turnId: failedTurnId, outcome: "failed" } });
+      read = await readDeliveryTurn(expected ? { ...query, ended: { turnId: expected.turnId, outcome: expected.outcome } } : query);
     } catch {
       return { kind: "waiting", reason: "read-failed" };
     }
     if (w.followUp !== f || f.generation !== generation || f.version?.hash !== hash || f.pending !== pending ||
         pending.id !== deliveryId || w.reviewer?.id !== agentId || !this.reviewCanProceed(w, retry)) return { kind: "none" };
     if (read.kind === "waiting") {
-      if (retry && read.reason === "receipt-missing") return { kind: "retry", reason: "receipt-missing" };
-      // Transient recovery retains a failure already bound by its hook. The exact reader
-      // can still prove receipt presence after restart, even without that hook's outcome.
-      if (knownFailure && read.reason === "completion-unproven") return { kind: "retry", reason: "failed" };
+      if (read.reason === "turn-ambiguous" && currentAttempt?.ending && !currentAttempt.ending.confirmed && !ended)
+        delete currentAttempt.ending;
       return read;
     }
     const { receiptId, turnId, outcome, history } = read;
     if (!receiptId || !turnId || !history.key || history.maintenance ||
         (receiptId !== pending.id && (!history.request || sha(history.request) !== pending.deliveryHash)) || !history.messageIds.includes(receiptId) ||
         (history.messageTurns && history.messageTurns[receiptId] !== turnId) || (history.turnId && history.turnId !== turnId) ||
-        (ended && (ended.turnId !== turnId || ended.outcome !== outcome))) return { kind: "waiting", reason: "turn-ambiguous" };
+        (expected && (expected.turnId !== turnId || expected.outcome !== outcome))) return { kind: "waiting", reason: "turn-ambiguous" };
     if (outcome === "completed" && (!history.text.trim() || history.failed !== null)) return { kind: "waiting", reason: "history-incomplete" };
-    if (retry && outcome === "failed") return { kind: "retry", reason: "failed" };
+    if (retry && outcome === "failed") {
+      const latest = await (this.host.readLatest?.(agentId) ?? this.host.lastTurn(w, pending).then(row => row?.history)).catch(() => null);
+      if (latest?.turnId !== turnId || !latest.messageIds.includes(receiptId))
+        return { kind: "waiting", reason: "later-turn" };
+      f.reviewAttempt = { ...currentAttempt, deliveryId, ending: {
+        turnId, outcome, failure: currentAttempt?.ending?.failure ?? failure, confirmed: true, receiptId,
+      } };
+      return { kind: "retry", deliveryId, turnId, receiptId };
+    }
     const violation = history.evidence?.changed || history.evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "";
+    const observedFailure = failure ?? currentAttempt?.ending?.failure;
     const turn: Inbox = { key: history.key, agentId, text: history.text, turnId, compacted: history.compacted ?? false,
-      failed: outcome === "completed" ? null : history.failed ?? failure?.message ?? (outcome === "canceled" ? "응답 중단" : "응답 실패"),
-      failureCode: history.failureCode ?? failure?.code, failureObservedAt: failure?.observedAt,
+      failed: outcome === "completed" ? null : history.failed ?? observedFailure?.message ?? (outcome === "canceled" ? "응답 중단" : "응답 실패"),
+      failureCode: history.failureCode ?? observedFailure?.code, failureObservedAt: observedFailure?.observedAt,
       canceled: outcome === "canceled", reviewerViolation: violation, resumed: false, answers: true };
     await this.acceptReview(w, f, pending, turn, violation);
     return { kind: "handled" };
@@ -387,23 +421,43 @@ export class FollowUpReview {
   /** Lifecycle hooks carry outcome identity even when their timeline body is unavailable. */
   async reviewDeliveryEnded(w: Workflow, agentId: string, ended?: DeliveryQuery["ended"], failure?: ReviewFailure): Promise<boolean> {
     if (!this.host.readDeliveryTurn || !this.active(w) || w.reviewer?.id !== agentId) return false;
-    await this.recoverReview(w, false, ended, ended ? failure : undefined);
+    const request = this.currentReview(w);
+    if (!request || !this.reviewCanProceed(w) || !ended) return true;
+    const { pending, f } = request;
+    const attempt = f.reviewAttempt?.deliveryId === pending.id ? f.reviewAttempt : undefined;
+    if (pending.stage === "queued" && (attempt?.retryOf || pending.budgetCharged === false && !pending.deliveryHash)) return true;
+    if (attempt?.retryOf?.turnId === ended.turnId ||
+        (attempt?.ending?.turnId === ended.turnId && attempt.ending.outcome === ended.outcome)) return true;
+    const observed = await this.recoverReview(w, false, ended, failure);
+    if (observed.kind === "waiting") {
+      // The lifecycle identity is a query hint. It cannot by itself authorize consumption or a retry.
+      if (!attempt?.ending && observed.reason !== "turn-ambiguous")
+        f.reviewAttempt = { ...attempt, deliveryId: pending.id, ending: { ...ended, failure } };
+      this.host.deferReview?.(w, observed.reason);
+      await this.host.save();
+    }
     return true;
   }
 
   /** Stages a retry only after the host's due recovery check or the user's retry proved it safe. */
-  retryReviewDelivery(w: Workflow): boolean {
+  retryReviewDelivery(w: Workflow, evidence?: RetryProof): boolean {
     const review = this.currentReview(w);
     if (!review) return false;
-    const { pending } = review;
-    pending.budgetCharged ??= pending.stage !== "queued" || !!pending.counted;
-    pending.stage = "queued";
-    pending.retry = true;
-    pending.deliveryHash = undefined;
+    const { f, pending } = review;
+    const ending = f.reviewAttempt?.deliveryId === pending.id ? f.reviewAttempt.ending : undefined;
+    if (!evidence && ending?.outcome === "failed" && ending.confirmed)
+      evidence = { deliveryId: pending.id, turnId: ending.turnId, receiptId: ending.receiptId };
+    if (!evidence) return false;
+    if (pending.id !== evidence.deliveryId || pending.stage === "queued") return false;
+    f.pending = { ...pending, budgetCharged: pending.budgetCharged ?? true,
+      sourcePendingId: pending.sourcePendingId ?? pending.id, id: randomUUID(), stage: "queued", retry: true, deliveryHash: undefined };
+    f.reviewAttempt = { deliveryId: f.pending.id,
+      retryOf: { deliveryId: evidence.deliveryId, turnId: evidence.turnId, receiptId: evidence.receiptId } };
+    if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
     return true;
   }
 
-  private async acceptReview(w: Workflow, f: FollowUp, pending: FollowUpPending, turn: Inbox, violation: string) {
+  private async acceptReview(w: Workflow, f: StoredFollowUp, pending: FollowUpPending, turn: Inbox, violation: string) {
     const processed = w.processed.includes(turn.key);
     // Earlier versions could record a completed turn before accepting its verdict. The current
     // request and its proven result still take precedence while a verdict is missing.
@@ -414,10 +468,18 @@ export class FollowUpReview {
       this.settleSent(w, f);
       if (turn.failed !== null || turn.canceled) {
         f.error = turn.failed ?? "응답이 중단되었습니다.";
+        if (turn.turnId) {
+          const attempt = f.reviewAttempt?.deliveryId === pending.id ? f.reviewAttempt : undefined;
+          f.reviewAttempt = { ...attempt, deliveryId: pending.id, ending: {
+            turnId: turn.turnId, outcome: turn.canceled ? "canceled" : "failed", confirmed: true,
+            failure: turn.failed === null ? undefined : { message: turn.failed, code: turn.failureCode, observedAt: turn.failureObservedAt },
+          } };
+        }
         if (await this.host.failed(w, f, turn, "turn") !== "auto")
           this.wait(w, f, f.stage, turn.canceled ? "응답이 중단되었습니다." : `응답이 실패했습니다: ${turn.failed}`,
             "대화를 확인한 뒤 재시도하세요. 같은 전달을 다시 보냅니다.", "reviewer", true);
       } else {
+        delete f.reviewAttempt;
         this.clearRecovery(w, pending);
         if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
         f.reason = ""; f.action = "";
@@ -626,22 +688,19 @@ export class FollowUpReview {
           await this.deliver(w, f);
         return;
       }
+      if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기") &&
+          (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > (this.host.now?.() ?? Date.now()))) return;
       const queued = review.pending.stage === "queued" && !review.pending.deliveryHash;
-      if (reviewRetry && queued && review.pending.retry) { await this.deliver(w, f); return; }
+      const stagedRetry = queued && review.pending.retry && f.reviewAttempt?.deliveryId === review.pending.id && !!f.reviewAttempt.retryOf;
+      if (stagedRetry && (reviewRetry || !w.quotaPause?.followUp && !w.transientPause?.followUp)) { await this.deliver(w, f); return; }
       // A newly constructed request is marked unsent. Earlier queued records may instead
       // be a failed or interrupted attempt and must go through the receipt check.
       if (queued && review.pending.budgetCharged === false && !review.pending.retry && !review.pending.counted) {
         await this.deliver(w, f);
         return;
       }
-      const retryInterrupted = queued && review.pending.retry && !!(w.quotaPause?.followUp || w.transientPause?.followUp);
-      const result = await this.recoverReview(w, retryInterrupted);
-      if (result.kind === "retry" && queued) { await this.deliver(w, f); return; }
-      if (result.kind === "waiting" && result.reason !== "running") {
-        if (result.reason === "receipt-missing" && queued)
-          await this.deliver(w, f);
-        else this.host.deferReview?.(w, result.reason);
-      }
+      const result = await this.recoverReview(w);
+      if (result.kind === "waiting" && result.reason !== "running") this.host.deferReview?.(w, result.reason);
       return;
     }
     if (f.pending && f.pending.stage !== "sent") { await this.deliver(w, f); return; }
@@ -731,7 +790,7 @@ export class FollowUpReview {
           ? "검증 담당이 응답 중입니다. 같은 요청의 완료를 기다립니다."
           : "검증 요청의 응답을 확인하지 못했습니다. 대화의 전달 내역을 확인한 뒤 재시도하세요." };
       }
-      this.retryReviewDelivery(w);
+      if (!this.retryReviewDelivery(w, result)) return { ok: false, detail: "현재 검토 시도를 다시 확인하세요." };
     }
     this.clearRecovery(w, review ? review.pending : undefined);
     f.asked = { format: false, resubmit: false };

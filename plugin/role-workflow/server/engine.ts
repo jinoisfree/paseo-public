@@ -31,6 +31,7 @@ import {
   settingsSchema,
   projectDefaultsSchema,
   archiveEntrySchema,
+  recoveryDiagnosticsSchema,
   type Settings,
 } from "../shared/contracts";
 import { isFinished, type ArchiveInspection } from "./archive";
@@ -46,7 +47,7 @@ import {
   type TitleRole,
 } from "./protocol";
 import { executorDefaults, oppositeProvider } from "../shared/assignment";
-import { requestsFederation, requestsBrainstorm, normalizeModeLabel, modeLabels, workflowRequestedMode } from "../shared/mode-request";
+import { requestsWorkflowResume, requestsBrainstorm, normalizeModeLabel, modeLabels, workflowRequestedMode } from "../shared/mode-request";
 import { JsonStore } from "./store";
 import { ManagedPushRunner } from "./managed-push";
 import { managedPushSchema, type ManagedPush } from "../shared/managed-push";
@@ -76,7 +77,8 @@ import { WorktreeCleanup } from "./worktree-cleanup";
 import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
-import { Recovery, pendingCharged, recoveryCharged } from "./recovery";
+import { Recovery, pendingCharged, recoveryCharged, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
+import { storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
 import { ExecutorChoice } from "./executor-choice";
 import { ManagedPushes } from "./managed-pushes";
@@ -133,6 +135,7 @@ const inboxSchema = z.object({
   answers: z.boolean().default(false),
   evidence: z.custom<TurnEvidence>().optional(),
   artifactsCaptured: z.boolean().optional(),
+  reconciled: z.boolean().optional(),
 });
 type Inbox = z.infer<typeof inboxSchema>;
 type Role = "plan" | "execute" | "reviewer";
@@ -202,7 +205,7 @@ const workflowSchema = z.object({
   reviewSelection: reviewSelectionSchema.default(() => reviewSelectionSchema.parse({})),
   planReview: planReviewSchema.default(() => planReviewSchema.parse({})),
   /** The newest follow-up plan review (contract 9); its runtime lives beside the main file while it is active. */
-  followUp: followUpSchema.nullable().optional(),
+  followUp: storedFollowUpSchema.nullable().optional(),
   /** A contract 9 brainstorm's stored plans, kept verbatim; the screen that used them is gone. */
   designPlans: z.unknown().optional(),
   implementationReserved: z.boolean().default(false),
@@ -326,7 +329,14 @@ const workflowSchema = z.object({
     lastCheckedAt: z.number(),
     nextCheckAt: z.number(),
     reason: z.string(),
+    delivery: z.object({
+      eventKey: z.string(), deliveryId: z.string(), agentId: z.string(),
+      ending: z.object({ turnId: z.string(), outcome: z.enum(["completed", "failed", "canceled"]) }).optional(),
+      failure: z.object({ turnId: z.string(), receiptId: z.string(), quotaRetryAt: z.number().optional() }).optional(),
+      stopped: z.boolean().optional(), retryId: z.string().optional(),
+    }).optional(),
   }).nullable().optional(),
+  recoveryDiagnostics: recoveryDiagnosticsSchema.optional(),
   baseline: baselineSchema.nullable().default(null),
   repositoryBaselines: z
     .array(z.object({ cwd: z.string(), snapshot: baselineSchema.nullable() }))
@@ -444,10 +454,10 @@ const authoritySchema = z.object({
   runtime: z.object({
     status: z.enum(["active", "paused", "needs_input", "completed", "error"]), phase: z.enum(["plan", "execute", "review"]),
     pending: z.unknown(), inbox: z.unknown(), held: z.unknown(), asker: z.enum(["plan", "execute", "reviewer"]).nullable(),
-    quotaPause: z.unknown(), transientPause: z.unknown(), selectionPlan: z.string(), detail: z.string(), followUp: followUpSchema,
+    quotaPause: z.unknown(), transientPause: z.unknown(), selectionPlan: z.string(), detail: z.string(), followUp: storedFollowUpSchema,
   }).strict().optional(),
   /** The generation's final record: written in the save that ends it, so a rollback to an earlier build cannot lose it. */
-  ended: followUpSchema.optional(),
+  ended: storedFollowUpSchema.optional(),
 }).strict().refine(record => !!record.runtime === !!record.marker && !!record.runtime !== !!record.ended, "권위 파일은 진행 기록 또는 종료 기록 중 하나여야 합니다");
 type FollowUpAuthority = z.infer<typeof authoritySchema>;
 const authorityPredecessorSchema = z.object({ replacements: z.array(z.string()).max(2), record: authoritySchema }).strict();
@@ -754,6 +764,7 @@ export class WorkflowEngine {
     lastTurn: (w, pending) => this.lastTurn(w, pending as Pending),
     now: () => this.now(),
     deferReview: (w, reason) => this.deferFollowUpReview(w, reason),
+    readLatest: (agentId) => this.port.history(agentId),
     failed: (w, f, turn, kind) => this.followUpFailed(w, f, turn, kind),
     resend: (w, f) => this.followUpResend(w, f),
     scopeProblems: (w, d) => this.followUpScope(w, d),
@@ -849,6 +860,10 @@ export class WorkflowEngine {
   });
   private readonly recovery = new Recovery({
     port: () => this.port,
+    readOriginal: (query) => this.port.readDeliveryTurn?.(query) ?? Promise.resolve({ kind: "waiting", reason: "completion-unproven" }),
+    readLatest: (agentId) => this.port.history(agentId),
+    protectedDelivery: (w) => retiredParallel(w) || this.planReviewGate.followUpActive(w) ||
+      this.resultDeliveries.has(w.id) || w.status === "active" && !!this.pendingResultDelivery(w) && w.pending?.stage !== "queued",
     now: () => this.now(),
     settings: () => this.settings(),
     touch: (w, detail) => this.touch(w, detail),
@@ -858,6 +873,8 @@ export class WorkflowEngine {
     compacting: (agentId) => this.compacting.has(agentId),
   });
   private readonly managedChecking = new Set<string>();
+  private lastRecoveryTick = "";
+  private readonly recoveryRetryIds = new Set<string>();
   constructor(
     file: string,
     private readonly port: WorkflowPort,
@@ -917,7 +934,7 @@ export class WorkflowEngine {
       ...w, status: "needs_input", progress: "active", pending: null, inbox: null, held: null, asker: null,
       plan: memberSchema.parse({ id: guardId(w.id, "plan"), workspaceId: null, generation: 0,
         config: { provider: w.plan?.config.provider ?? "codex" }, usage: null }),
-      execute: null, reviewer: null, followUp: null, quotaPause: null, transientPause: null, recoveryCheck: null,
+      execute: null, reviewer: null, followUp: null, quotaPause: null, transientPause: null, recoveryCheck: null, recoveryDiagnostics: undefined,
       placement: null, implementationReserved: false, reservedPlacement: null, heldApproval: null, selectionPlan: "",
       selectionDraft: null, reviewPlan: null, planIssue: null, planConflict: null,
       startPin: null, pushReview: null, managedPush: null, managedRetry: null, pushRetry: null, pushAudit: null,
@@ -1018,8 +1035,13 @@ export class WorkflowEngine {
    */
   private async restoreFollowUps(db: Database) {
     for (const w of db.workflows) {
-      if (!capabilities(w).followUpReview || w.parentId || retiredParallel(w) || w.followUp) continue;
-      const sentinel = FOLLOW_UP_SENTINEL.exec(w.detail)?.[1];
+      if (!capabilities(w).followUpReview || w.parentId || retiredParallel(w)) continue;
+      // A prior reader with a strict schema can project a format wait and leave
+      // the authority file untouched. Its original marker must still agree.
+      const previousFormatWait = w.followUp?.stage === "stopped" && w.followUp.reason.startsWith("후속 검토 기록을 읽지 못했습니다(");
+      if (w.followUp && !previousFormatWait) continue;
+      const sentinel = FOLLOW_UP_SENTINEL.exec(w.detail)?.[1] ??
+        (previousFormatWait ? String(w.followUp!.generation) : undefined);
       let stop = "";
       let record: FollowUpAuthority | null = null;
       try {
@@ -1047,6 +1069,8 @@ export class WorkflowEngine {
         if (record.id !== w.id) stop = "후속 검토 기록의 작업 ID가 다릅니다.";
         else if (record.generation !== record.runtime.followUp.generation || record.hash !== (record.runtime.followUp.version?.hash ?? ""))
           stop = "후속 검토 기록의 세대 또는 버전 지문이 맞지 않습니다.";
+        else if (previousFormatWait && !record.runtime.followUp.reviewAttempt)
+          stop = "이전 버전이 저장한 중단 상태의 검토 시도를 확인하지 못했습니다.";
         else if (!this.sameFollowUpMarker(w, record))
           stop = "이전 버전이 실행되는 동안 작업이 진행되어 후속 검토 기록과 맞지 않습니다.";
       }
@@ -1987,6 +2011,7 @@ export class WorkflowEngine {
         reservedPlacement: w.reservedPlacement,
         reviewSelection: w.reviewSelection, planReview: w.planReview, reviewerAgentId: w.reviewer?.id ?? null,
         ...(w.contract >= 9 ? { followUp: followUpView(w.followUp) } : {}),
+        ...(w.recoveryDiagnostics ? { recoveryDiagnostics: structuredClone(w.recoveryDiagnostics) } : {}),
         heldPlan: !!w.selectionPlan && w.inbox?.key === w.selectionPlan,
         planConflict: w.planConflict,
         planIssue: w.planIssue ? { key: w.planIssue.response.key, reason: w.planIssue.reason } : null,
@@ -2248,6 +2273,7 @@ export class WorkflowEngine {
     failureCode?: string,
     turnId?: string,
     failureObservedAt = failed !== null && !canceled ? this.now() : undefined,
+    ending?: DeliveryQuery["ended"],
   ) {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(
@@ -2300,7 +2326,8 @@ export class WorkflowEngine {
         w.planReview.error = error; this.touch(w, error); this.seen(w, key);
         await this.save(); return;
       }
-      if (memberRole(w, agentId) !== "reviewer" && !foreignReview) await this.recordTurnEvidence(w, text, failed, evidence, agentId, key);
+      if (memberRole(w, agentId) !== "reviewer" && !foreignReview && !this.recovery.candidate(w))
+        await this.recordTurnEvidence(w, text, failed, evidence, agentId, key);
       await this.refreshConflicts();
       const sameDeferredFailure = failed !== null && turnId && w.inbox?.failureTurnId === turnId &&
         w.inbox.agentId === agentId;
@@ -2393,27 +2420,12 @@ export class WorkflowEngine {
       }
       if (await this.generalMode.finishGeneralChoice(w, agentId, text, goal, request, failed, key)) return;
       if (await this.transitionTurn(w, turn, request, messageIds)) return;
-      const chatResume = await this.chatResume(w, turn, request);
-      const role: Role = memberRole(w, agentId)!;
-      if (chatResume === "resumed" && !this.sideDecision(w, role, text)) {
-        this.seen(w, key);
-        // This turn may itself have ended the outstanding instruction. Settle it before
-        // keepMoving, so a later tick does not mistake its seen answer for a new stop.
-        await this.clearSettled(w);
+      if (await this.chatResume(w, turn, request, messageIds)) {
+        if (w.inbox?.key !== key && !w.processed.includes(key)) this.seen(w, key);
         await this.save();
-        await this.advance(w);
-      } else {
-        await this.admitTurn(
-          w,
-          turn,
-          request,
-          goal,
-          evidence,
-          chatResume === "blocked",
-          messageIds,
-        );
+      } else if (!(await this.admitRecoveryTurn(w, turn, request, messageIds, evidence, ending))) {
+        await this.admitTurn(w, turn, request, goal, evidence, messageIds);
       }
-      if (chatResume === "resumed") await this.keepMoving(w);
       if (capabilities(w).standalone && w.plan?.id === agentId) {
         this.noteStandaloneTurn(w, key, failed, canceled, compacted);
         await this.compaction.maintainStandalone(w);
@@ -2449,7 +2461,6 @@ export class WorkflowEngine {
     request: string,
     goal: string,
     evidence: TurnEvidence | undefined,
-    chatBlocked: boolean,
     messageIds?: readonly string[],
   ) {
     const { agentId, key, text, failed } = turn;
@@ -2492,7 +2503,7 @@ export class WorkflowEngine {
       this.seen(w, w.inbox.key);
       w.selectionPlan = "";
     }
-    const resumed = !chatBlocked && w.status === "needs_input";
+    const resumed = w.status === "needs_input";
     if (resumed) w.status = "active";
     // A failure pause ends when the user carries the failed instruction on to a decision.
     if (w.status === "paused" && w.pending?.retry && w.pending.stage === "queued" &&
@@ -2507,30 +2518,54 @@ export class WorkflowEngine {
     w: Workflow,
     turn: Inbox,
     request: string,
-  ): Promise<"resumed" | "blocked" | null> {
-    const said = userText(request);
-    if (
-      !automates(w) ||
-      !["paused", "error", "needs_input"].includes(w.status) ||
-      w.generalTransition ||
-      turn.failed !== null ||
-      turn.canceled ||
-      !requestsFederation(said)
-    )
-      return null;
-    try {
-      // The user's message also answers an open question; its finished turn decides what follows.
-      await this.checkResume(w, w.asker ? said : "");
-    } catch (error) {
-      this.touch(w, `채팅 재개 불가: ${error instanceof Error ? error.message : String(error)}`);
-      await this.save();
-      return "blocked";
+    messageIds?: readonly string[],
+  ): Promise<boolean> {
+    const mode = capabilities(w);
+    if (!(mode.automatic || mode.standalone) || w.status === "completed" ||
+        (!this.recovery.candidate(w) && !["paused", "error", "needs_input"].includes(w.status)) ||
+        turn.failed !== null || turn.canceled || !requestsWorkflowResume(userText(request))) return false;
+    const pending = w.pending, channel = w.followUp?.pending;
+    const ids = [pending?.id, pending?.sourcePendingId, channel?.id, channel?.sourcePendingId];
+    if (request.startsWith("작업 ID:") || request.startsWith("역할:") ||
+        request === pending?.prompt || request === channel?.prompt ||
+        messageIds?.some(id => ids.includes(id)) ||
+        [pending?.deliveryHash, channel?.deliveryHash].includes(createHash("sha256").update(request).digest("hex"))) return false;
+    // The public user_message timeline does not prove that its origin was a person.
+    // Text can request a due exact read, but cannot grant the permissions of the control screen.
+    if (this.recovery.candidate(w)?.member.id === turn.agentId) await this.reconcileDelivery(w, "request");
+    return true;
+  }
+
+  private async admitRecoveryTurn(w: Workflow, turn: Inbox, request: string, messageIds?: readonly string[],
+    evidence?: TurnEvidence, ending?: DeliveryQuery["ended"]) {
+    const item = this.recovery.candidate(w);
+    if (!item) return false;
+    if (turn.agentId !== item.member.id) {
+      // A planner can preserve a revised plan beside an uncertain executor delivery.
+      return !(w.plan?.id === turn.agentId && turn.failed === null && this.sideDecision(w, "plan", turn.text)?.status === "plan");
     }
-    await this.prepareResume(w, false);
-    w.asker = null;
-    this.touch(w, "채팅의 연합개발 요청으로 자동 작업을 재개합니다.");
-    await this.save();
-    return "resumed";
+    if (!turn.turnId || !ending || ending.turnId !== turn.turnId) return true;
+    const direct = messageIds?.includes(item.deliveryId);
+    const fingerprint = item.pending.id === item.deliveryId && item.pending.deliveryHash &&
+      createHash("sha256").update(request).digest("hex") === item.pending.deliveryHash;
+    if (!direct && !fingerprint) return true;
+    const receiptId = direct ? item.deliveryId : messageIds?.[0];
+    if (!receiptId) return true;
+    if (ending.outcome === "failed" && turn.failed !== null && !turn.canceled) {
+      if (w.inbox?.failureTurnId !== ending.turnId) {
+        w.inbox = { ...turn, failureTurnId: ending.turnId, answers: false };
+        await this.save();
+      }
+      return true;
+    }
+    if (ending.outcome !== "completed" || turn.failed !== null || turn.canceled || !turn.text.trim()) return true;
+    await this.applyRecovery(w, item, { kind: "recover", deliveryId: item.deliveryId, settled: {
+      kind: "settled", receiptId, turnId: turn.turnId, outcome: "completed",
+      history: { key: turn.key, text: turn.text, failed: null, messageIds: [...messageIds!], request, evidence,
+        turnId: turn.turnId, compacted: turn.compacted },
+    } });
+    await this.advance(w);
+    return true;
   }
   private async recordTurnEvidence(
     w: Workflow,
@@ -3721,6 +3756,15 @@ export class WorkflowEngine {
       return { ok: true as const, status: w.status, detail: w.detail };
     });
   }
+  requestRecovery(id: string, agentId: string) {
+    return this.serial(async () => {
+      const w = (await this.db()).workflows.find(row => row.id === id && row.plan?.id === agentId);
+      if (this.stopped || !w || retiredParallel(w)) return { ok: false, detail: "현재 계획 담당의 작업 문맥을 확인하지 못했습니다." };
+      if (!this.recovery.candidate(w)) return { ok: false, detail: "대조할 미결 일반 전달이 없습니다." };
+      await this.reconcileDelivery(w, "request");
+      return { ok: true, detail: w.detail };
+    });
+  }
   private async pause(w: Workflow) {
     this.recovery.stopQuota(w);
     if (capabilities(w).standalone) {
@@ -3895,7 +3939,8 @@ export class WorkflowEngine {
   tick() {
     return this.serial(async () => {
       if (this.stopped) return;
-      if (!this.cleanupChecked) {
+      const restart = !this.cleanupChecked;
+      if (restart) {
         await this.db();
         this.cleanupChecked = true;
         await this.archives.cleanupArchived();
@@ -3920,8 +3965,15 @@ export class WorkflowEngine {
       await this.archives.checkArchives().catch((error) =>
         console.error("role-workflow: archive check failed; will retry:", error),
       );
-      for (const w of (await this.db()).workflows) {
-        const ready = await this.tidyWorkflow(w).catch((error) => {
+      const workflows = (await this.db()).workflows;
+      const due = workflows.flatMap(w => {
+        const at = this.recovery.due(w);
+        return at !== null && at <= this.now() ? [{ id: w.id, at }] : [];
+      }).sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
+      const chosen = due.find(item => item.at === due[0].at && item.id > this.lastRecoveryTick) ?? due[0];
+      if (chosen) this.lastRecoveryTick = chosen.id;
+      for (const w of workflows) {
+        const ready = await this.tidyWorkflow(w, chosen?.id === w.id ? restart ? "restart" : "tick" : undefined).catch((error) => {
           console.error(`role-workflow: #${w.number} housekeeping failed; will retry:`, error);
           return false;
         });
@@ -3945,7 +3997,7 @@ export class WorkflowEngine {
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
   }
   /** Retries and mode transitions; true when the federated flow may take its next step. */
-  private async tidyWorkflow(w: Workflow) {
+  private async tidyWorkflow(w: Workflow, reconcile?: "tick" | "restart") {
     if (retiredParallel(w)) return false;
     // A reservation survives a restart: once its plan may go, it starts here exactly once (approveExecutor records the hold).
     if (w.implementationReserved && w.heldApproval && w.approvedHold !== w.heldApproval.id && this.firstPlan(w))
@@ -3959,8 +4011,24 @@ export class WorkflowEngine {
       if (w.generalState.transfer?.stage === "queued") await this.generalMode.applyGeneralChoice(w);
       await this.generalMode.deliverGeneral(w);
     }
+    const recoveryItem = this.recovery.candidate(w);
+    const reserved = !!(w.quotaPause || w.transientPause);
+    if (recoveryItem && reserved) {
+      await this.recovery.reconcile(w, "tick");
+    }
     await this.recovery.retryQuota(w);
     await this.recovery.retryTransient(w);
+    if (recoveryItem && reserved && !w.quotaPause && !w.transientPause) {
+      const retained = !!this.recovery.candidate(w);
+      this.recovery.observe(w, recoveryItem.eventKey, "delivery-recovery", "wait",
+        "reservation-released", { closed: !retained });
+    }
+    const current = this.recovery.candidate(w);
+    if (current && !w.quotaPause && !w.transientPause) {
+      if (reconcile && !reserved) await this.reconcileDelivery(w, reconcile);
+      else if (!w.recoveryDiagnostics?.current) this.recovery.observe(w, current.eventKey, "delivery-recovery", "wait", "lookup-scheduled");
+      if (this.recovery.candidate(w)) return false;
+    }
     const followUpStage = w.followUp?.stage;
     if (w.status === "needs_input" && !w.asker && !w.held && !w.heldApproval && !w.pushApprovalPending &&
         (!w.recoveryCheck || w.recoveryCheck.nextCheckAt <= this.now()) && (followUpStage === "saved" || followUpStage === "reviewing")) {
@@ -3970,6 +4038,85 @@ export class WorkflowEngine {
     }
     return w.status === "active" && (automates(w) || (capabilities(w).standalone && !!(w.pending || w.inbox)));
   }
+
+  private async reconcileDelivery(w: Workflow, trigger: RecoveryTrigger) {
+    const item = this.recovery.candidate(w);
+    if (!item) return;
+    const outcome = await this.recovery.reconcile(w, trigger);
+    if (outcome.kind === "decision" || outcome.kind === "wait") {
+      if (w.quotaPause || w.transientPause || outcome.kind === "wait" && !w.recoveryCheck?.delivery) return;
+      const next = outcome.kind === "wait" && outcome.nextCheckAt !== null
+        ? ` · 다음 확인 ${new Date(outcome.nextCheckAt).toISOString()}` : " · 담당 대화의 전달 내역을 확인하세요.";
+      const detail = `일반 전달 원본 확인 대기 (${outcome.reason})${next}`;
+      if (w.detail !== detail) this.touch(w, detail);
+      await this.save();
+      return;
+    }
+    await this.applyRecovery(w, item, outcome);
+  }
+
+  private async applyRecovery(w: Workflow, item: NonNullable<ReturnType<Recovery["candidate"]>>,
+    outcome: Extract<RecoveryDecision, { kind: "recover" | "retry" }>) {
+    const current = this.recovery.candidate(w);
+    if (current?.pending !== item.pending || current.member !== item.member || current.deliveryId !== outcome.deliveryId ||
+        w.quotaPause || w.transientPause) return;
+    const before = structuredClone(w);
+    if (outcome.kind === "recover") {
+      const { history, turnId } = outcome.settled;
+      if (w.processed.includes(history.key)) return;
+      // The original inbox is durable before consuming it through the normal transition.
+      w.pending = { ...current.pending, id: outcome.deliveryId, stage: "sent" };
+      w.inbox = { agentId: current.member.id, key: history.key, text: history.text, failed: null,
+        turnId, compacted: history.compacted ?? false, canceled: false, answers: true, resumed: false,
+        reconciled: true, evidence: history.evidence,
+        reviewerViolation: history.evidence?.changed || history.evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "" };
+      this.recovery.observe(w, item.eventKey, "delivery-recovery", "recover", "original-received",
+        { receivedAt: this.now(), closed: true });
+      this.touch(w, "원본 지시의 완료 응답을 확인했습니다.");
+    } else {
+      const check = w.recoveryCheck?.delivery;
+      if (!check?.failure) return;
+      const next = { ...current.pending, id: check.retryId ?? randomUUID(), stage: "queued" as const,
+        sourcePendingId: current.pending.sourcePendingId ?? outcome.deliveryId, retry: true,
+        budgetCharged: pendingCharged(current.pending), deliveryHash: undefined };
+      w.pending = next;
+      if (w.inbox?.failureTurnId) w.inbox = null;
+      check.retryId = next.id;
+      // A queued attempt is persisted in error, including its ID, before it can be sent.
+      // An older engine observes an inert queue; a new engine can revalidate and use the same ID.
+      w.status = "error";
+      this.touch(w, "원본 지시의 실패와 최신 턴을 확인해 재시도를 예약했습니다.");
+      try { await this.save(); }
+      catch (error) { Object.assign(w, before); throw error; }
+      try {
+        w.status = "active";
+        this.recoveryRetryIds.add(next.id);
+        await this.deliver(w);
+      } finally {
+        this.recoveryRetryIds.delete(next.id);
+        if (w.pending?.stage === "sent") {
+          w.recoveryCheck = null;
+          this.recovery.observe(w, item.eventKey, "delivery-recovery", "retry", "failed-turn-confirmed", { closed: true });
+        } else {
+          w.status = "error";
+          if (w.pending?.stage === "sending") {
+            // The daemon may have accepted this new ID. Its receipt is the only one to query from now on.
+            w.recoveryCheck = null;
+          }
+        }
+        await this.save();
+      }
+      return;
+    }
+    w.status = "active";
+    w.recoveryCheck = null;
+    try {
+      await this.save();
+    } catch (error) {
+      Object.assign(w, before);
+      throw error;
+    }
+  }
   private deferFollowUpReview(w: Workflow, reason: string) {
     if (reason === "running") return;
     if (w.recoveryCheck && w.recoveryCheck.nextCheckAt > this.now()) return;
@@ -3977,6 +4124,8 @@ export class WorkflowEngine {
     if ((w.recoveryCheck?.attempts ?? 0) >= 4) {
       w.status = "needs_input";
       w.asker = "reviewer";
+      if (w.recoveryCheck && w.recoveryCheck.attempts < 5)
+        w.recoveryCheck = { ...w.recoveryCheck, attempts: 5, lastCheckedAt: this.now(), reason: detail };
       this.touch(w, `${detail}. 대화의 전달 내역을 확인한 뒤 후속 검토 재시도를 사용하세요.`);
       return;
     }
@@ -3984,6 +4133,10 @@ export class WorkflowEngine {
   }
   private async followUpBeforeRetry(w: Workflow) {
     const protectedReview = this.port.readDeliveryTurn && w.followUp?.pending?.purpose === "review";
+    const pending = w.followUp?.pending, attempt = w.followUp?.reviewAttempt;
+    if (protectedReview && pending?.stage === "queued" && attempt?.deliveryId === pending.id && attempt.retryOf) return true;
+    if (protectedReview && w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기") &&
+        (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > this.now())) return false;
     const observed = await this.planReviewGate.followUpRecoverReview(w, true);
     if (observed.kind === "handled") await this.planReviewGate.followUpStep(w);
     if (observed.kind === "retry") this.planReviewGate.followUpRetryReviewDelivery(w);
@@ -4113,7 +4266,7 @@ export class WorkflowEngine {
     await this.save();
   }
   private pendingResultDelivery(w: Workflow) {
-    return this.port.readDeliveryTurn && w.mode === "federated" && w.plan && w.execute && w.pending?.role === "execute" && w.pending.phase === "execute"
+    return !w.inbox?.reconciled && this.port.readDeliveryTurn && w.mode === "federated" && w.plan && w.execute && w.pending?.role === "execute" && w.pending.phase === "execute"
       ? w.pending : null;
   }
   private startResultDelivery(w: Workflow, pending: Pending) {
@@ -4616,6 +4769,7 @@ export class WorkflowEngine {
 
   private async advance(w: Workflow) {
     if (this.stopped || w.status !== "active" || w.generalTransition || retiredParallel(w)) return;
+    if (this.recovery.candidate(w) && !w.quotaPause && !w.transientPause) return;
     const reviewingKey = w.planConflict?.stage === "review" ? w.planConflict.key : undefined;
     try {
       const forwarding = this.resultDeliveries.get(w.id);
@@ -4779,8 +4933,9 @@ export class WorkflowEngine {
       return;
     }
     const recovery = w.quotaPause ?? w.transientPause;
-    const retryingFailure = !!pending.retry && recovery?.role === pending.role &&
-      recovery.sourcePendingId === (pending.sourcePendingId ?? null);
+    const reviewRetry = channel && w.followUp?.reviewAttempt?.deliveryId === pending.id ? w.followUp.reviewAttempt.retryOf : undefined;
+    const retryingFailure = !!pending.retry && (!!reviewRetry || this.recoveryRetryIds.has(pending.id) ||
+      recovery?.role === pending.role && recovery.sourcePendingId === (pending.sourcePendingId ?? null));
     if (!this.receptive(snapshot, retryingFailure)) return;
     const standalone = capabilities(w).standalone;
     const quotaRetry = retryingFailure ? w.quotaPause : null;
@@ -4821,11 +4976,19 @@ export class WorkflowEngine {
       }
       if (!this.receptive(latest, true)) return;
     }
+    if (reviewRetry) {
+      const latest = await this.port.history(member.id).catch(() => null);
+      if (latest?.turnId !== reviewRetry.turnId || !latest.messageIds.includes(reviewRetry.receiptId ?? reviewRetry.deliveryId)) {
+        this.deferFollowUpReview(w, "later-turn");
+        return;
+      }
+    }
     pending.rememberedThrough = w.memorySequence;
     if (!standalone && !pendingCharged(pending)) w.turns++;
     pending.budgetCharged = !standalone;
     pending.sourcePendingId ??= pending.id;
     pending.stage = "sending";
+    this.recoveryRetryIds.delete(pending.id);
     const parallelEvidence = pending.role === "execute" ? w.subagents?.evidence : undefined;
     if (parallelEvidence && parallelEvidence.baseline === undefined)
       parallelEvidence.baseline = await this.probe?.captureSubagentBaseline?.(workFolder(w)).catch(() => null) ?? null;
@@ -5211,6 +5374,10 @@ export class WorkflowEngine {
     const inbox = w.inbox!;
     const role = memberRole(w, inbox.agentId);
     if (!role) { w.inbox = null; return; }
+    if (inbox.reconciled && !inbox.artifactsCaptured) {
+      await this.recordTurnEvidence(w, inbox.text, inbox.failed, inbox.evidence, inbox.agentId, inbox.key);
+      inbox.artifactsCaptured = true;
+    }
     if (role === "execute" && this.port.readDeliveryTurn) {
       const delivery = this.resultDeliveries.get(w.id);
       if (delivery?.phase === "captured" && delivery.turnKey === inbox.key) {
@@ -5221,7 +5388,7 @@ export class WorkflowEngine {
           inbox.artifactsCaptured = true;
           await this.recordTurnEvidence(w, inbox.text, inbox.failed, evidence, inbox.agentId, inbox.key);
         }
-      } else if (this.pendingResultDelivery(w)) return;
+      } else if (!inbox.reconciled && this.pendingResultDelivery(w)) return;
     }
     if (inbox.failureTurnId !== undefined) {
       const pending = w.pending;

@@ -13,7 +13,7 @@ const block = payload => `<paseo-workflow>${JSON.stringify({ summary: payload.st
  * the fake model really received. The three rollback cases swap the plugin to the previous build
  * while one follow-up request is held in flight, then bring the new build back and release it.
  */
-export async function followUpReview({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases, restart, timeline, paseo, publicConfig, env, detached }) {
+export async function followUpReview({ root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath, cases, restart, timeline, send, paseo, publicConfig, env, detached }) {
   const rows = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
   const stateFile = join(home, "role-workflow", "state.json");
   const main = () => JSON.parse(readFileSync(stateFile, "utf8")).workflows;
@@ -161,6 +161,141 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       await new Promise(done => setTimeout(done, ms));
       assert(rows().length === before, `${label}: model traffic during a quiet period`);
     };
+
+    if (cases.includes("review-attempt")) {
+      const instruction = "검토 전송 시도 식별 시험 지시";
+      const plannerHold = { text: "후속 검토 저장 경계 시험 대기", file: join(root, "release-planner-checkpoint"), reply: block({ status: "note" }) };
+      const firstGate = join(root, "release-first-review-attempt");
+      const retryGate = join(root, "release-second-review-attempt");
+      const ctx = await begin("review-attempt", null, { ...standard,
+        followUpAttempt: { marker: instruction, firstGate, retryGate, plannerHold },
+        plan: [standard.plan[0], standard.plan[1], submission(instruction), block({ status: "note" }), block({ status: "input", next: "끝" })],
+        reviewer: [verdictBlock("APPROVED"), verdictBlock("APPROVED")] });
+      const authority = join(home, "role-workflow", "follow-up", `${ctx.flow.id}.json`);
+      const readAuthority = () => JSON.parse(readFileSync(authority, "utf8"));
+      const reviewer = ctx.flow.reviewer.id;
+      const attempts = () => sentToReviewer(ctx.from, instruction);
+      const callsFor = id => attempts().filter(row => row.reviewAttempt?.wireId === id);
+      const forwards = () => requests(ctx.from, "plan", "후속 계획 검증 결과를");
+      const receipts = async (agent, instruction) => (await timeline(agent)).entries.filter(({ item }) =>
+        item.type === "user_message" && item.text.includes(instruction));
+      const reviewReceipt = async (id) => {
+        const matches = (await receipts(reviewer, instruction)).filter(({ item }) => item.clientMessageId === id || item.messageId === id);
+        return matches.length === 1 && matches[0].turnId && matches[0];
+      };
+
+      const first = await waitFor("first wire attempt sent to the reviewer", () => {
+        const record = readAuthority();
+        return record.runtime?.followUp.pending?.stage === "sent" && attempts().length === 1 && record;
+      }, 120000);
+      const { generation, round, version, pending } = first.runtime.followUp;
+      const firstCall = attempts()[0];
+      const firstReceipt = await waitFor("first exact reviewer receipt", () => reviewReceipt(pending.id));
+      assert(generation === 1 && round === 1 && pending.sourcePendingId === pending.id && pending.hash === version.hash,
+        "the first attempt did not establish one review generation, round, and logical delivery");
+      assert(firstCall.reviewAttempt?.wireId === pending.id && firstCall.reviewAttempt.reply === "http-400", "the provider request did not carry the original wire ID");
+      const running = await act(ctx.flow.id, "retry");
+      assert(!running.ok && attempts().length === 1 && !forwards().length, "an in-flight first review authorized another delivery");
+      writeFileSync(firstGate, "fail the first provider request");
+
+      const failed = await waitFor("real failed reviewer turn with persisted retry reservation", () => {
+        const record = readAuthority();
+        const { followUp, transientPause } = record.runtime ?? {};
+        return followUp?.reviewAttempt?.ending?.outcome === "failed" && transientPause?.followUp && record;
+      }, 60000);
+      const reservation = failed.runtime.transientPause;
+      const failure = failed.runtime.followUp.reviewAttempt;
+      const failedPage = await timeline(reviewer);
+      assert(failedPage.agent?.status === "error" && !failedPage.agent.activeTurn, "the provider error did not end the actual review turn");
+      assert(failure.deliveryId === pending.id && failure.ending.turnId === firstReceipt.turnId && reservation.sourcePendingId === pending.id &&
+        reservation.role === "reviewer" && reservation.kind === "turn" && reservation.attempts === 0 && reservation.nextCheckAt > Date.now(),
+        "the failing receipt, ended turn, and policy reservation were not bound to the same original attempt");
+      assert(!forwards().length && !sentToExecutor(ctx.from, instruction).length, "the failed attempt forwarded an original result");
+      const firstModelCalls = callsFor(pending.id);
+      assert(firstModelCalls.length > 0 && attempts().length === firstModelCalls.length &&
+        firstModelCalls.every(row => row.reviewAttempt.reply === "http-400"), "the failed turn produced unexpected model requests");
+
+      // Send the original request and SDK message ID again before the policy timer is due.
+      // The SDK may retry HTTP within the original turn; it must add no calls or receipt on replay.
+      await send(reviewer, firstReceipt.item.text, pending.id);
+      await quietFor(3500, ctx.from, "same-ID SDK replay before policy retry");
+      assert(attempts().length === firstModelCalls.length && (await receipts(reviewer, instruction)).length === 1 &&
+        readAuthority().runtime?.followUp.pending?.id === pending.id, "a same-ID replay created another receipt, model call, or pending delivery");
+
+      const second = await waitFor("policy sends one new wire attempt", () => {
+        const record = readAuthority();
+        const follow = record.runtime?.followUp;
+        return follow?.pending?.stage === "sent" && follow.pending.id !== pending.id && callsFor(follow.pending.id).length && record;
+      }, 105000);
+      const replacement = second.runtime.followUp;
+      const [secondCall] = callsFor(replacement.pending.id);
+      const secondReceipt = await waitFor("second exact reviewer receipt", () => reviewReceipt(replacement.pending.id));
+      const expectedModelCalls = firstModelCalls.length + 1;
+      assert(secondCall.reviewAttempt.reply === "verdict" && Date.parse(secondCall.at) >= reservation.nextCheckAt &&
+        callsFor(pending.id).length === firstModelCalls.length && attempts().length === expectedModelCalls,
+        "the model did not get exactly one replacement at or after the saved policy time");
+      assert(secondReceipt.turnId !== firstReceipt.turnId && replacement.reviewAttempt?.deliveryId === replacement.pending.id &&
+        replacement.reviewAttempt.retryOf?.deliveryId === pending.id && replacement.reviewAttempt.retryOf.turnId === firstReceipt.turnId,
+        "the persisted retry and its exact receipt did not identify a new provider turn");
+      assert(replacement.generation === generation && replacement.round === round && replacement.version.hash === version.hash &&
+        replacement.pending.sourcePendingId === pending.id && replacement.pending.prompt === pending.prompt &&
+        second.marker.turns === first.marker.turns, "retry changed the logical review, instruction, or turn budget");
+      for (let replay = 0; replay < 2; replay++) {
+        const duplicate = await act(ctx.flow.id, "retry");
+        assert(!duplicate.ok, "a duplicate retry was accepted during the replacement turn");
+      }
+      await quietFor(3500, ctx.from, "replacement still in flight");
+      assert(attempts().length === expectedModelCalls && !forwards().length, "an unfinished replacement started another attempt or forwarded a verdict");
+
+      // Keep the planner's real conversation busy so the hook observes and saves the
+      // completed review before any original verdict can reach the planner. The daemon
+      // is then stopped with a queued result and restarted with the same durable record.
+      await send(ctx.planner, plannerHold.text, "follow-up-planner-checkpoint");
+      await waitFor("planner holds its checkpoint turn", async () => requests(ctx.from, "plan", plannerHold.text).length === 1 &&
+        (await timeline(ctx.planner)).agent?.activeTurn, 60000);
+      writeFileSync(retryGate, "complete the replacement provider turn");
+      const stored = await waitFor("original verdict persisted before planner dispatch", () => {
+        const record = readAuthority();
+        const follow = record.runtime?.followUp;
+        return follow?.pending?.role === "plan" && follow.pending.purpose === "record" && follow.pending.stage === "queued" && record;
+      }, 60000);
+      const verdict = stored.runtime.followUp.verdict;
+      const verdictText = JSON.stringify(verdict);
+      const plannerPending = stored.runtime.followUp.pending;
+      const successPage = await timeline(reviewer);
+      const successReply = successPage.entries.findLast(({ turnId, item }) => turnId === secondReceipt.turnId && item.type === "assistant_message");
+      assert(!successPage.agent?.activeTurn && verdict?.verdict === "APPROVED" && verdict.planHash === version.hash &&
+        successReply?.item.text.includes(`"planHash":"${version.hash}","verdict":"APPROVED"`) &&
+        plannerPending.prompt.includes(verdictText) && !forwards().length,
+        "the restart checkpoint did not contain the original successful review and its unconsumed planner delivery");
+      const checkpointDigest = sha(authority);
+      await restart(undefined, () => {
+        assert(sha(authority) === checkpointDigest && !forwards().length, "the original verdict was delivered or replaced during shutdown");
+        writeFileSync(plannerHold.file, "allow the restored planner to receive the stored verdict");
+      });
+      const delivered = await waitFor("the exact saved verdict resumes after restart", async () => {
+        const current = await view(ctx.flow.id);
+        return current?.stage === "delivered" && current;
+      }, 120000);
+      await waitFor("the reviewed plan reaches the executor", () => sentToExecutor(ctx.from, instruction).length === 1, 60000);
+      await waitFor("the recovered workflow finishes its result turn", async () => (await status(ctx.flow.id))?.status === "needs_input", 60000);
+      await quietFor(5000, ctx.from, "after the stored verdict was consumed");
+      const plannerReceipts = await receipts(ctx.planner, "후속 계획 검증 결과를");
+      assert(forwards().length === 1 && forwards()[0].request.includes(verdictText) && plannerReceipts.length === 1 &&
+        plannerReceipts[0].item.text.includes(verdictText) && plannerReceipts[0].item.text.endsWith(`\n전달 ID: ${plannerPending.id}`),
+        "the original planner did not receive exactly one copy of the saved original verdict");
+      const reviewerReceipts = await receipts(reviewer, instruction);
+      assert(reviewerReceipts.length === 2 && attempts().length === expectedModelCalls && sentToExecutor(ctx.from, instruction).length === 1 &&
+        delivered.generation === generation && delivered.round === round && delivered.hash === version.hash &&
+        JSON.stringify(readAuthority().ended?.verdict) === verdictText, "recovery repeated execution or changed the original review");
+      evidence.reviewAttempt = { generation, round, hash: version.hash, logicalDeliveryId: pending.id,
+        attempts: [{ wireId: pending.id, turnId: firstReceipt.turnId, outcome: "failed", modelCalls: firstModelCalls.length },
+          { wireId: replacement.pending.id, turnId: secondReceipt.turnId, outcome: "completed", modelCalls: 1 }],
+        sdkReplay: { additionalReceipts: 0, additionalModelCalls: 0 }, policy: { notBefore: reservation.nextCheckAt, sentAt: secondCall.at },
+        checkpoint: { digest: checkpointDigest, plannerDeliveryId: plannerPending.id, plannerReceiptsBeforeRestart: 0 },
+        receipts: { reviewer: reviewerReceipts.length, planner: plannerReceipts.length, executor: 1 } };
+      console.log(`follow-up attempts ${JSON.stringify(evidence.reviewAttempt)}`);
+    }
 
     if (cases.includes("receipt-recovery")) {
       const instruction = "수신 복구 시험 지시";

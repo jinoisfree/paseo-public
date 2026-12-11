@@ -2656,7 +2656,7 @@ test("a steered turn whose event lost the delivery answers it when the delivery 
   assert.equal((await stored(g)).pending.id, sent);
 });
 
-test("a failed instruction the user carried on in its conversation is answered, not resent", async (t) => {
+test("a chat resume without a receipt leaves the failed instruction reservation in place", async (t) => {
   const f = await fixture(t);
   await f.finish("planner", "p1", "plan");
   const executor = f.created[0].member.id;
@@ -2667,10 +2667,10 @@ test("a failed instruction the user carried on in its conversation is answered, 
   assert.equal(w.status, "paused");
   assert.equal(w.pending.retry, true);
   await f.engine.ended(executor, "own", decision("result"), null, "", false, "이어서진행해", false, ["own"]);
-  assert.deepEqual(f.sent.map((m) => m.id), [executor, "planner"], "the review follows, the instruction is not resent");
+  assert.deepEqual(f.sent.map(m => m.id), [executor]);
   w = await stored(f);
-  assert.equal(w.phase, "review");
-  assert.equal(w.transientPause, null);
+  assert.equal(w.phase, "execute");
+  assert.ok(w.transientPause);
 
   // Chat that decides nothing leaves the resend waiting.
   const g = await fixture(t);
@@ -3050,140 +3050,46 @@ for (const limit of ["cycles", "turns"]) {
   });
 }
 
-test("chat federation resume consumes a paused planner's valid plan once", async (t) => {
-  const f = await fixture(t, undefined, "federated");
-  await f.engine.control(f.id, "pause");
-  await f.engine.ended(
-    "planner",
-    "chat-plan",
-    decision("plan", "새 실행 지시"),
-    null,
-    "",
-    false,
-    "연합개발 재개해줘",
-  );
-  assert.equal((await f.view()).status, "active");
-  assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].id, f.created[0].member.id);
-  assert.match(f.sent[0].prompt, /이번 지시:\n새 실행 지시$/);
-  await f.engine.ended(
-    "planner",
-    "chat-plan",
-    decision("plan"),
-    null,
-    "",
-    false,
-    "연합개발 재개해줘",
-  );
-  await f.engine.tick();
-  assert.equal(f.sent.length, 1);
-});
-
-test("chat federation resume accepts a reference to previously stopped work", async (t) => {
-  const f = await fixture(t, undefined, "federated");
-  await f.engine.control(f.id, "pause");
-  await f.engine.ended(
-    "planner",
-    "previously-stopped-chat",
-    decision("plan", "재개한 실행 지시"),
-    null,
-    "",
-    false,
-    "중지된 연합개발 다시 해줘",
-  );
-  assert.equal((await f.view()).status, "active");
-  assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].id, f.created[0].member.id);
-  assert.match(f.sent[0].prompt, /이번 지시:\n재개한 실행 지시$/);
-});
-
-for (const text of [
-  "재개했습니다.",
-  "<paseo-workflow>{broken}</paseo-workflow>",
-  decision("result"),
+for (const [request, response] of [
+  ["연합개발 재개해줘", decision("plan", "새 실행 지시")],
+  ["중지된 연합개발 다시 해줘", decision("plan")],
+  ["연합개발 계속", "재개했습니다."],
+  ["연합개발 계속", "<paseo-workflow>{broken}</paseo-workflow>"],
+  ["연합개발 계속", decision("result")],
 ]) {
-  test(`chat federation resume continues without a valid planner block: ${text}`, async (t) => {
+  test(`a chat resume cannot release an explicit pause: ${request}, ${response}`, async t => {
     const f = await fixture(t, undefined, "federated");
     await f.engine.control(f.id, "pause");
-    await f.engine.ended("planner", "chat-no-block", text, null, "", false, "연합개발 계속");
-    assert.equal((await f.view()).status, "active");
-    assert.equal(f.sent.length, 1);
-    assert.equal(f.sent[0].id, "planner");
-    assert.match(f.sent[0].prompt, /이번 지시:\n중단된 지점부터 이어서/);
-    assert.ok((await stored(f)).processed.includes("chat-no-block"));
+    for (let attempt = 0; attempt < 2; attempt++)
+      await f.engine.ended("planner", "chat-resume", response, null, "", false, request);
     await f.engine.tick();
-    assert.equal(f.sent.length, 1);
+    assert.equal((await f.view()).status, "paused");
+    assert.equal(f.sent.length, 0);
+    assert.equal((await stored(f)).inbox, null);
   });
 }
 
-test("chat federation resume settles an instruction ended by a blockless executor turn", async (t) => {
-  const f = await fixture(t);
-  await f.finish("planner", "p1", "plan");
-  const executor = f.created[0].member.id;
-  const pending = (await stored(f)).pending;
-  await f.engine.control(f.id, "pause");
-  f.agents.get(executor).status = "idle";
-  f.histories.set(executor, {
-    text: "계속합니다",
-    key: "blockless-executor",
-    messageIds: [pending.id],
-    failed: null,
-  });
-  await f.engine.ended(
-    executor,
-    "blockless-executor",
-    "계속합니다",
-    null,
-    "",
-    false,
-    "연합개발 계속",
-    false,
-    [pending.id],
-  );
-  assert.equal((await f.view()).status, "active");
-  assert.equal(f.sent.length, 2);
-  assert.equal(f.sent.at(-1).id, executor);
-  assert.match(f.sent.at(-1).prompt, /중단된 지점부터 이어서/);
-  assert.notEqual((await stored(f)).pending.id, pending.id);
-  await f.engine.tick();
-  assert.equal((await f.view()).status, "active");
-  assert.equal(f.sent.length, 2);
-});
-
-for (const status of ["error", "needs_input"]) {
+for (const originalStatus of ["error", "needs_input"]) {
   for (const block of [false, true]) {
-    test(`chat federation resume recovers ${status} with block=${block}`, async (t) => {
+    test(`chat resume preserves ${originalStatus} without original delivery evidence, block=${block}`, async t => {
       const f = await fixture(t, undefined, "federated");
-      if (status === "error") {
+      if (originalStatus === "error") {
         const create = f.port.create;
-        f.port.create = async () => {
-          throw Error("creation failed");
-        };
-        await f.finish("planner", "p1", "plan");
+        f.port.create = async () => { throw Error("creation failed"); };
+        await f.finish("planner", "first-plan", "plan");
         f.port.create = create;
       } else {
-        await f.finish("planner", "p1", "plan");
+        await f.finish("planner", "first-plan", "plan");
         const executor = f.created[0].member.id;
         f.agents.get(executor).status = "idle";
         await f.engine.ended(executor, "stopped", "", "interrupted", "", false, "", true);
       }
-      assert.equal((await f.view()).status, status);
-      const before = f.sent.length;
-      await f.engine.ended(
-        "planner",
-        "chat-recovery",
-        block ? decision("plan", "복구한 지시") : "계속합니다",
-        null,
-        "",
-        false,
-        "연합개발로 다시 진행해",
-      );
-      assert.equal((await f.view()).status, "active");
-      assert.equal(f.sent.length, before + 1);
-      assert.equal(f.sent.at(-1).id, f.created[0].member.id);
-      if (block) assert.match(f.sent.at(-1).prompt, /복구한 지시$/);
+      const sent = f.sent.length;
+      await f.engine.ended("planner", "chat-recovery", block ? decision("plan") : "계속합니다", null, "", false,
+        "연합개발로 다시 진행해");
       await f.engine.tick();
-      assert.equal(f.sent.length, before + 1);
+      assert.equal((await f.view()).status, originalStatus);
+      assert.equal(f.sent.length, sent);
     });
   }
 }
@@ -3232,90 +3138,42 @@ for (const role of ["plan", "execute"]) {
     const before = f.sent.length;
     await f.engine.ended("planner", "archived-chat", "계속합니다", null, "", false, "연합개발");
     assert.equal((await f.view()).status, "paused");
-    assert.match((await f.view()).detail, /채팅 재개 불가:.*보관/);
     assert.equal(f.sent.length, before);
   });
 }
 
-test("chat federation resume treats a planner's reply as the decision after an open question", async (t) => {
+test("unproven chat does not respond to an official decision or release a parked instruction", async t => {
   const f = await fixture(t);
   occupyNewExecutor(f);
   await f.finish("planner", "p1", "plan");
   await userTurn(f, "planner", "question", decision("input", "그대로 진행할까요?"));
   const executor = f.created[0].member.id;
   f.agents.get(executor).status = "idle";
-  assert.equal((await stored(f)).asker, "plan");
-  await f.engine.ended(
-    "planner",
-    "answer",
-    decision("plan", "답변에 따른 새 계획"),
-    null,
-    "",
-    false,
-    "연합개발 계속",
-  );
-  assert.equal((await f.view()).status, "active");
-  assert.equal((await stored(f)).asker, null);
-  assert.equal((await stored(f)).held, null);
-  assert.equal(f.sent.length, 1);
-  assert.equal(f.sent[0].id, executor);
-  assert.match(f.sent[0].prompt, /답변에 따른 새 계획$/);
+  const before = await stored(f);
+  assert.equal(before.asker, "plan");
+  for (const [index, response] of [decision("plan", "답변에 따른 새 계획"), "계속합니다"].entries())
+    await f.engine.ended("planner", `answer-${index}`, response, null, "", false, "연합개발 계속");
+  const after = await stored(f);
+  assert.equal(after.status, "needs_input");
+  assert.equal(after.asker, "plan");
+  assert.deepEqual(after.held, before.held);
+  assert.equal(f.sent.length, 0);
 });
 
-test("chat federation resume without a block clears an open question and continues the floor", async (t) => {
-  const f = await fixture(t, undefined, "federated");
-  await f.finish("planner", "question", "input");
-  assert.equal((await stored(f)).asker, "plan");
-  await f.engine.ended("planner", "answer", "계속합니다", null, "", false, "연합개발 계속");
-  assert.equal((await f.view()).status, "active");
-  assert.equal((await stored(f)).asker, null);
-  assert.equal(f.sent.length, 1);
-  assert.match(f.sent[0].prompt, /중단된 지점부터 이어서/);
-});
-
-for (const block of [false, true]) {
-  test(`chat federation resume cannot bypass an archived needs_input conversation, block=${block}`, async (t) => {
-    const f = await fixture(t, undefined, "federated");
-    await f.finish("planner", "ask", "input");
-    f.agents.get("planner").archived = true;
-    await f.engine.ended(
-      "planner",
-      "blocked-answer",
-      block ? decision("plan") : "계속합니다",
-      null,
-      "",
-      false,
-      "연합개발 계속",
-    );
-    assert.equal((await f.view()).status, "needs_input");
-    assert.match((await f.view()).detail, /채팅 재개 불가:.*보관/);
-    assert.equal(f.sent.length, 0);
-  });
-}
-
-test("chat federation resume uses the executor's valid result after cancellation", async (t) => {
+test("chat resume cannot adopt an executor result after cancellation", async t => {
   const f = await fixture(t);
   await f.finish("planner", "p1", "plan");
   const executor = f.created[0].member.id;
   f.agents.get(executor).status = "idle";
   await f.engine.ended(executor, "cut", "", "interrupted", "", false, "", true);
-  await f.engine.ended(
-    executor,
-    "executor-result",
-    decision("result"),
-    null,
-    "",
-    false,
-    "연합개발 계속",
-  );
-  assert.equal((await f.view()).status, "active");
-  assert.equal((await f.view()).phase, "review");
-  assert.equal(f.sent.length, 2);
-  assert.equal(f.sent.at(-1).id, "planner");
+  await f.engine.ended(executor, "executor-result", decision("result"), null, "", false, "연합개발 계속");
+  assert.equal((await f.view()).status, "needs_input");
+  assert.equal((await f.view()).phase, "execute");
+  assert.deepEqual(f.sent.map(send => send.id), [executor]);
 });
 
 for (const limit of ["cycles", "turns"]) {
-  test(`chat federation resume resets exhausted ${limit} and stale maintenance`, async (t) => {
+  test(`chat resume preserves exhausted ${limit} and interrupted maintenance`, async t => {
     const f = await fixture(t, undefined, "federated");
     await f.engine.control(f.id, "pause");
     await f.engine.close();
@@ -3328,25 +3186,15 @@ for (const limit of ["cycles", "turns"]) {
     await writeFile(f.file, JSON.stringify(db));
     const engine = new WorkflowEngine(f.file, f.port);
     t.after(() => engine.close());
-    await engine.ended(
-      "planner",
-      "limited-chat",
-      decision("plan"),
-      null,
-      "",
-      false,
-      "연합개발 재개해줘",
-    );
+    await engine.ended("planner", "limited-chat", decision("plan"), null, "", false, "연합개발 재개해줘");
     const after = JSON.parse(await readFile(f.file, "utf8"));
-    assert.equal(after.workflows[0].status, "active");
-    assert.equal(after.workflows[0].cycles, 1);
-    assert.equal(after.workflows[0].turns, 1);
-    assert.equal(after.workflows[0].planFingerprint, "");
-    assert.equal(after.workflows[0].repeatedPlans, 0);
-    assert.equal(after.workflows[0].quotaPause, null);
-    assert.equal(after.workflows[0].plan.compaction, null);
+    assert.equal(after.workflows[0].status, "paused");
+    assert.equal(after.workflows[0][limit], w[limit]);
+    assert.equal(after.workflows[0].planFingerprint, w.planFingerprint);
+    assert.equal(after.workflows[0].repeatedPlans, w.repeatedPlans);
+    assert.equal(after.workflows[0].plan.compaction, w.plan.compaction);
     assert.deepEqual(after.settings, db.settings);
-    assert.equal(f.sent.length, 1);
+    assert.equal(f.sent.length, 0);
   });
 }
 
@@ -3359,7 +3207,7 @@ test("chat federation stop preserves the planner's existing general-mode switch"
   assert.doesNotMatch((await f.view()).detail, /채팅의 연합개발 요청/);
 });
 
-test("chat federation resume accepts an executor but preserves the planner's floor", async (t) => {
+test("an executor chat resume preserves the planner’s open decision", async (t) => {
   const f = await fixture(t);
   await f.finish("planner", "p1", "plan");
   const executor = f.created[0].member.id;
@@ -3376,9 +3224,10 @@ test("chat federation resume accepts an executor but preserves the planner's flo
     false,
     "연합개발 재개해줘",
   );
-  assert.equal((await f.view()).status, "active");
+  assert.equal((await f.view()).status, "needs_input");
   assert.equal(f.sent.at(-1).id, "planner");
-  assert.match(f.sent.at(-1).prompt, /중단된 지점부터 이어서/);
+  assert.equal(f.sent.length, 2);
+  assert.equal((await stored(f)).asker, "plan");
   assert.ok((await stored(f)).processed.includes("executor-chat"));
 });
 
@@ -7582,3 +7431,294 @@ for (const stop of ["pause","cancel","disabled","permission","archived","asker"]
     assert.equal((await stored(f)).quotaPause,null);
   });
 }
+
+const originalRecoveryTurn = (id, kind = "completed", key = "original-result", text = decision("continue", "다음 담당 지시")) => ({
+  kind: "settled", receiptId: id, turnId: `turn-${key}`, outcome: kind,
+  history: { key, turnId: `turn-${key}`, text, failed: kind === "failed" ? "HTTP 503" : null,
+    messageIds: [id], messageTurns: { [id]: `turn-${key}` } },
+});
+const recoverySeed = (w, label, stage = "queued") => {
+  const actual = `receipt-${label}`;
+  w.pending = { id: stage === "queued" ? `legacy-retry-${label}` : actual, stage,
+    sourcePendingId: actual, retry: true, budgetCharged: true, role: "plan", phase: "plan",
+    instruction: false, prompt: `보존 지시 ${label}` };
+  w.status = "error";
+  w.detail = "이전 확인 실패";
+  w.recoveryCheck = null;
+  return actual;
+};
+
+for (const [label, mode, contract, stage] of [
+  ["standalone", "general", 4, "sending"],
+  ["federated", "federated", 1, "queued"],
+  ["parallel", "federated", 10, "sent"],
+]) {
+  test(`legacy ${label} error restores the original inbox and consumes its decision after a restart`, async t => {
+    const f = await fixture(t, undefined, mode, true, "claude", null, Date.now, undefined, contract);
+    const w = (await f.engine.db()).workflows[0];
+    const receipt = recoverySeed(w, label, stage);
+    if (label === "parallel") w.subagents = { enabled: true, plan: null, choices: {}, repairs: 0, issue: "", runs: [], base: "" };
+    const original = originalRecoveryTurn(receipt, "completed", `original-${label}`);
+    let reads = 0;
+    f.port.readDeliveryTurn = async query => {
+      assert.equal(query.deliveryId, receipt);
+      reads++;
+      return original;
+    };
+    await f.engine.save();
+    assert.equal((await f.engine.requestRecovery(f.id, "another-planner")).ok, false);
+    assert.equal(reads, 0);
+    assert.equal((await f.engine.requestRecovery(f.id, "planner")).ok, true);
+    const checkpoint = await stored(f);
+    assert.equal((checkpoint.planReviewRuntime ?? checkpoint).inbox.key, original.history.key);
+    assert.ok(!checkpoint.processed.includes(original.history.key));
+    assert.equal(f.sent.length, 0);
+    await f.engine.close();
+    const engine = new WorkflowEngine(f.file, f.port);
+    t.after(() => engine.close());
+    await engine.tick();
+    await engine.tick();
+    const after = await stored(f);
+    assert.equal(after.processed.filter(key => key === original.history.key).length, 1);
+    assert.equal((await engine.list()).workflows[0].recoveryDiagnostics.recent[0].reason, "original-received");
+    assert.equal(reads, 1);
+    assert.equal(f.sent.length, mode === "general" ? 0 : 1);
+    if (f.sent.length) assert.match(f.sent[0].prompt, /다음 담당 지시/);
+  });
+}
+
+for (const disposition of ["later-unattributed", "original-failed", "policy-revoked"]) {
+  test(`ordinary retry checks newest-turn evidence in a separate tick: ${disposition}`, async t => {
+    let now = Date.UTC(2026, 9, 14);
+    const f = await fixture(t, undefined, "federated", true, "claude", null, () => now);
+    const w = (await f.engine.db()).workflows[0];
+    const receipt = recoverySeed(w, disposition);
+    const original = originalRecoveryTurn(receipt, "failed");
+    let reads = 0, preflights = 0;
+    f.port.readDeliveryTurn = async () => { reads++; return original; };
+    f.port.history = async () => {
+      preflights++;
+      return disposition === "later-unattributed" ? { ...original.history, turnId: "manual-turn" } : original.history;
+    };
+    if (disposition === "original-failed") {
+      const send = f.port.send;
+      f.port.send = async (id, prompt, sendId) => {
+        const state = await stored(f);
+        assert.equal(state.pending.stage, "sending");
+        assert.equal(state.pending.id, sendId);
+        assert.equal(state.pending.sourcePendingId, receipt);
+        return send(id, prompt, sendId);
+      };
+    }
+    f.agents.get("planner").status = "error";
+    await f.engine.tick();
+    assert.deepEqual([reads, preflights, f.sent.length], [1, 0, 0]);
+    if (disposition === "policy-revoked")
+      await f.engine.configure({ ...(await f.engine.settings()), autoResumeTransient: false });
+    now += 59_999;
+    await f.engine.tick();
+    assert.deepEqual([reads, preflights, f.sent.length], [1, 0, 0]);
+    now++;
+    await f.engine.tick();
+    assert.deepEqual([reads, preflights, f.sent.length],
+      [1, disposition === "policy-revoked" ? 0 : 1, disposition === "original-failed" ? 1 : 0]);
+    if (disposition === "original-failed") {
+      assert.notEqual(f.sent[0].messageId, receipt);
+      assert.match(f.sent[0].prompt, /보존 지시 original-failed/);
+    } else {
+      const event = (await f.view()).recoveryDiagnostics.current;
+      assert.equal(event.reason, disposition === "policy-revoked" ? "retry-policy" : "manual-turn-unattributed");
+      assert.equal(event.manuallyRedelivered, false);
+      assert.equal(event.duplicate, false);
+    }
+  });
+}
+
+test("100 unrelated errors share one exact lookup per tick, preserve six read deadlines across restart, and leave 100 normal jobs unread", async t => {
+  let now = Date.UTC(2026, 9, 14);
+  const f = await fixture(t, undefined, "federated", true, "claude", null, () => now);
+  const seed = (await f.engine.db()).workflows[0];
+  const rows = Array.from({ length: 200 }, (_, i) => {
+    const w = structuredClone(seed), id = `budget-fixture-${String(i).padStart(3, "0")}`;
+    w.id = id;
+    w.number = i + 1;
+    w.projectId = `project-${i}`;
+    w.plan.id = `agent-${i}`;
+    w.plan.workspaceId = `workspace-${i}`;
+    f.agents.set(w.plan.id, { ...f.agents.get("planner"), id: w.plan.id, workspaceId: w.plan.workspaceId, projectId: w.projectId });
+    if (i < 100) recoverySeed(w, i);
+    return w;
+  });
+  (await f.engine.db()).workflows = rows;
+  await f.engine.save();
+  const reads = new Map();
+  let perTick = 0;
+  f.port.readDeliveryTurn = async query => {
+    perTick++;
+    assert.ok(Number(query.agentId.slice(6)) < 100);
+    const previous = reads.get(query.agentId) ?? [];
+    reads.set(query.agentId, [...previous, now]);
+    return { kind: "waiting", reason: "receipt-missing" };
+  };
+  let engine = f.engine;
+  for (const [sweep, minutes] of [0, 1, 3, 10, 30, 60].entries()) {
+    if (minutes) {
+      now += minutes * 60_000 - 1;
+      perTick = 0;
+      await engine.tick();
+      assert.equal(perTick, 0, "one millisecond before the deadline");
+      now++;
+    }
+    if (sweep === 2) {
+      await engine.close();
+      engine = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
+      t.after(() => engine.close());
+    }
+    for (let i = 0; i < 100; i++) {
+      perTick = 0;
+      await engine.tick();
+      assert.equal(perTick, 1);
+    }
+    assert.equal(reads.size, 100);
+    assert.ok([...reads.values()].every(times => times.length === sweep + 1));
+  }
+  now += 24 * 60 * 60_000;
+  perTick = 0;
+  await engine.tick();
+  assert.equal(perTick, 0);
+  assert.equal(f.sent.length, 0);
+  const { workflows } = await engine.list();
+  assert.equal(workflows.filter(w => w.recoveryDiagnostics?.current?.reason === "receipt-missing").length, 100);
+  assert.equal(workflows.filter(w => w.recoveryDiagnostics === undefined).length, 100);
+});
+
+test("diagnostics retain 32 distinct closed episodes and repeated hooks can consume no second turn", async t => {
+  const f = await fixture(t, undefined, "general", true, "claude", null, Date.now, undefined, 4);
+  const w = (await f.engine.db()).workflows[0];
+  for (let i = 0; i < 35; i++) {
+    const receipt = recoverySeed(w, i, "sent");
+    const exact = originalRecoveryTurn(receipt, "completed", `done-${i}`);
+    f.port.readDeliveryTurn = async () => exact;
+    await f.engine.tick();
+    await f.engine.ended("planner", exact.history.key, exact.history.text, null);
+    assert.equal((await stored(f)).processed.filter(key => key === exact.history.key).length, 1);
+  }
+  const diagnostics = (await f.view()).recoveryDiagnostics;
+  assert.equal(diagnostics.current, null);
+  assert.equal(diagnostics.recent.length, 32);
+  assert.equal(new Set(diagnostics.recent.map(row => row.eventKey)).size, 32);
+  assert.ok(diagnostics.recent.every(row => row.closed && row.receivedAt !== null));
+});
+
+test("a retry interrupted after its durable send boundary reads the new ID after restart", async t => {
+  let now = Date.UTC(2026, 9, 14);
+  const f = await fixture(t, undefined, "federated", true, "claude", null, () => now);
+  const w = (await f.engine.db()).workflows[0];
+  const first = recoverySeed(w, "uncertain-retry");
+  const failure = originalRecoveryTurn(first, "failed", "initial-failure", "");
+  const queried = [];
+  let attemptId, terminal, durableSending;
+  f.port.readDeliveryTurn = async query => {
+    queried.push(query.deliveryId);
+    if (query.deliveryId === first) return failure;
+    if (query.deliveryId === attemptId && terminal) return terminal;
+    return { kind: "waiting", reason: "receipt-missing" };
+  };
+  f.port.history = async () => failure.history;
+  const send = f.port.send;
+  f.port.send = async (id, prompt, messageId) => {
+    if (!attemptId) {
+      attemptId = messageId;
+      durableSending = await readFile(f.file, "utf8");
+      await send(id, prompt, messageId);
+      throw Error("send response lost");
+    }
+    await send(id, prompt, messageId);
+  };
+  f.agents.get("planner").status = "error";
+  await f.engine.tick();
+  now += 60_000;
+  await f.engine.tick();
+  assert.ok(attemptId && attemptId !== first);
+  assert.equal(JSON.parse(durableSending).workflows[0].pending.id, attemptId);
+  await f.engine.close();
+  // Simulate a stop before the sender could write its post-call error state.
+  await writeFile(f.file, durableSending);
+  const engine = new WorkflowEngine(f.file, f.port, undefined, null, () => now);
+  t.after(() => engine.close());
+  f.agents.get("planner").status = "idle";
+  await engine.tick();
+  assert.deepEqual(queried, [first, attemptId]);
+  assert.deepEqual(f.sent.map(row => row.messageId), [attemptId]);
+  terminal = originalRecoveryTurn(attemptId, "completed", "retry-verdict");
+  now += 60_000;
+  await engine.tick();
+  assert.deepEqual(queried, [first, attemptId, attemptId]);
+  assert.equal((await stored(f)).processed.filter(key => key === terminal.history.key).length, 1);
+  assert.equal(f.sent.filter(row => row.messageId === attemptId).length, 1);
+});
+
+test("a busy writer after successful newest-turn proof keeps the staged ID and the next read deadline", async t => {
+  let now = Date.UTC(2026, 9, 14);
+  const f = await fixture(t, undefined, "general", true, "claude", null, () => now, undefined, 4);
+  const w = (await f.engine.db()).workflows[0];
+  const original = recoverySeed(w, "busy-writer");
+  const failed = originalRecoveryTurn(original, "failed", "writer-failure", "");
+  let latestReads = 0;
+  f.port.readDeliveryTurn = async () => failed;
+  f.port.history = async () => { latestReads++; return failed.history; };
+  f.engine.busyWriter = async () => true;
+  await f.engine.tick();
+  now += 60_000;
+  await f.engine.tick();
+  const staged = await stored(f);
+  assert.equal(staged.status, "error");
+  assert.equal(staged.pending.stage, "queued");
+  assert.notEqual(staged.pending.id, original);
+  assert.equal(staged.recoveryCheck.attempts, 2);
+  for (let i = 0; i < 10; i++) { now += 3_000; await f.engine.tick(); }
+  assert.equal(latestReads, 1);
+  assert.equal((await stored(f)).pending.id, staged.pending.id);
+  assert.equal(f.sent.length, 0);
+});
+
+test("only an unproven user resume in the current recipient context may spend a due lookup", async t => {
+  const f = await fixture(t);
+  await f.finish("planner", "initial", "plan");
+  const w = (await f.engine.db()).workflows[0];
+  const original = recoverySeed(w, "chat-context");
+  const sent = f.sent.length;
+  let reads = 0;
+  f.port.readDeliveryTurn = async () => { reads++; return { kind: "waiting", reason: "receipt-missing" }; };
+  await f.engine.ended(w.execute.id, "other-agent", "완료", null, "", false, "재개");
+  await f.engine.ended("planner", "host", "완료", null, "", false, "재개", false, [original]);
+  await f.engine.ended("planner", "agent-response", "재개", null, "", false, "현재 상태 설명");
+  for (const [i, request] of ["‘재개’", "재개하지 마", "재개할까?"].entries())
+    await f.engine.ended("planner", `ignore-${i}`, "완료", null, "", false, request);
+  assert.equal(reads, 0);
+  for (const key of ["cli-unproven", "duplicated-request"])
+    await f.engine.ended("planner", key, decision("plan"), null, "", false, "재개");
+  assert.equal(reads, 1);
+  assert.equal((await f.view()).status, "error");
+  assert.equal(f.sent.length, sent);
+});
+
+test("a late completed hook consumes proven general receipt after automatic history is exhausted", async t => {
+  let now = Date.UTC(2026, 9, 14);
+  const f = await fixture(t, undefined, "federated", true, "claude", null, () => now);
+  const w = (await f.engine.db()).workflows[0];
+  const original = recoverySeed(w, "delayed-hook");
+  let reads = 0;
+  f.port.readDeliveryTurn = async () => { reads++; return { kind: "waiting", reason: "completion-unproven" }; };
+  for (let i = 0; i < 7; i++) { now += 24 * 60 * 60_000; await f.engine.tick(); }
+  assert.equal(reads, 6);
+  const exact = originalRecoveryTurn(original);
+  const end = { turnId: exact.turnId, outcome: "completed" };
+  for (const hook of [{ ...end, turnId: "different-turn" }, end, end]) {
+    await f.engine.ended("planner", exact.history.key, exact.history.text, null, "", false, "", false,
+      [original], undefined, undefined, exact.turnId, undefined, hook);
+  }
+  assert.equal(reads, 6);
+  assert.equal((await stored(f)).processed.filter(key => key === exact.history.key).length, 1);
+  assert.equal(f.sent.length, 1);
+});

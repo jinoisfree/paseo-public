@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { useRpc, type PluginHostProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
-import { answerCoordination, status } from "../shared/contracts";
+import { answerCoordination, status, type CoordinationClick } from "../shared/contracts";
 import { coordinationAnswerValueSchema, type Item, type Key } from "../shared/executor-coordination";
 
 export function coordinationIdentity({ workflowId, approvalId, instructionId, itemId }: Key) {
@@ -38,6 +38,7 @@ type CardProps = {
   theme: PluginHostProps["theme"];
   refresh: () => Promise<void>;
   publication?: Publication;
+  coordinationClick?: CoordinationClick;
   canAnswer?: boolean;
 };
 
@@ -45,7 +46,7 @@ function errorMessage(error: unknown) {
   return error instanceof Error && error.message ? error.message : String(error);
 }
 
-export function ExecutorCoordinationCard({ item, theme, refresh, publication, canAnswer = true }: CardProps) {
+export function ExecutorCoordinationCard({ item, theme, refresh, publication, coordinationClick, canAnswer = true }: CardProps) {
   const answer = useRpc(answerCoordination);
   const inFlight = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -55,15 +56,21 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, ca
   const [message, setMessage] = useState("");
   const { workflowId, approvalId, instructionId, itemId, payload } = item;
   const open = payload.kind === "question" && item.stage === "open";
-  const actionable = canAnswer && open && !accepted;
+  const awaitingAnswer = open && !accepted;
+  const clickSupported = coordinationClick?.supported === true;
+  const actionable = awaitingAnswer && clickSupported && canAnswer;
+  const choiceDisabled = !actionable || busy || retry !== null;
+  const unsupported = awaitingAnswer && !clickSupported;
   const answerPending = payload.kind === "question" && (
     (open && accepted) || item.stage === "ready" || item.stage === "sent" || item.stage === "received"
   );
   const updateGuidance = answerPending
     ? "답변 처리 중에는 업데이트가 보류됩니다. 모든 미결 질문과 답변 처리가 끝나면 다시 시도하세요."
-    : actionable
-      ? "이 질문에 답변할 때까지 업데이트가 보류됩니다. 이 카드에서 답변을 제출하세요."
-      : null;
+    : unsupported
+      ? "이 질문에 답변할 때까지 업데이트와 답변이 필요한 작업은 대기합니다. 답변이 필요 없는 작업은 계속할 수 있습니다."
+      : actionable
+        ? "이 질문에 답변할 때까지 업데이트가 보류됩니다. 이 카드에서 답변을 제출하세요."
+        : null;
   const recorded = item.answer?.value;
   const recordedLabel = recorded && ("text" in recorded ? recorded.text :
     (payload.kind === "question" && payload.options.find(option => option.id === recorded.optionId)?.label) || recorded.optionId);
@@ -71,6 +78,7 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, ca
   const text = { color: foreground };
   const muted = { color: foregroundMuted };
   const button = { borderColor: border, borderWidth: 1, borderRadius: 6, padding: 10, backgroundColor: surface2 };
+  const disabledStyle = { opacity: 0.55 };
 
   async function submit(reply: Reply) {
     if (!actionable || inFlight.current) return;
@@ -93,6 +101,7 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, ca
   }
 
   function choose(value: Reply["value"]) {
+    if (choiceDisabled) return;
     const valid = coordinationAnswerValueSchema.safeParse(value);
     if (!valid.success) {
       setMessage("직접 입력 답변을 1~4,000자로 작성하세요.");
@@ -109,6 +118,11 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, ca
       <Text selectable style={text}>{payload.text}</Text>
       <Text selectable style={muted}>{`항목 ${itemId} · 대상 ${item.targets.join(", ")}`}</Text>
       <Text accessibilityLiveRegion="polite" testID="executor-coordination-stage" style={muted}>{stages[item.stage]}</Text>
+      {unsupported && (
+        <Text accessibilityLiveRegion="polite" testID="executor-coordination-click-unavailable" style={muted}>
+          이 Paseo 호스트에서는 답변의 사용자 출처를 확인할 수 없어 선택을 비활성화했습니다.
+        </Text>
+      )}
       {updateGuidance && (
         <Text accessibilityLiveRegion="polite" testID="executor-coordination-update-guidance" style={muted}>{updateGuidance}</Text>
       )}
@@ -120,24 +134,24 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, ca
       )}
       {recordedLabel && <Text selectable style={text}>{`기록된 답변 · ${recordedLabel}`}</Text>}
       {open && accepted && <Text accessibilityLiveRegion="polite" style={muted}>기록된 답변을 확인하는 중…</Text>}
-      {actionable && payload.kind === "question" && (
+      {(actionable || unsupported) && payload.kind === "question" && (
         <>
           {payload.options.map(option => (
             <Pressable key={option.id} accessibilityRole="button" accessibilityLabel={option.label}
-              accessibilityHint={option.impact} disabled={busy || retry !== null}
-              onPress={() => choose({ optionId: option.id })} style={button}>
+              accessibilityHint={option.impact} disabled={choiceDisabled}
+              onPress={() => choose({ optionId: option.id })} style={[button, choiceDisabled && disabledStyle]}>
               <Text style={[text, { fontWeight: "600" }]}>{option.label}</Text>
               <Text style={muted}>{option.impact}</Text>
             </Pressable>
           ))}
           <TextInput accessibilityLabel="직접 입력 답변" placeholder="직접 입력 답변" placeholderTextColor={foregroundMuted}
-            multiline editable={!busy && retry === null} value={draft} onChangeText={setDraft}
-            style={[text, { borderColor: border, borderWidth: 1, borderRadius: 6, padding: 10 }]} />
-          <Pressable accessibilityRole="button" disabled={busy || retry !== null}
-            onPress={() => choose({ text: draft })} style={button}>
+            multiline editable={!choiceDisabled} value={draft} onChangeText={setDraft}
+            style={[text, { borderColor: border, borderWidth: 1, borderRadius: 6, padding: 10 }, choiceDisabled && disabledStyle]} />
+          <Pressable accessibilityRole="button" disabled={choiceDisabled}
+            onPress={() => choose({ text: draft })} style={[button, choiceDisabled && disabledStyle]}>
             <Text style={text}>직접 입력 답변 보내기</Text>
           </Pressable>
-          {retry && (
+          {retry && actionable && (
             <Pressable accessibilityRole="button" disabled={busy} onPress={() => void submit(retry)} style={button}>
               <Text style={text}>같은 답변 다시 보내기</Text>
             </Pressable>
@@ -162,7 +176,7 @@ function TimelineCoordination({ identity, workflowId, theme }: {
 }) {
   const read = useRpc(status);
   const requests = useRef({ started: 0, applied: 0 });
-  const [entry, setEntry] = useState<{ item: Item; publication?: Publication } | null>();
+  const [entry, setEntry] = useState<Pick<CardProps, "item" | "publication" | "coordinationClick"> | null>();
   const [error, setError] = useState("");
   const settled = !entry?.publication && (entry?.item.stage === "applied" || entry?.item.stage === "cancelled");
   const refresh = useCallback(async () => {
@@ -177,7 +191,11 @@ function TimelineCoordination({ identity, workflowId, theme }: {
       }
       const workflow = data.workflows.find(row => row.id === workflowId);
       const item = workflow?.coordination.find(record => coordinationIdentity(record) === identity);
-      setEntry(item ? { item, publication: coordinationPublication(workflow, identity) } : null);
+      setEntry(item ? {
+        item,
+        publication: coordinationPublication(workflow, identity),
+        coordinationClick: workflow?.coordinationClick,
+      } : null);
       setError("");
     } catch (error) {
       if (sequence < requests.current.applied) return;

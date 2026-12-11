@@ -51,6 +51,27 @@ export function requestsFederation(text: string): boolean {
   );
 }
 
+const workflowReference = /^(?:(?:이|현재|기존|해당|중단된|중지된|멈춘|일시[ \t]*정지된)[ \t]+)*(?:(?:자동[ \t]*)?작업|워크플로우?|(?:일반|연합|병렬)개발)(?:을|를|으로|로)?[ \t]*/u;
+const requestEnding = /(?:해(?:요|[ \t]*(?:줘(?:요)?|주세요|주십시오))?|하세요|하십시오|부탁(?:해(?:요)?|드립니다|합니다))$/u;
+const resumeAction = /^(?:(?:다시[ \t]*)?재개|계속(?:[ \t]*진행)?|(?:다시|이어서)[ \t]*진행)$/u;
+const englishResume = /^(?:please[ \t]+)?(?:resume|continue)(?:[ \t]+(?:(?:the|this)[ \t]+)?(?:current[ \t]+)?(?:workflow|task|work))?(?:,?[ \t]+please)?$/iu;
+
+/** Match a direct request in the whole message. The caller verifies its origin and scope. */
+export function requestsWorkflowResume(text: string): boolean {
+  const sentence = /^([^.!。！\r\n\u2028\u2029]*)[.!。！]*$/u.exec(text.trim());
+  if (!sentence) return false;
+  const command = sentence[1].trimEnd();
+  if (englishResume.test(command)) return true;
+
+  const reference = workflowReference.exec(command);
+  const request = command.slice(reference?.[0].length ?? 0);
+  const action = request.replace(requestEnding, "").trimEnd();
+  return (
+    resumeAction.test(action) ||
+    (reference !== null && action !== request && /^(?:다시|이어서|마저)$/u.test(action))
+  );
+}
+
 /** Normalize only choice labels; free chat retains its own intent parser. */
 export function normalizeModeLabel(label: string): string {
   return label.trim().replace(/\s*\((?:추천|Recommended)\)\s*$/i, "").trim();

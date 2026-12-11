@@ -10,14 +10,16 @@ import { createServer } from "node:http";
 import { appendFileSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 
 const [port, controlFile, logFile] = process.argv.slice(2);
-const turns = { plan: 0, execute: 0, reviewer: 0, followReview: 0 };
+const turns = { plan: 0, execute: 0, reviewer: 0 };
 let scenario;
+let firstReviewDeliveryId;
 const control = () => {
   try {
     const settings = JSON.parse(readFileSync(controlFile, "utf8"));
     if (settings.scenario !== scenario) {
       scenario = settings.scenario;
-      turns.plan = turns.execute = turns.reviewer = turns.followReview = 0;
+      turns.plan = turns.execute = turns.reviewer = 0;
+      firstReviewDeliveryId = undefined;
     }
     return settings;
   } catch {
@@ -31,6 +33,13 @@ const textOf = (content) =>
 const replacePlaceholders = (text, request) => text
   .replaceAll("__PLAN_HASH__", /planHash: ([a-f0-9]{64})/.exec(request)?.[1] ?? "")
   .replaceAll("__COORDINATION_DELIVERY__", /전달 ID: ([^\s]+)/.exec(request)?.[1] ?? "");
+const reviewRequest = "후속 계획을 읽기 전용으로 검증하세요";
+
+async function holdResponse(file, res) {
+  const deadline = Date.now() + 170000;
+  while (!existsSync(file) && Date.now() < deadline && !res.destroyed)
+    await new Promise(resolve => setTimeout(resolve, 25));
+}
 
 // OpenAI Responses API, as Codex calls it through a custom model provider.
 async function responses(parsed, res) {
@@ -59,9 +68,12 @@ async function responses(parsed, res) {
   const shell = ["exec", "shell", "exec_command", "shell_command"].find((name) => tools.includes(name));
   const coordinationCommand = role === "execute" && settings.coordinationCommands?.[turns.execute];
   const callsTool = !toolOutput && !!shell && (mode === "tool" || !!coordinationCommand || (mode === "role" && role === "reviewer" && !!settings.reviewerCommand));
+  const plannerHold = role === "plan" && tools.length && last === settings.followUpAttempt?.plannerHold?.text
+    ? settings.followUpAttempt.plannerHold : null;
   if (mode === "role" && role === "reviewer") command = settings.reviewerCommand ?? "";
   if (coordinationCommand) command = coordinationCommand;
-  if (mode === "role") {
+  if (plannerHold) text = plannerHold.reply;
+  else if (mode === "role") {
     const list = settings[role] ?? [text];
     const reply = search || submit || (coordinationCommand && callsTool) ? turns[role]
       : toolOutput && !settings.coordinationSubmit && !settings.coordinationCommands ? Math.max(0, turns[role] - 1) : turns[role]++;
@@ -87,18 +99,9 @@ async function responses(parsed, res) {
       ...(submit ? { coordinationCall: namespace ? `${namespace.name}__${submit}` : submit } : {}),
     }) + "\n",
   );
-  // Same hold as the Messages API branch, for conversations served through Codex.
-  if (settings.followUpGate && tools.length) {
-    const full = textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content);
-    const kind = /후속 계획을 읽기 전용으로 검증하세요/.test(full) ? "review"
-      : /후속 계획 검증 결과를/.test(full) ? (full.includes('"verdict":"BLOCKED"') ? "revise" : "record")
-        : /검토를 통과한 후속 계획 고정 사본/.test(full) ? "execute" : "";
-    if (kind && kind === settings.followUpGate.on) {
-      const deadline = Date.now() + 170000;
-      while (!existsSync(settings.followUpGate.file) && Date.now() < deadline && !res.destroyed)
-        await new Promise(resolve => setTimeout(resolve, 25));
-    }
-  }
+  if (plannerHold) await holdResponse(plannerHold.file, res);
+  else if (tools.length) await holdFollowUp(settings.followUpGate, last, res);
+  if (res.destroyed) return;
   if (settings.quotaPrompt && textOf(lastUser?.content).includes(settings.quotaPrompt)) {
     res.writeHead(400, { "content-type": "application/json" });
     return res.end(JSON.stringify({ error: { code: "insufficient_quota", message: "You've hit your usage limit." } }));
@@ -140,6 +143,14 @@ async function responses(parsed, res) {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
   for (const [event, data] of events) res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   res.end();
+}
+
+async function holdFollowUp(gate, text, res) {
+  if (!gate) return;
+  const kind = text.includes(reviewRequest) ? "review"
+    : text.includes("후속 계획 검증 결과를") ? (text.includes('"verdict":"BLOCKED"') ? "revise" : "record")
+      : text.includes("검토를 통과한 후속 계획 고정 사본") ? "execute" : "";
+  if (kind === gate.on) await holdResponse(gate.file, res);
 }
 
 createServer((req, res) => {
@@ -190,6 +201,11 @@ createServer((req, res) => {
     text = replacePlaceholders(text, received || last);
     const questionCall = mode === "question" && !toolResult && (parsed.tools ?? []).some(tool => tool.name === "AskUserQuestion");
     const callsTool = !!coordinationShell || questionCall || (mode === "tool" && !toolResult && (parsed.tools ?? []).some((tool) => tool.name === "Bash"));
+    const attempt = settings.followUpAttempt;
+    const wireId = attempt && role === "reviewer" && (parsed.tools ?? []).length && last.includes(reviewRequest) && last.includes(attempt.marker)
+      ? /\n전달 ID: ([^\s]+)$/.exec(last)?.[1] : undefined;
+    if (wireId) firstReviewDeliveryId ??= wireId;
+    const firstAttempt = wireId && wireId === firstReviewDeliveryId;
     appendFileSync(
       logFile,
       JSON.stringify({
@@ -200,6 +216,7 @@ createServer((req, res) => {
         last: last.slice(-2000),
         // The whole request, for scenarios that must count what a conversation really received.
         ...(settings.followUpLog && (parsed.tools ?? []).length ? { request: last.slice(0, 40000) } : {}),
+        ...(wireId ? { reviewAttempt: { wireId, reply: firstAttempt ? "http-400" : "verdict" } } : {}),
         toolResult: toolResult ? JSON.stringify(toolResult.content).slice(0, 4000) : undefined,
         callsTool,
         ...(coordinationShell ? { coordinationCommand } : {}),
@@ -207,17 +224,17 @@ createServer((req, res) => {
         ...(settings.coordinationLog ? { coordinationTools: (parsed.tools ?? []).map(tool => tool.name).filter(name => /coordination/.test(name)) } : {}),
       }) + "\n",
     );
-    // Hold one kind of follow-up request in flight until the scenario releases it by creating a file.
-    if (settings.followUpGate && (parsed.tools ?? []).length) {
-      const kind = /후속 계획을 읽기 전용으로 검증하세요/.test(last) ? "review"
-        : /후속 계획 검증 결과를/.test(last) ? (last.includes('"verdict":"BLOCKED"') ? "revise" : "record")
-          : /검토를 통과한 후속 계획 고정 사본/.test(last) ? "execute" : "";
-      if (kind && kind === settings.followUpGate.on) {
-        const deadline = Date.now() + 170000;
-        while (!existsSync(settings.followUpGate.file) && Date.now() < deadline && !res.destroyed)
-          await new Promise(resolve => setTimeout(resolve, 25));
-      }
+    if (wireId) {
+      await holdResponse(firstAttempt ? attempt.firstGate : attempt.retryGate, res);
+      if (res.destroyed) return;
+      // Return a workflow-transient failure. SDK HTTP retries retain the original wire ID
+      // and keep failing, so a successful verdict requires a new host delivery.
+      if (firstAttempt)
+        return json(400, { type: "error", error: { type: "invalid_request_error", message: "Fixture reviewer service overloaded." } });
+    } else if ((parsed.tools ?? []).length) {
+      await holdFollowUp(settings.followUpGate, last, res);
     }
+    if (res.destroyed) return;
     if ((settings.failRole === role && (parsed.tools ?? []).length) ||
         (settings.quotaPrompt && last.includes(settings.quotaPrompt))) {
       // Non-retryable at the SDK boundary: the workflow must own the later retry.

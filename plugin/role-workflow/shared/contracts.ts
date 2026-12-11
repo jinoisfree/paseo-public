@@ -93,7 +93,38 @@ export const archiveFinished = defineRpc({
     errors: z.array(z.object({ id: z.string(), error: z.string() })),
   }),
 });
-export const workflowViewSchema = z.object({
+export const recoveryDiagnosticSchema = z.object({
+  eventKey: z.string(),
+  category: z.string(),
+  observedAt: z.number().int().nonnegative(),
+  decision: z.enum(["wait", "recover", "retry", "decision"]),
+  reason: z.string(),
+  receivedAt: z.number().int().nonnegative().nullable(),
+  closed: z.boolean(),
+  unattended: z.boolean(),
+  duplicate: z.boolean(),
+  manuallyRedelivered: z.boolean(),
+});
+export type RecoveryDiagnostic = z.infer<typeof recoveryDiagnosticSchema>;
+
+export const recoveryDiagnosticsSchema = z.object({
+  current: recoveryDiagnosticSchema.nullable(),
+  recent: z.array(recoveryDiagnosticSchema).max(32),
+});
+
+export const coordinationClickSchema = z.discriminatedUnion("supported", [
+  z.object({ supported: z.literal(false), reason: z.literal("user-provenance-unavailable") }),
+  z.object({ supported: z.literal(true), reason: z.null() }),
+]);
+export type CoordinationClick = z.infer<typeof coordinationClickSchema>;
+
+const recoveryViewSchema = z.object({
+  recoveryDiagnostics: recoveryDiagnosticsSchema.optional(),
+  coordinationClick: coordinationClickSchema.optional(),
+});
+export type RecoveryView = z.infer<typeof recoveryViewSchema>;
+
+export const workflowViewSchema = recoveryViewSchema.extend({
   coordination: z.array(coordinationItemSchema).default([]),
   coordinationCardPending: z.array(coordinationKeySchema).default([]),
   coordinationCardFailed: z.array(coordinationKeySchema).default([]),

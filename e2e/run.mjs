@@ -4,7 +4,7 @@ import { gitTestEnvironment } from "../plugin/role-workflow/tests/git-test-envir
 // Manual end-to-end check: an isolated Paseo daemon (temporary PASEO_HOME, random port) loads this
 // checkout's role-workflow and talks to a fake Claude model, so no real account or quota is used.
 // The harness shape follows babo-jeonguk/paseo-usage-auto-resume (MIT).
-// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--coordination-only] [--coordination-tools] [--coordination-web] [--keep]
+// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--follow-up [--follow-up-cases <list>]] [--coordination-only] [--coordination-tools] [--coordination-web] [--keep]
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -257,7 +257,7 @@ try {
     assert(git.code === 0, git.stderr);
     const evidence = await followUpReview({
       root, home, work, control, modelLog, pluginDir, run, cli, rpc, waitFor, runAgent, assert, gitPath: git.stdout.trim(),
-      cases: (option("--follow-up-cases") ?? "roundtrip,receipt-recovery,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain,noreviewer,official-general").split(","),
+      cases: (option("--follow-up-cases") ?? "review-attempt,receipt-recovery,roundtrip,reviewing,revising,recording,cancel,limit,scope,replace,delivered,format,plain,noreviewer,official-general").split(","),
       restart: async (extraPath, whileStopped) => {
         await client?.close();
         client = null;
@@ -266,6 +266,7 @@ try {
         await startDaemon(extraPath);
       },
       timeline: async agentId => createPaseoApi(await connectClient()).agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 200 }),
+      send: async (agentId, text, messageId) => createPaseoApi(await connectClient()).agents.ref(agentId).send(text, { messageId }),
       paseo, publicConfig, env, detached,
     });
     writeFileSync(join(root, "follow-up-evidence.json"), JSON.stringify(evidence, null, 2));
@@ -1250,18 +1251,22 @@ try {
       if (secondItem) assert(JSON.stringify((await getView()).coordination.find(row => row.itemId === layout.itemId)) === JSON.stringify(secondItem), "restart changed the second open question");
       const messagesBefore = (await executorMessages()).length;
       const callsBefore = readLogs().filter(providerExec).length;
+      const click = (await getView()).coordinationClick;
+      assert(click?.supported === false && click.reason === "user-provenance-unavailable", "the host did not report the unsupported answer path");
       const answer = { workflowId, approvalId, instructionId, itemId, replyId: "click-once", value: { optionId: "email" } };
       for (const attempt of [answer, answer]) {
         const denied = await rpc("workflow.answer-coordination", attempt);
         assert(!denied.ok && /사용자.*출처/.test(denied.detail), "an answer without a verified user origin was accepted");
       }
+      let web;
       if (coordinationWeb) {
         const proof = join(root, `coordination-${provider}-web.json`);
         console.log(`web checkpoint ${JSON.stringify({ provider, url: `http://${target}/`, planner, proof })}`);
-        await waitFor("web app click and reconnect observation", () => {
+        web = await waitFor("web app disabled controls, zero answer RPCs, and reconnect observation", () => {
           if (!existsSync(proof)) return false;
           const observed = JSON.parse(readFileSync(proof, "utf8"));
-          return observed.provider === provider && observed.dashboardCard === true && observed.clickRefused === true && observed.reconnectedOpen === true;
+          return observed.provider === provider && observed.dashboardCard === true && observed.clickDisabled === true &&
+            observed.answerRpcCount === 0 && observed.reconnectedOpen === true && observed;
         }, 180000);
       }
       // Let the ordinary observation interval run twice. A refusal must neither wake the
@@ -1285,7 +1290,7 @@ try {
         assert(!existsSync(file("a", "dependent")) && !existsSync(file("b", "dependent")), "an unverified answer ran dependent work");
       }
       assert(!rows.some(row => row.role === "plan" && row.last?.includes(original)), "planner received an unverified result");
-      console.log(`observation ${JSON.stringify({ provider, tools, calls, pending: after.map(row => row.itemId), independentArtifacts: secondItem ? 2 : 0, dependentArtifacts: 0, waitingModelCalls: 0, reviewed: 0 })}`);
+      console.log(`observation ${JSON.stringify({ provider, tools, calls, pending: after.map(row => row.itemId), independentArtifacts: secondItem ? 2 : 0, dependentArtifacts: 0, waitingModelCalls: 0, reviewed: 0, web })}`);
     } finally {
       if (flow) await rpc("workflow.control", { id: flow.id, action: "pause" }).catch(() => {});
       writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));

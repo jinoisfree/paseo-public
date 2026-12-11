@@ -38,20 +38,21 @@ async function failedReviewReceipt(t, failed = quota('reviewer')) {
   f.agents.get(reviewer).status = 'error';
   f.histories.set(reviewer, history);
   const reads = [];
-  let readWithoutHook = () => ({ kind: 'waiting', reason: 'completion-unproven' });
+  let readWithoutHook = query => query.deliveryId === pending.id && query.ended?.turnId === turnId
+    ? failure : { kind: 'waiting', reason: 'completion-unproven' };
   f.port.readDeliveryTurn = async query => {
     reads.push(query);
-    return query.ended?.turnId === turnId && query.ended.outcome === 'failed' ? failure : readWithoutHook();
+    return reads.length === 1 ? failure : readWithoutHook(query);
   };
   await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'failed' }, { message: failed });
   const state = await f.live();
   assert.equal(state.status, 'paused');
   assert.ok(state.quotaPause?.retryAt || state.transientPause?.nextCheckAt);
   assert.equal(state.followUp.pending.id, pending.id);
-  return { ...x, reviewer, pending, reads, setReadWithoutHook: read => { readWithoutHook = read; } };
+  return { ...x, reviewer, pending, reads, failure, setReadWithoutHook: read => { readWithoutHook = read; } };
 }
 
-test('a quota recovery reads before retrying and sends the current reviewer delivery ID once on a proven failure', async t => {
+test('a quota recovery reads the failed attempt and sends one new delivery ID in the same reviewer round', async t => {
   const x = await failedReviewReceipt(t), { f, reviewer, pending } = x;
   const before = [received(f, reviewer).length, received(f, x.planner).length];
   const reservation = (await f.live()).quotaPause;
@@ -63,13 +64,29 @@ test('a quota recovery reads before retrying and sends the current reviewer deli
   x.advance(24 * HOUR);
   await quiet(x);
   assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], [before[0] + 1, before[1]]);
-  assert.equal(received(f, reviewer).at(-1).messageId, pending.id);
+  assert.notEqual(received(f, reviewer).at(-1).messageId, pending.id);
   assert.equal((await x.follow()).round, 1);
-  assert.ok(x.reads.some(query => query.deliveryId === pending.id && !query.ended));
+  assert.ok(x.reads.some(query => query.deliveryId === pending.id && query.ended?.outcome === 'failed'));
+  assert.equal((await x.follow()).pending.sourcePendingId, pending.id);
 });
 
-test('quota recovery preserves an unreadable receipt then recovers an existing verdict without sending again', async t => {
-  const x = await failedReviewReceipt(t), { f, reviewer, pending } = x;
+async function completeRetry(x, attemptId) {
+  const { f, reviewer, pending } = x;
+  const turnId = 'successful-retry-turn';
+  const history = { key: 'successful-retry-result', turnId, text: block('result', { planReview: verdict(pending.hash) }),
+    failed: null, messageIds: [attemptId], messageTurns: { [attemptId]: turnId } };
+  f.agents.get(reviewer).status = 'idle';
+  x.setReadWithoutHook(query => query.deliveryId === attemptId
+    ? { kind: 'settled', receiptId: attemptId, turnId, outcome: 'completed', history }
+    : { kind: 'waiting', reason: 'receipt-missing' });
+  await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+  await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+  assert.equal((await f.live()).processed.filter(key => key === history.key).length, 1);
+  return history;
+}
+
+test('quota recovery keeps an unreadable attempt and consumes the new attempt verdict only after a proven failure', async t => {
+  const x = await failedReviewReceipt(t), { f, reviewer, pending, failure } = x;
   const before = [received(f, reviewer).length, received(f, x.planner).length];
   x.setReadWithoutHook(() => { throw new Error('injected history outage'); });
   x.advance(24 * HOUR);
@@ -77,19 +94,21 @@ test('quota recovery preserves an unreadable receipt then recovers an existing v
   assert.equal((await f.live()).status, 'paused');
   assert.equal((await x.follow()).pending.id, pending.id);
   assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], before);
-  const turnId = 'recovered-reviewer-turn';
-  x.setReadWithoutHook(() => ({ kind: 'settled', receiptId: pending.id, turnId, outcome: 'completed',
-    history: { key: 'recovered-reviewer-result', turnId, text: block('result', { planReview: verdict(pending.hash) }),
-      failed: null, messageIds: [pending.id], messageTurns: { [pending.id]: turnId } } }));
+
+  x.setReadWithoutHook(query => query.deliveryId === pending.id ? failure : { kind: 'waiting', reason: 'receipt-missing' });
   x.advance(24 * HOUR);
   await quiet(x);
+  const attemptId = received(f, reviewer).at(-1).messageId;
+  assert.notEqual(attemptId, pending.id);
+  await completeRetry(x, attemptId);
+  await f.restart(); await quiet(x);
   assert.equal((await x.follow()).verdict.verdict, 'APPROVED');
   assert.equal((await x.follow()).round, 1);
   assert.equal((await f.live()).quotaPause, null);
-  assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], [before[0], before[1] + 1]);
+  assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], [before[0] + 1, before[1] + 1]);
 });
 
-test('a transient retry uses a previously bound failure when projected history omits its outcome', async t => {
+test('a transient retry uses the persisted exact failure identity after restart', async t => {
   const x = await failedReviewReceipt(t, transient), { f, reviewer, pending } = x;
   const before = received(f, reviewer).length;
   await f.restart(); await quiet(x);
@@ -97,7 +116,7 @@ test('a transient retry uses a previously bound failure when projected history o
   x.advance(24 * HOUR);
   await quiet(x);
   assert.equal(received(f, reviewer).length, before + 1);
-  assert.equal(received(f, reviewer).at(-1).messageId, pending.id);
+  assert.notEqual(received(f, reviewer).at(-1).messageId, pending.id);
   assert.equal((await x.follow()).round, 1);
 });
 
@@ -126,15 +145,14 @@ for (const [reservation, failure] of [['quotaPause', quota('reviewer')], ['trans
     assert.equal((await f.live())[reservation]?.sourcePendingId, pending.id);
     assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], before);
 
-    const turnId = 'late-bound-reviewer-turn';
-    x.setReadWithoutHook(() => ({ kind: 'settled', receiptId: pending.id, turnId, outcome: 'completed',
-      history: { key: 'late-bound-reviewer-result', turnId, text: block('result', { planReview: verdict(pending.hash) }),
-        failed: null, messageIds: [pending.id], messageTurns: { [pending.id]: turnId } } }));
-    if (reservation === 'quotaPause') await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
-    else assert.ok((await f.engine.followUpAction({ id: f.id, action: 'retry' })).ok);
+    x.setReadWithoutHook(query => query.deliveryId === pending.id ? x.failure : { kind: 'waiting', reason: 'receipt-missing' });
+    assert.ok((await f.engine.followUpAction({ id: f.id, action: 'retry' })).ok);
+    const attemptId = received(f, reviewer).at(-1).messageId;
+    assert.notEqual(attemptId, pending.id);
+    await completeRetry(x, attemptId);
     assert.equal((await x.follow()).verdict?.verdict, 'APPROVED');
     assert.equal((await f.live())[reservation], null);
-    assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], [before[0], before[1] + 1]);
+    assert.deepEqual([received(f, reviewer).length, received(f, x.planner).length], [before[0] + 1, before[1] + 1]);
   });
 }
 
@@ -396,3 +414,26 @@ test('AT6-16 (b) a pass held by the cycle limit is not delivered, is not shown a
   for (let i = 0; i < 3; i++) await f.engine.tick();
   assert.equal(containing(f, target, 'B 지시').length, 1);
 });
+
+for (const reason of ['a later manual turn', 'a lost attempt mapping']) {
+  test(`a staged retry ID cannot send after restart with ${reason}`, async t => {
+    const x = await failedReviewReceipt(t, transient), { f, reviewer, pending, failure } = x;
+    x.advance(24 * HOUR);
+    const w = await f.live();
+    assert.equal(await f.engine.followUpBeforeRetry(w), true);
+    const attempt = w.followUp.pending.id;
+    assert.notEqual(attempt, pending.id);
+    assert.equal(w.followUp.pending.stage, 'queued');
+    if (reason === 'a lost attempt mapping') delete w.followUp.reviewAttempt;
+    else f.histories.set(reviewer, { ...failure.history, turnId: 'manual-turn-after-reservation' });
+    await f.engine.save();
+    const before = received(f, reviewer).length;
+    await f.restart(); await quiet(x);
+    const after = await x.follow();
+    assert.equal(after.pending.id, attempt);
+    assert.equal(after.pending.stage, 'queued');
+    assert.equal(after.verdict, null);
+    assert.equal(after.round, 1);
+    assert.equal(received(f, reviewer).length, before);
+  });
+}

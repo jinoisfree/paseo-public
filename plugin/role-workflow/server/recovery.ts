@@ -1,6 +1,7 @@
-import type { Settings } from "../shared/contracts";
+import { createHash } from "node:crypto";
+import type { RecoveryDiagnostic, Settings } from "../shared/contracts";
 import { capabilities } from "../shared/capabilities";
-import type { Workflow, WorkflowPort } from "./engine";
+import type { DeliveryQuery, DeliveryRead, Workflow, WorkflowPort } from "./engine";
 import { recordQuotaFailure, usageLimit, quotaDelay, quotaCheckDue, authFailure } from "./quota";
 import { isFinished } from "./archive";
 import { transientFailure, transientDelay, AUTH_POLL_MS, AUTH_BLIND_RETRY_MS } from "./transient";
@@ -21,10 +22,27 @@ function instruction(pending: Workflow["pending"]) {
 }
 
 type Role = "plan" | "execute" | "reviewer";
+type Settled = Extract<DeliveryRead, { kind: "settled" }>;
+export type RecoveryTrigger = "tick" | "restart" | "event" | "request";
+export type RecoveryDecision =
+  | { kind: "wait"; reason: string; nextCheckAt: number | null }
+  | { kind: "recover"; deliveryId: string; settled: Settled }
+  | { kind: "retry"; deliveryId: string }
+  | { kind: "decision"; reason: string };
+const MAX_RECOVERY_READS = 6;
+const wait = (reason: string, nextCheckAt: number | null = null): RecoveryDecision => ({ kind: "wait", reason, nextCheckAt });
+function modeLimit(w: Workflow, settings: Settings, pending: NonNullable<Workflow["pending"]>) {
+  return capabilities(w).automatic && (w.cycles >= settings.maxCycles ||
+    w.turns >= settings.maxTurns && !pendingCharged(pending));
+}
 
 /** What usage-limit and transient-error recovery needs from the engine. */
 export interface RecoveryHost {
   port(): Pick<WorkflowPort, "quotaAccount" | "inspect" | "authFingerprint">;
+  readOriginal(query: DeliveryQuery): Promise<DeliveryRead>;
+  readLatest(agentId: string): Promise<Pick<NonNullable<Settled["history"]>, "turnId" | "messageIds" | "messageTurns">>;
+  /** Follow-up and protected result deliveries have their own observers and senders. */
+  protectedDelivery(w: Workflow): boolean;
   now(): number;
   settings(): Promise<Settings>;
   touch(w: Workflow, detail: string): void;
@@ -42,6 +60,146 @@ export interface RecoveryHost {
  */
 export class Recovery {
   constructor(private readonly host: RecoveryHost) {}
+
+  candidate(w: Workflow) {
+    const { pending } = w;
+    const mode = capabilities(w);
+    if (!(mode.automatic || mode.standalone) || this.host.protectedDelivery(w) || !pending ||
+        w.plan?.compactionError || [w.plan, w.execute, w.reviewer].some(member => member?.compaction) ||
+        !["active", "error"].includes(w.status) && !(w.status === "paused" && (w.quotaPause || w.transientPause)) ||
+        w.asker || w.held || w.heldApproval || w.implementationReserved || w.planIssue ||
+        w.generalTransition || w.pushApprovalPending || w.managedPush || w.pushUnverified ||
+        (w.inbox && w.inbox.failureTurnId === undefined)) return null;
+    // A normal freshly queued, running or just-sent delivery remains with the existing engine path.
+    if (w.status === "active" && !w.recoveryCheck?.delivery &&
+        !(w.recoveryCheck && pending.stage === "sending" && !w.recoveryCheck.reason.startsWith("후속 검토 원본 확인 대기"))) return null;
+    const member = w[pending.role];
+    if (!member?.workspaceId) return null;
+    const check = w.recoveryCheck?.delivery;
+    const deliveryId = pending.stage === "queued" && check?.retryId === pending.id ? check.deliveryId :
+      pending.stage === "queued" && pending.retry ? pending.sourcePendingId ?? pending.id : pending.id;
+    const failureTurn = w.inbox?.failureTurnId ?? (check?.deliveryId === deliveryId ? check.ending?.turnId : undefined);
+    const eventKey = this.eventKey(pending.sourcePendingId ?? pending.id, failureTurn || deliveryId);
+    return { pending, member, deliveryId, eventKey, failureTurn };
+  }
+
+  due(w: Workflow): number | null {
+    const item = this.candidate(w);
+    if (!item || w.quotaPause || w.transientPause) return null;
+    const check = w.recoveryCheck;
+    if (check?.delivery && check.delivery.eventKey !== item.eventKey) return 0;
+    if (check?.delivery?.stopped || (check?.attempts ?? 0) >= MAX_RECOVERY_READS) return null;
+    return check?.nextCheckAt ?? 0;
+  }
+
+  eventKey(logicalId: string, turnKey: string) {
+    return createHash("sha256").update(JSON.stringify([logicalId, turnKey])).digest("hex");
+  }
+
+  observe(w: Workflow, eventKey: string, category: string, decision: RecoveryDecision["kind"], reason: string,
+    options: Partial<Pick<RecoveryDiagnostic, "receivedAt" | "closed" | "unattended" | "duplicate" | "manuallyRedelivered">> = {}) {
+    const summary = (w.recoveryDiagnostics ??= { current: null, recent: [] });
+    if (summary.recent.some(event => event.eventKey === eventKey)) return;
+    if (summary.current && summary.current.eventKey !== eventKey) {
+      summary.recent.unshift({ ...summary.current, closed: true, unattended: false });
+      summary.recent.length = Math.min(summary.recent.length, 32);
+    }
+    const previous = summary.current?.eventKey === eventKey ? summary.current : null;
+    const current: RecoveryDiagnostic = {
+      eventKey, category: previous?.category ?? category, observedAt: previous?.observedAt ?? this.host.now(),
+      decision, reason, receivedAt: previous?.receivedAt ?? null, closed: false, unattended: false,
+      duplicate: previous?.duplicate ?? false, manuallyRedelivered: previous?.manuallyRedelivered ?? false,
+      ...options,
+    };
+    summary.current = current;
+    if (current.closed) {
+      summary.recent.unshift(current);
+      summary.recent.length = Math.min(summary.recent.length, 32);
+      summary.current = null;
+    }
+  }
+
+  async reconcile(w: Workflow, trigger: RecoveryTrigger): Promise<RecoveryDecision> {
+    const item = this.candidate(w);
+    if (!item) return wait("owned-or-stopped");
+    const { pending, deliveryId, member, eventKey, failureTurn } = item;
+    const now = this.host.now();
+    const reservation = w.quotaPause ?? w.transientPause;
+    if (reservation) {
+      const reason = w.quotaPause ? "quota-reserved" : "transient-reserved";
+      this.observe(w, eventKey, "delivery-recovery", "wait", reason);
+      return wait(reason, reservation.nextCheckAt);
+    }
+    const previous = w.recoveryCheck;
+    const saved: NonNullable<NonNullable<Workflow["recoveryCheck"]>["delivery"]> =
+      previous?.delivery?.eventKey === eventKey ? { ...previous.delivery } :
+      { eventKey, deliveryId, agentId: member.id,
+        ...(failureTurn ? { ending: { turnId: failureTurn, outcome: "failed" as const } } : {}) };
+    const attempts = previous?.delivery && previous.delivery.eventKey !== eventKey ? 0 : previous?.attempts ?? 0;
+    const finishWait = (reason: string, count = attempts, decision: "wait" | "decision" = "wait"): RecoveryDecision => {
+      const exhausted = count >= MAX_RECOVERY_READS && decision === "wait";
+      const code = exhausted ? (reason === "retry-preflight" ? "retry-preflight-exhausted" : reason) : reason;
+      const nextCheckAt = decision === "decision" || exhausted ? null :
+        Math.max(now + transientDelay(count - 1), saved.failure?.quotaRetryAt ?? 0);
+      w.recoveryCheck = { attempts: count, reason: code, lastCheckedAt: count === attempts ? previous?.lastCheckedAt ?? now : now,
+        nextCheckAt: nextCheckAt ?? now, delivery: { ...saved, stopped: nextCheckAt === null } };
+      this.observe(w, eventKey, "delivery-recovery", exhausted ? "decision" : decision, code,
+        { unattended: false });
+      return nextCheckAt === null ? { kind: "decision", reason: code } : wait(code, nextCheckAt);
+    };
+    // A request from an unproven chat uses the same persisted deadline and read budget as a tick.
+    if (saved.stopped || attempts >= MAX_RECOVERY_READS)
+      return { kind: "decision", reason: previous?.reason ?? "lookup-exhausted" };
+    if (trigger !== "event" && previous && (!previous.delivery || previous.delivery.eventKey === eventKey) && previous.nextCheckAt > now)
+      return wait(previous.reason, previous.nextCheckAt);
+    if (trigger === "request" && saved.failure) return wait("retry-preflight", previous?.nextCheckAt ?? now);
+    const snapshot = await this.host.port().inspect(member.id).catch(() => null);
+    if (!snapshot) return finishWait("recipient-unavailable", attempts + 1);
+    if (snapshot.archived || snapshot.permission) return finishWait(snapshot.archived ? "recipient-archived" : "permission", attempts, "decision");
+    if (snapshot.activeTurn || ["running", "initializing"].includes(snapshot.status)) return finishWait("recipient-running", attempts);
+    if (saved.failure && trigger !== "event") {
+      const settings = await this.host.settings();
+      const quotaRetryAt = saved.failure.quotaRetryAt;
+      if (modeLimit(w, settings, pending) || (quotaRetryAt === undefined ? !settings.autoResumeTransient : !settings.autoResumeQuota))
+        return finishWait("retry-policy", attempts, "decision");
+      if (quotaRetryAt !== undefined && now < quotaRetryAt) return finishWait("quota-unexpired", attempts);
+      const latest = await this.host.readLatest(member.id).catch(() => null);
+      if (!latest?.turnId) return finishWait("completion-unproven", attempts + 1);
+      if (latest.turnId !== saved.failure.turnId) return finishWait("manual-turn-unattributed", attempts + 1, "decision");
+      if (!latest.messageIds.includes(saved.failure.receiptId)) return finishWait("turn-ambiguous", attempts + 1);
+      // A successful preflight consumes its slot even when the normal sender later waits for a writer.
+      finishWait("recipient-preflight-confirmed", attempts + 1);
+      return { kind: "retry", deliveryId };
+    }
+    const query: DeliveryQuery = { agentId: member.id, deliveryId,
+      ...(pending.id === deliveryId ? { deliveryHash: pending.deliveryHash } : {}),
+      ...(saved.ending ? { ended: saved.ending } : {}) };
+    const read = await this.host.readOriginal(query).catch(() => ({ kind: "waiting", reason: "read-failed" } as const));
+    if (read.kind === "waiting") return finishWait(read.reason, attempts + 1);
+    const { receiptId, turnId, history, outcome } = read;
+    if (!receiptId || !turnId || !history.key || history.maintenance || !history.messageIds.includes(receiptId) ||
+        (receiptId !== deliveryId && (!query.deliveryHash || createHash("sha256").update(history.request ?? "").digest("hex") !== query.deliveryHash)) ||
+        (history.messageTurns && history.messageTurns[receiptId] !== turnId) || (history.turnId && history.turnId !== turnId) ||
+        (query.ended && (query.ended.turnId !== turnId || query.ended.outcome !== outcome)))
+      return finishWait("turn-ambiguous", attempts + 1);
+    if (outcome === "completed") {
+      if (!history.text.trim() || history.failed !== null) return finishWait("history-incomplete", attempts + 1);
+      if (w.processed.includes(history.key)) return finishWait("original-already-consumed", attempts + 1, "decision");
+      return { kind: "recover", deliveryId, settled: read };
+    }
+    if (outcome === "canceled") return finishWait("turn-canceled", attempts + 1, "decision");
+    const settings = await this.host.settings();
+    const failure = history.failed ?? w.inbox?.failed ?? "";
+    const failureCode = history.failureCode ?? w.inbox?.failureCode;
+    const limit = this.quotaLimit(w, pending.role, failure, failureCode, w.inbox?.failureObservedAt);
+    if (limit && (!settings.autoResumeQuota || limit.retryAt === null)) return finishWait("quota-unresolved", attempts + 1, "decision");
+    if (!limit && (!settings.autoResumeTransient || !transientFailure(failure, failureCode)))
+      return finishWait("retry-policy", attempts + 1, "decision");
+    if (modeLimit(w, settings, pending)) return finishWait("retry-budget", attempts + 1, "decision");
+    saved.failure = { turnId, receiptId, ...(limit?.retryAt != null ? { quotaRetryAt: limit.retryAt } : {}) };
+    // The latest-turn preflight is a separate budgeted read. Staging exact failure proof survives a restart.
+    return finishWait(limit?.retryAt != null && limit.retryAt > now ? "quota-unexpired" : "retry-preflight", attempts + 1);
+  }
   quotaBlocked(w: Workflow, role: Role): boolean {
     const reviewing = (role === "reviewer" && w.planReview.stage === "reviewing") ||
       (role === "plan" && w.planReview.stage === "revising");

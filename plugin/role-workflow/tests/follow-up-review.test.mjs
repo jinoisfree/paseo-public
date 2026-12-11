@@ -614,3 +614,63 @@ for (const kind of KINDS) {
     assert.equal((await x.follow()).stage, 'delivered');
   });
 }
+
+for (const evidence of ['saved identity', 'late first hook']) {
+  test(`reconciliation waits on an uncertain review ID and applies the original verdict once through ${evidence}`, async t => {
+  let now = Date.UTC(2026, 9, 14);
+  const x = await world('general', t, { now: () => now }), { f, planner } = x;
+  const queries = [];
+  f.port.readDeliveryTurn = async query => {
+    queries.push(query);
+    return { kind: 'waiting', reason: 'receipt-missing' };
+  };
+  const send = f.port.send;
+  let lost;
+  f.port.send = async (id, prompt, messageId) => {
+    await send(id, prompt, messageId);
+    if (prompt.includes('후속 계획을 읽기 전용으로 검증하세요')) {
+      lost = messageId;
+      throw Error('response lost after daemon accepted the send');
+    }
+  };
+  await x.submit([], '원본 송신 응답 유실');
+  const before = await f.live();
+  const reviewer = before.reviewer.id, review = before.followUp.pending;
+  assert.equal(review.stage, 'sending');
+  assert.equal(review.id, lost);
+  assert.equal(received(f, reviewer).filter(row => row.messageId === lost).length, 1);
+  const plannerBefore = received(f, planner).length;
+  const turnId = 'later-verified-review-outcome';
+  f.agents.get(reviewer).status = 'idle';
+  if (evidence === 'saved identity') {
+    await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+    assert.equal((await x.follow()).reviewAttempt.ending.turnId, turnId);
+  }
+  await f.restart();
+  const checks = evidence === 'saved identity' ? 1 : 6;
+  for (let i = 0; i < checks; i++) { now += 24 * 60 * 60_000; await f.engine.tick(); }
+  assert.ok(queries.every(query => query.deliveryId === lost));
+  assert.equal((await x.follow()).verdict, null);
+  assert.equal(received(f, reviewer).filter(row => row.messageId === lost).length, 1);
+  assert.equal(received(f, planner).length, plannerBefore);
+  assert.match((await f.live()).detail, /receipt-missing/);
+  const history = { key: 'late-original-review', turnId, text: block('result', { planReview: verdict(review.hash) }),
+    failed: null, messageIds: [lost], messageTurns: { [lost]: turnId } };
+  f.port.readDeliveryTurn = async query => query.deliveryId === lost && query.ended?.turnId === turnId
+    ? { kind: 'settled', receiptId: lost, turnId, outcome: 'completed', history }
+    : { kind: 'waiting', reason: 'receipt-missing' };
+  if (evidence === 'saved identity') {
+    now += 24 * 60 * 60_000;
+    await f.engine.tick();
+  } else {
+    await f.engine.deliveryEnded(reviewer, { turnId, outcome: 'completed' });
+  }
+  await f.restart(); await f.engine.tick();
+  const after = await f.live();
+  assert.equal(after.followUp.verdict.verdict, 'APPROVED');
+  assert.equal(after.followUp.round, 1);
+  assert.equal(after.processed.filter(key => key === history.key).length, 1);
+  assert.equal(received(f, planner).length, plannerBefore + 1);
+  assert.equal(received(f, reviewer).filter(row => row.messageId === lost).length, 1);
+});
+}

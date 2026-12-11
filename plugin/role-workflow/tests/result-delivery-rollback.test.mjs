@@ -1,8 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { WorkflowEngine } from "../server/engine.ts";
 import { createRepoProbe, git } from "../server/git.ts";
 import { ManagedPushRunner } from "../server/managed-push.ts";
@@ -84,6 +89,82 @@ async function generationFiles(f) {
   return (await readdir(path.join(f.dir, "result-delivery", f.id))).filter(name => /^[1-9][0-9]*\.json$/.test(name)).sort();
 }
 
+const runFile = promisify(execFile);
+const scripts = fileURLToPath(new URL("../../../scripts/", import.meta.url));
+const busyWorkflowProbe = `
+import json
+import os
+from pathlib import Path
+import sys
+
+scripts = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(scripts))
+import public_runtime
+assert Path(public_runtime.__file__).resolve() == scripts / 'public_runtime.py'
+
+stale_generation = sys.argv[2] if len(sys.argv) > 2 else None
+if stale_generation:
+    state = Path(os.environ['PASEO_HOME']) / 'role-workflow/state.json'
+    read_text = Path.read_text
+
+    def read_before_promotion(file, *args, **kwargs):
+        text = read_text(file, *args, **kwargs)
+        if file == state:
+            print('state-read', flush=True)
+            assert sys.stdin.readline() == 'continue\\n'
+        return text
+
+    Path.read_text = read_before_promotion
+
+try:
+    blocked = public_runtime.busy_workflows(Path.home())
+except ValueError as error:
+    if not stale_generation or str(error) != f'Cannot read result-delivery generation {stale_generation}; update refused':
+        raise
+    print(json.dumps({'refused': str(error)}))
+else:
+    print(json.dumps({'blocked': blocked}))
+`;
+
+async function updaterProbe(f) {
+  const home = path.join(f.dir, "home");
+  const paseoHome = path.join(home, ".paseo");
+  await mkdir(paseoHome, { recursive: true });
+  await symlink(f.dir, path.join(paseoHome, "role-workflow"), "dir");
+  await symlink(path.basename(f.file), path.join(f.dir, "state.json"));
+  return staleGeneration => runFile("python3", ["-I", "-B", "-c", busyWorkflowProbe, scripts,
+    ...(staleGeneration === undefined ? [] : [String(staleGeneration)])], {
+    cwd: home, env: { PATH: process.env.PATH, HOME: home, PASEO_HOME: paseoHome }, timeout: 15_000,
+  });
+}
+
+async function assertUpdaterBlock(probe, blocked) {
+  const { stdout, stderr } = await probe();
+  assert.equal(stderr, "");
+  assert.deepEqual(JSON.parse(stdout), { blocked });
+}
+
+async function assertStalePointerRefused(probe, number, promote) {
+  const observation = probe(number);
+  const lines = createInterface({ input: observation.child.stdout });
+  try {
+    const [line] = await Promise.race([
+      once(lines, "line"),
+      observation.then(() => assert.fail("the updater exited before reading the state")),
+    ]);
+    assert.equal(line, "state-read");
+    await promote();
+  } finally {
+    observation.child.stdin.end("continue\n");
+    lines.close();
+  }
+  const { stdout, stderr } = await observation;
+  assert.equal(stderr, "");
+  assert.deepEqual(JSON.parse(stdout.slice("state-read\n".length)), {
+    refused: `Cannot read result-delivery generation ${number}; update refused`,
+  });
+}
+
 test("usage-only saves retain one generation and keep both sides readable during pointer replacement", async t => {
   const { f, executor } = await start(t);
   const initial = (await generation(f)).value;
@@ -114,6 +195,38 @@ test("usage-only saves retain one generation and keep both sides readable during
   }
   assert.deepEqual(after, Array(8).fill(1));
   assert.deepEqual(during, Array(8).fill(2));
+  assert.equal(f.sent.length, 1);
+});
+
+test("four failed state writes preserve the active pointer and bound uncommitted generations", async t => {
+  const { f, executor } = await start(t);
+  const active = await generation(f);
+  const write = f.engine.store.write.bind(f.engine.store);
+  let failures = 0;
+  f.engine.store.write = async db => {
+    const match = marker.exec(db.workflows.find(row => row.id === f.id).detail);
+    assert.ok(match);
+    const proposed = `${match[1]}.json`;
+    assert.notEqual(proposed, path.basename(active.file));
+    assert.equal(createHash("sha256").update(await readFile(path.join(path.dirname(active.file), proposed))).digest("hex"), match[2]);
+    assert.deepEqual(await generationFiles(f), [path.basename(active.file), proposed].sort());
+    failures++;
+    throw Object.assign(new Error("injected state write ENOSPC"), { code: "ENOSPC" });
+  };
+  for (const usage of [0.11, 0.12, 0.13, 0.14]) {
+    f.agents.get(executor).usage = usage;
+    await assert.rejects(() => f.engine.tick(), { code: "ENOSPC" });
+    assert.deepEqual((await generation(f)).bytes, active.bytes);
+    assert.ok((await generationFiles(f)).length <= 2);
+  }
+  assert.equal(failures, 4);
+  assert.equal(f.sent.length, 1);
+
+  f.engine.store.write = write;
+  await f.engine.tick();
+  const committed = await generation(f);
+  assert.equal(committed.value.workflow.execute.usage, 0.14);
+  assert.deepEqual(await generationFiles(f), [path.basename(committed.file)]);
   assert.equal(f.sent.length, 1);
 });
 
@@ -768,16 +881,102 @@ test("distinct question continuations, their replies, and the original result su
   assert.deepEqual(await list(), finished);
   assert.deepEqual((await generation(f)).bytes, active.bytes);
 
-  // Earlier builds could restart generation numbering below retained history.
-  const legacyHistory = { ...historyRecord, generation: active.value.generation + 5 };
-  const orphanEnd = { ...legacyHistory, generation: legacyHistory.generation + 1, deliveryId: active.value.deliveryId };
-  const legacyFile = path.join(locker, `${legacyHistory.generation}.json`);
-  await writeFile(legacyFile, JSON.stringify(legacyHistory));
-  await writeFile(path.join(locker, `${orphanEnd.generation}.json`), JSON.stringify(orphanEnd));
+  // Seed the independently reproduced legacy ordering and an uncommitted end of the active delivery.
+  const legacyHistory = { ...historyRecord, generation: 37 };
+  const legacyActive = { ...active.value, generation: 33 };
+  const orphanEnd = { ...legacyHistory, generation: 38, deliveryId: active.value.deliveryId };
+  const legacyFile = path.join(locker, "37.json");
+  const legacyActiveFile = path.join(locker, "33.json");
+  const legacyHistoryBytes = Buffer.from(JSON.stringify(legacyHistory));
+  const legacyActiveBytes = Buffer.from(JSON.stringify(legacyActive));
   await rm(historyPath);
-  await f.restart();
+  await rm(active.file);
+  await writeFile(legacyFile, legacyHistoryBytes);
+  await writeFile(legacyActiveFile, legacyActiveBytes);
+  await writeFile(path.join(locker, "38.json"), JSON.stringify(orphanEnd));
+  const legacyState = JSON.parse(await readFile(f.file, "utf8"));
+  legacyState.workflows.find(row => row.id === f.id).detail = active.row.detail.replace(marker,
+    `[result-delivery:v1:33:${createHash("sha256").update(legacyActiveBytes).digest("hex")}]`);
+  await f.restart(legacyState);
   assert.deepEqual(await list(), finished);
-  assert.deepEqual(await generationFiles(f), [legacyFile, active.file].map(file => path.basename(file)).sort());
+  assert.deepEqual(await generationFiles(f), ["33.json", "37.json"]);
+
+  const probe = await updaterProbe(f);
+  const blocked = [active.row.number];
+  await assertUpdaterBlock(probe, blocked);
+  const write = f.engine.store.write.bind(f.engine.store);
+  let replacements = 0;
+  f.engine.store.write = async db => {
+    const previous = await generation(f);
+    const proposed = marker.exec(db.workflows.find(row => row.id === f.id).detail);
+    assert.ok(proposed);
+    assert.ok(Number(proposed[1]) > 37);
+    assert.notEqual(proposed[1], String(previous.value.generation));
+    assert.deepEqual(await generationFiles(f), ["37.json", path.basename(previous.file), `${proposed[1]}.json`].sort());
+    await assertUpdaterBlock(probe, blocked);
+    await write(db);
+    assert.deepEqual(await readFile(previous.file), previous.bytes);
+    assert.equal((await generation(f)).value.generation, Number(proposed[1]));
+    await assertUpdaterBlock(probe, blocked);
+    replacements++;
+  };
+  const saveDiagnostic = async n => {
+    const recoveryDiagnostics = { current: null, recent: [{
+      eventKey: "fixture-delivery:fixture-failure", category: "ordinary", observedAt: 1_700_000_000_000,
+      decision: "recover", reason: "matched-receipt", receivedAt: 1_700_000_000_000 + n,
+      closed: true, unattended: false, duplicate: false, manuallyRedelivered: false,
+    }] };
+    await f.engine.serial(async () => {
+      (await f.live()).recoveryDiagnostics = recoveryDiagnostics;
+      await f.engine.save();
+    });
+    const saved = await generation(f);
+    assert.deepEqual(saved.value, { ...legacyActive, generation: saved.value.generation,
+      workflow: { ...legacyActive.workflow, recoveryDiagnostics } });
+    assert.deepEqual(await generationFiles(f), ["37.json", path.basename(saved.file)].sort());
+    assert.deepEqual(await readFile(legacyFile), legacyHistoryBytes);
+    await assertUpdaterBlock(probe, blocked);
+  };
+  await assertStalePointerRefused(probe, 33, () => saveDiagnostic(1));
+  await assertUpdaterBlock(probe, blocked);
+  for (const n of [2, 3, 4]) await saveDiagnostic(n);
+  assert.equal(replacements, 4);
+
+  const sentBeforeRollback = structuredClone(f.sent);
+  const rollback = await previousBuild("98816af4e7bc5317ecba0a6fda72693c8db4177b");
+  t.after(() => rollback.dispose());
+  for (const [name, build] of [["594b548", baseline], ["98816af", rollback]]) {
+    await f.restart(undefined, build.WorkflowEngine);
+    assert.deepEqual(await list(), finished);
+    await assertUpdaterBlock(probe, blocked);
+    const count = f.writes.length;
+    const other = { ...f.agents.get("A"), id: `old-${name}`, workspaceId: `old-space-${name}`, cwd: path.join(f.dir, name) };
+    f.agents.set(other.id, other);
+    await f.engine.enroll(other, f.config, {}, "general", true, 10);
+    assert.ok(f.writes.length > count, `${name} re-saved the state`);
+    assert.deepEqual(await list(), finished);
+    assert.deepEqual(await f.sent, sentBeforeRollback);
+    await f.restart();
+    assert.deepEqual(await list(), finished);
+    const restored = await generation(f);
+    assert.equal(restored.value.deliveryId, legacyActive.deliveryId);
+    assert.deepEqual(await generationFiles(f), ["37.json", path.basename(restored.file)].sort());
+    assert.deepEqual(await readFile(legacyFile), legacyHistoryBytes);
+    await assertUpdaterBlock(probe, blocked);
+  }
+
+  await finish(legacyActive.deliveryId, exactResult, "next-result");
+  await f.restart();
+  await f.engine.deliveryEnded(executor, { turnId: "next-result", outcome: "completed" });
+  await f.engine.tick();
+  assert.deepEqual(await list(), finished);
+  assert.deepEqual(f.sent.slice(0, -1), sentBeforeRollback);
+  assert.equal(f.sent.at(-1).id, "A");
+  assert.equal(reviews(f).length, 2);
+  assert.equal((await f.live()).processed.filter(key => key === "next-result-response").length, 1);
+  assert.equal(marker.test((await f.state()).detail), false);
+  assert.deepEqual(await generationFiles(f), ["37.json"]);
+  await assertUpdaterBlock(probe, []);
 });
 
 test("a reply's pending receipt can settle while another question continuation is running", async t => {
