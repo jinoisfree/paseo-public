@@ -1862,3 +1862,223 @@ test("REQ-69E0-26.AC-02-T1: a page far beyond the requested limit is still refus
   assert.deepEqual(await historicalPort(pages).delivery({ ended: { turnId: "turn-1", outcome: "completed" } }),
     { kind: "waiting", reason: "history-incomplete" });
 });
+
+// REQ-E14C-02: an executor's receiving turn may end with `continue`, then the product starts turns on
+// its own (background work finished) with no user message until one of them reports `result`.
+// Shape observed 2026-12-12 (evidence/timeline-shape-autonomous-turns.jsonl): 3 continue -> 4..8 continue -> 9 result.
+const E14C_ID = "e14c-delivery";
+const e14cBlock = (status) => `<paseo-workflow>{"status":"${status}","summary":"${status}"}</paseo-workflow>`;
+const e14cTool = (callId, extra = {}) => ({
+  item: { type: "tool_call", name: "Bash", callId, status: "completed", error: null,
+    detail: { type: "plain_text", text: "" }, ...extra },
+});
+function e14cTurn(turnId, status, { user, footer = false, body = `turn ${turnId} report` } = {}) {
+  const rows = [];
+  if (user) rows.push({ item: { type: "user_message", ...user } });
+  rows.push(e14cTool(`${turnId}-tool`));
+  rows.push({ item: { type: "reasoning", text: "thinking" } });
+  rows.push({ item: { type: "assistant_message", text: status ? `${body}\n${e14cBlock(status)}` : body },
+    ...(footer ? { turnMetrics: [{ label: "Model", value: "model" }] } : {}) });
+  return rows.map((row) => ({ ...row, turnId }));
+}
+const e14cReceipt = (turnId, status, options = {}) =>
+  e14cTurn(turnId, status, { user: { text: "구현 지시", clientMessageId: E14C_ID }, ...options });
+function e14cObserved({ footer = false } = {}) {
+  return [
+    { item: { type: "user_message", text: "earlier", messageId: "earlier" }, turnId: "turn-2" },
+    { item: { type: "assistant_message", text: "earlier reply" }, turnId: "turn-2" },
+    ...e14cReceipt("turn-3", "continue"),
+    ...[4, 5, 6, 7, 8].flatMap((n) => e14cTurn(`turn-${n}`, "continue")),
+    ...e14cTurn("turn-9", "result", { footer }),
+  ];
+}
+const e14cRead = (rows, query = {}, sizes, transform = () => {}) => {
+  const pages = historicalPages(rows, sizes);
+  transform(pages);
+  return historicalPort(pages).delivery({ deliveryId: E14C_ID, ...query });
+};
+const e14cSpan = (rows, from, to) => {
+  const start = rows.findIndex((row) => row.turnId === from && row.item.type === "user_message");
+  const end = rows.findLastIndex((row) => row.turnId === to) + 1;
+  return rows.slice(start, end);
+};
+const e14cHistory = (span) => readTurn(span.map((row) => row.item), "/repo", span.map((row) => row.turnId));
+
+test("T02-1 REQ-E14C-02.AC-01: autonomous turns after a continue receipt settle on the latest result turn", async () => {
+  const rows = e14cObserved();
+  const ended = { turnId: "turn-9", outcome: "completed" };
+  const result = await e14cRead(rows, { ended });
+  assert.equal(result.kind, "settled", JSON.stringify(result));
+  assert.equal(result.turnId, "turn-9");
+  assert.equal(result.outcome, "completed");
+  assert.equal(result.receiptId, E14C_ID);
+  assert.ok(result.history.text.trimEnd().endsWith(e14cBlock("result")));
+  assert.deepEqual(result.history, e14cHistory(e14cSpan(rows, "turn-3", "turn-9")));
+  // The same history read across page boundaries.
+  assert.deepEqual(await e14cRead(rows, { ended }, [5, 7, 9, 100]), result);
+});
+
+test("T02-2 REQ-E14C-02.AC-02/03: each turn keeps its own completion proof and an earlier block never settles", async () => {
+  const unproven = { kind: "waiting", reason: "completion-unproven" };
+  const ambiguous = { kind: "waiting", reason: "turn-ambiguous" };
+  const footed = e14cObserved({ footer: true });
+  const expected = {
+    kind: "settled", receiptId: E14C_ID, turnId: "turn-9", outcome: "completed",
+    history: e14cHistory(e14cSpan(footed, "turn-3", "turn-9")),
+  };
+  // A hook on another turn of the span is not ambiguous; the result turn's own footer proves it.
+  for (const turnId of ["turn-3", "turn-5", "turn-8"])
+    assert.deepEqual(await e14cRead(footed, { ended: { turnId, outcome: "completed" } }), expected);
+  assert.deepEqual(await e14cRead(footed), expected);
+  // Without the result turn's proof the delivery waits instead of returning turn 3's continue.
+  const bare = e14cObserved();
+  for (const turnId of ["turn-3", "turn-8"])
+    assert.deepEqual(await e14cRead(bare, { ended: { turnId, outcome: "completed" } }), unproven);
+  assert.deepEqual(await e14cRead(bare), unproven);
+  // A hook outside the span stays ambiguous, before the receipt or in a later user turn.
+  const later = [...footed, ...e14cTurn("turn-10", "result", { user: { text: "다른 요청", messageId: "other" } })];
+  for (const turnId of ["turn-2", "turn-10"])
+    assert.deepEqual(await e14cRead(later, { ended: { turnId, outcome: "completed" } }), ambiguous);
+  assert.deepEqual(await e14cRead(later, { ended: { turnId: "turn-9", outcome: "completed" } }), expected);
+});
+
+test("T02-3 REQ-E14C-02.AC-04: a running turn inside the span, or a row-less one past its end, is running", async () => {
+  const running = { kind: "waiting", reason: "running" };
+  const rows = e14cObserved({ footer: true });
+  const ended = { turnId: "turn-9", outcome: "completed" };
+  const active = (turnId) => (pages) => { pages[0].agent.activeTurn = { turnId }; };
+  for (const turnId of ["turn-3", "turn-6", "turn-9", "turn-10"])
+    assert.deepEqual(await e14cRead(rows, { ended }, undefined, active(turnId)), running);
+  // With a later user request after the span, a row-less running turn belongs to that request.
+  const later = [...rows, ...e14cTurn("turn-10", "result", { user: { text: "다른 요청", messageId: "other" } })];
+  const settled = await e14cRead(later, { ended }, undefined, active("turn-11"));
+  assert.equal(settled.kind, "settled");
+  assert.equal(settled.turnId, "turn-9");
+});
+
+test("T02-4 REQ-E14C-02.AC-05: a block-less autonomous turn after the result does not displace it", async () => {
+  const receiptOnly = (rows) => {
+    const span = e14cSpan(rows, "turn-3", "turn-3");
+    return e14cHistory(span);
+  };
+  const rows = [...e14cReceipt("turn-3", "result"), ...e14cTurn("turn-4", null, { body: "turn 4 after-note" })];
+  const ended = { turnId: "turn-3", outcome: "completed" };
+  const result = await e14cRead(rows, { ended });
+  assert.deepEqual(result, { kind: "settled", receiptId: E14C_ID, ...ended, history: receiptOnly(rows) });
+  assert.ok(result.history.text.trimEnd().endsWith(e14cBlock("result")));
+  assert.ok(!result.history.text.includes("turn 4"));
+  // A hook on the trailing turn proves only that turn; the result turn needs its own proof.
+  assert.deepEqual(await e14cRead(rows, { ended: { turnId: "turn-4", outcome: "completed" } }),
+    { kind: "waiting", reason: "completion-unproven" });
+  rows[e14cSpan(rows, "turn-3", "turn-3").length - 1].turnMetrics = [{ label: "Model", value: "model" }];
+  assert.deepEqual(await e14cRead(rows, { ended: { turnId: "turn-4", outcome: "completed" } }), result);
+  // No block anywhere in the span: the receiving turn alone, as before.
+  const blockless = [...e14cReceipt("turn-3", null), ...e14cTurn("turn-4", null, { body: "turn 4 after-note" })];
+  assert.deepEqual(await e14cRead(blockless, { ended }),
+    { kind: "settled", receiptId: E14C_ID, ...ended, history: receiptOnly(blockless) });
+});
+
+test("T02-5 REQ-E14C-02.AC-07/08: completeness, failed hooks, reused numbers and unnumbered rows bound the span", async () => {
+  const incomplete = { kind: "waiting", reason: "history-incomplete" };
+  const unproven = { kind: "waiting", reason: "completion-unproven" };
+  const ambiguous = { kind: "waiting", reason: "turn-ambiguous" };
+  const ended = { turnId: "turn-9", outcome: "completed" };
+  const inTurn = (rows, turnId, row) => rows.splice(rows.findIndex((r) => r.turnId === turnId) + 1, 0, { ...row, turnId });
+  // Incomplete rows anywhere between the receipt and the result turn.
+  for (const row of [
+    { item: { type: "error", message: "tool crashed" } },
+    e14cTool("still-running", { status: "running" }),
+    { item: { type: "compaction", status: "loading" } },
+  ]) {
+    const rows = e14cObserved();
+    inTurn(rows, "turn-6", row);
+    assert.deepEqual(await e14cRead(rows, { ended }), incomplete);
+  }
+  // A failed or canceled hook for a later turn is not its completion, even with a footer.
+  for (const outcome of ["failed", "canceled"]) {
+    assert.deepEqual(await e14cRead(e14cObserved({ footer: true }), { ended: { turnId: "turn-9", outcome } }), unproven);
+    assert.deepEqual(await e14cRead(e14cObserved(), { ended: { turnId: "turn-9", outcome } }), unproven);
+    // The receiving turn's own failure is still bound as before.
+    const receipt = [...e14cReceipt("turn-3", "continue"), ...e14cTurn("turn-4", null)];
+    const failed = await e14cRead(receipt, { ended: { turnId: "turn-3", outcome } });
+    assert.equal(failed.kind, "settled");
+    assert.equal(failed.turnId, "turn-3");
+    assert.equal(failed.outcome, outcome);
+  }
+  // A span turn's number reused before the receipt or after the span.
+  const before = e14cObserved({ footer: true });
+  before[0].turnId = before[1].turnId = "turn-5";
+  assert.deepEqual(await e14cRead(before, { ended }), ambiguous);
+  const after = [...e14cObserved({ footer: true }),
+    ...e14cTurn("turn-5", "note", { user: { text: "다른 요청", messageId: "other" } })];
+  assert.deepEqual(await e14cRead(after, { ended }), ambiguous);
+  // A row without a turn ID ends the span; nothing after it is read.
+  const unnumbered = [
+    ...e14cReceipt("turn-3", "continue"),
+    ...e14cTurn("turn-4", "continue", { footer: true, body: "turn 4 report" }),
+    ...e14cTurn("turn-5", null, { body: "turn 5 note" }),
+    { item: { type: "assistant_message", text: "unbound display row" } },
+    ...e14cTurn("turn-6", "result", { footer: true, body: "turn 6 report" }),
+  ];
+  const settled = await e14cRead(unnumbered);
+  assert.deepEqual(settled, {
+    kind: "settled", receiptId: E14C_ID, turnId: "turn-4", outcome: "completed",
+    history: e14cHistory(e14cSpan(unnumbered, "turn-3", "turn-4")),
+  });
+  assert.ok(!settled.history.text.includes("turn 6") && !settled.history.text.includes("unbound"));
+  assert.deepEqual(await e14cRead(unnumbered, { ended: { turnId: "turn-6", outcome: "completed" } }), ambiguous);
+  // An unnumbered row right after the result turn may belong to it.
+  const adjacent = unnumbered.filter((row) => row.turnId !== "turn-5");
+  assert.deepEqual(await e14cRead(adjacent), ambiguous);
+});
+
+test("T02-7 REQ-E14C-02.AC-09: a later user turn's result, changes and pushes never join the delivery", async () => {
+  const { push } = asyncPushTurn();
+  const userTurn = (turnId) => [
+    { item: { type: "user_message", text: "다른 요청", messageId: "other" }, turnId },
+    { item: { type: "tool_call", name: "edit", callId: "later-edit", status: "completed", error: null,
+      detail: { type: "edit", filePath: "/repo/a.txt" } }, turnId },
+    { item: push, turnId },
+    { item: { type: "assistant_message", text: `turn 5 pushed\n${e14cBlock("result")}` }, turnId },
+  ];
+  const rows = [
+    ...e14cReceipt("turn-3", "continue"),
+    ...e14cTurn("turn-4", "continue", { footer: true }),
+    ...userTurn("turn-5"),
+  ];
+  // The fixture's later turn would carry evidence if it were read.
+  const all = readTurn(rows.map((row) => row.item), "/repo", rows.map((row) => row.turnId));
+  assert.ok(all.evidence.changed && all.evidence.pushes.length === 1);
+  const expected = {
+    kind: "settled", receiptId: E14C_ID, turnId: "turn-4", outcome: "completed",
+    history: e14cHistory(e14cSpan(rows, "turn-3", "turn-4")),
+  };
+  for (const query of [{}, { ended: { turnId: "turn-4", outcome: "completed" } }, { ended: { turnId: "turn-3", outcome: "completed" } }]) {
+    const result = await e14cRead(rows, query);
+    assert.deepEqual(result, expected);
+    assert.ok(result.history.text.trimEnd().endsWith(e14cBlock("continue")));
+    assert.ok(!result.history.text.includes("turn 5"));
+    assert.equal(result.history.request, "구현 지시");
+    assert.deepEqual(result.history.messageIds, [E14C_ID]);
+    assert.equal(result.history.evidence.changed, false);
+    assert.deepEqual(result.history.evidence.pushes, []);
+  }
+  assert.deepEqual(await e14cRead(rows, { ended: { turnId: "turn-5", outcome: "completed" } }),
+    { kind: "waiting", reason: "turn-ambiguous" });
+  // A receiving turn followed directly by a user turn: only the receiving turn is read.
+  const receiptOnly = [...e14cReceipt("turn-3", "continue", { footer: true }), ...userTurn("turn-4")];
+  const ended = { turnId: "turn-3", outcome: "completed" };
+  for (const query of [{}, { ended }]) {
+    const result = await e14cRead(receiptOnly, query);
+    assert.deepEqual(result, {
+      kind: "settled", receiptId: E14C_ID, ...ended,
+      history: e14cHistory(e14cSpan(receiptOnly, "turn-3", "turn-3")),
+    });
+    assert.ok(result.history.text.trimEnd().endsWith(e14cBlock("continue")));
+    assert.ok(!result.history.text.includes("turn 5"));
+    assert.equal(result.history.evidence.changed, false);
+    assert.deepEqual(result.history.evidence.pushes, []);
+  }
+  assert.deepEqual(await e14cRead(receiptOnly, { ended: { turnId: "turn-4", outcome: "completed" } }),
+    { kind: "waiting", reason: "turn-ambiguous" });
+});

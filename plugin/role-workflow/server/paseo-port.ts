@@ -321,6 +321,38 @@ function deliveryGroupEnd(
   return end;
 }
 
+type DeliveryTurn = { turnId: string; start: number; end: number };
+
+/** A turn's own final reply carries the workflow status block. */
+function endsWithStatusBlock(entries: DeliveryEntry[], { start, end }: DeliveryTurn): boolean {
+  const final = entries.slice(start, end).findLast(({ item }) => item.type === "assistant_message");
+  return final?.item.type === "assistant_message" && final.item.text.includes("<paseo-workflow>");
+}
+
+/**
+ * The receiving turn and the numbered turns the product then started on its own (no user message),
+ * up to the first turn holding a user message, an entry without a turn ID, or the end of history.
+ */
+function deliverySpan(
+  entries: DeliveryEntry[],
+  receipt: DeliveryTurn,
+): DeliveryTurn[] | undefined {
+  const span = [receipt];
+  let start = receipt.end;
+  while (start < entries.length) {
+    const turnId = entries[start].turnId;
+    if (!turnId?.trim()) break;
+    let end = start + 1;
+    while (end < entries.length && entries[end].turnId === turnId) end++;
+    if (entries.slice(start, end).some(({ item }) => item.type === "user_message")) break;
+    // A reused number cannot tell which rows belong to this delivery.
+    if (deliveryGroupEnd(entries, start, turnId, true) === undefined) return;
+    span.push({ turnId, start, end });
+    start = end;
+  }
+  return span;
+}
+
 function readDeliveryGroup(
   entries: DeliveryEntry[],
   source: number,
@@ -334,14 +366,29 @@ function readDeliveryGroup(
   // A failed/canceled hook can identify the outcome without borrowing unbound
   // display text (Paseo's failure display row itself can have no turn ID).
   const unsuccessfulHook = query.ended?.turnId === turnId && query.ended.outcome !== "completed";
-  const end = deliveryGroupEnd(entries, source, turnId, unsuccessfulHook);
-  if (end === undefined) return { kind: "waiting", reason: "turn-ambiguous" };
-  if (page.agent.activeTurn?.turnId === turnId)
+  const receiptEnd = deliveryGroupEnd(entries, source, turnId, unsuccessfulHook);
+  if (receiptEnd === undefined) return { kind: "waiting", reason: "turn-ambiguous" };
+  const span = deliverySpan(entries, { turnId, start: source, end: receiptEnd });
+  if (!span) return { kind: "waiting", reason: "turn-ambiguous" };
+  const spanEnd = span.at(-1)!.end;
+  const active = page.agent.activeTurn?.turnId;
+  // A running turn with no rows yet can only continue this delivery when nothing follows the span.
+  if (active && (span.some((turn) => turn.turnId === active) ||
+      (spanEnd === entries.length && !entries.some((entry) => entry.turnId === active))))
     return { kind: "waiting", reason: "running" };
-  if (query.ended && query.ended.turnId !== turnId)
+  if (query.ended && !span.some((turn) => turn.turnId === query.ended!.turnId))
     return { kind: "waiting", reason: "turn-ambiguous" };
-  const group = entries.slice(source, end);
-  const outcome = deliveryOutcome(group, turnId, query.ended);
+  // The newest turn whose final reply holds a status block owns the result; never an earlier block.
+  const result = span.findLast((turn) => endsWithStatusBlock(entries, turn)) ?? span[0];
+  // As for the receiving turn, a row without a turn ID right after the result may belong to it.
+  if (result !== span[0] && result.end < entries.length && !entries[result.end].turnId?.trim())
+    return { kind: "waiting", reason: "turn-ambiguous" };
+  const group = entries.slice(source, result.end);
+  // Only a completed hook proves a later turn; failures and cancellations bind the receiving turn alone.
+  if (result !== span[0] && query.ended?.turnId === result.turnId && query.ended.outcome !== "completed")
+    return { kind: "waiting", reason: "completion-unproven" };
+  const ended = result === span[0] || query.ended?.outcome === "completed" ? query.ended : undefined;
+  const outcome = deliveryOutcome(entries.slice(result.start, result.end), result.turnId, ended);
   if (!outcome) return { kind: "waiting", reason: "completion-unproven" };
   if (outcome === "completed" && !turnItemsComplete(group))
     return { kind: "waiting", reason: "history-incomplete" };
@@ -352,7 +399,7 @@ function readDeliveryGroup(
   );
   if (outcome === "completed" && !history.text.trim())
     return { kind: "waiting", reason: "history-incomplete" };
-  return { kind: "settled", receiptId, turnId, outcome, history };
+  return { kind: "settled", receiptId, turnId: result.turnId, outcome, history };
 }
 
 function deliveryPageCovered(page: HistoricalPage): boolean {
