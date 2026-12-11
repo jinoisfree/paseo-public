@@ -365,3 +365,27 @@ test('a plan block may carry branches and sub-agent runs without breaking an ord
   assert.equal(w.subagents ?? null, null, 'branches in an ordinary task do not turn it into parallel development');
   assert.match(block('result', { subagentRuns: [] }), /subagentRuns/);
 });
+
+// REQ-69E0-04: the card sends its whole branch selection; a branch it leaves out runs like the executor.
+async function reserve(f, subagents) {
+  return f.engine.selectExecutor(f.id, { ...choice, start: true, review: { enabled: false }, placement: 'wait', ...(subagents ? { subagents } : {}) });
+}
+const pickA = { model: 'builder', thinking: 'high' }, pickB = { model: 'builder', thinking: '' };
+test('REQ-04.AC-01-T1: a sent branch selection replaces the stored one instead of merging', async t => {
+  const { f } = await parallelTask(t);
+  assert.equal((await reserve(f, { A: pickA, B: pickB })).ok, true);
+  assert.deepEqual((await f.live()).subagents.choices, { A: pickA, B: pickB });
+  const again = await reserve(f, { A: pickA });
+  assert.equal(again.ok, true, again.detail);
+  assert.deepEqual((await f.live()).subagents.choices, { A: pickA });
+  assert.equal((await reserve(f, {})).ok, true);
+  assert.deepEqual((await f.live()).subagents.choices, {});
+});
+
+test('REQ-04.AC-02-T1: a start without a branch selection keeps the stored one', async t => {
+  const { f } = await parallelTask(t);
+  assert.equal((await reserve(f, { A: pickA, B: pickB })).ok, true);
+  const again = await reserve(f);
+  assert.equal(again.ok, true, again.detail);
+  assert.deepEqual((await f.live()).subagents.choices, { A: pickA, B: pickB });
+});

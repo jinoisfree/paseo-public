@@ -251,3 +251,79 @@ window.root=createRoot(document.getElementById('root'));window.root.render(<App/
   await page.close();
 
 });
+
+// REQ-69E0-04: the card sends exactly the branches the user picked, and the server replaces its choices with them.
+// The fake server applies the agreed semantics (a present `subagents` replaces the stored choices) and refuses a stored
+// branch model that the chosen product does not offer, like the real start check.
+test('branch model picks are sent whole: reverted branches drop out and a product change leaves no stale pick', { timeout: 120000 }, async t => {
+  const bundle = await build({ stdin: { contents: `
+import React,{useState} from 'react';import {createRoot} from 'react-dom/client';import {ExecutorPicker} from './client/executor-picker';
+const q=new URLSearchParams(location.search);
+const catalogs={codex:[{id:'builder',label:'Builder',thinkingOptions:[{id:'high',label:'High'}]}],claude:[{id:'writer',label:'Writer',thinkingOptions:[{id:'max',label:'Max',isDefault:true}]}]};
+window.server={choices:q.has('saved')?{A:{model:'builder',thinking:'high'}}:{}};
+window.calls=[];window.w={id:'task',contract:10,mode:'federated',status:'needs_input',executeAgentId:null,firstPlan:true,heldPlan:true,
+ heldApproval:{id:1,summary:'계획',handoff:'handoff.md',decisionHash:'${H}'},selection:{provider:'codex',model:'builder',thinking:'high'},
+ reviewSelection:{enabled:false},planReview:{stage:'off',round:0,maxRounds:5,path:'',verdict:null,outcome:null},startWait:[],
+ subagents:{plan:{branches:['A','B'].map(id=>({id,title:'갈래 '+id,files:[id+'.ts'],dependsOn:[],difficulty:'보통'})),sharedFiles:[]},choices:window.server.choices,runs:[],issue:''}};
+window.models=async({provider})=>({models:catalogs[provider],error:null});
+window.choose=async input=>{window.calls.push(structuredClone(input));
+ const choices=input.subagents??window.server.choices;
+ for(const [id,pick] of Object.entries(choices))if(!catalogs[input.provider].some(m=>m.id===pick.model))return {ok:false,detail:'갈래 '+id+'의 모델·추론 선택을 확인하세요.'};
+ window.server.choices=choices;return {ok:true,detail:'구현 시작 예약'};};
+window.options=async()=>({providers:[]});
+const theme={colors:{foreground:'#ddd',foregroundMuted:'#aaa',border:'#555'}};
+function App(){const[w]=useState(window.w);return <ExecutorPicker workflow={w} theme={theme} placementDefault="worktree"/>;}
+createRoot(document.getElementById('root')).render(<App/>);
+`, resolveDir: path.resolve(import.meta.dirname, '..'), loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic', alias: { 'react-native': 'react-native-web' },
+    plugins: [{ name: 'sdk', setup(b) { b.onResolve({ filter: /^@getpaseo\/plugin(?:\/client)?$/ }, a => ({ path: a.path, namespace: 'sdk' }));
+      b.onLoad({ filter: /.*/, namespace: 'sdk' }, a => ({ contents: a.path.endsWith('/client') ? "export const useRpc=c=>c.name==='workflow.models'?window.models:c.name==='workflow.review-options'?window.options:window.choose;" : "export const defineRpc=x=>x;" })); } }] });
+  const server = createServer((req, res) => { res.setHeader('Content-Type', req.url === '/bundle.js' ? 'application/javascript' : 'text/html'); res.end(req.url === '/bundle.js' ? bundle.outputFiles[0].text : '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="/bundle.js"></script>'); });
+  await new Promise(r => server.listen(0, '127.0.0.1', r)); t.after(() => new Promise(r => server.close(r)));
+  const browser = await chromium.launch({ headless: true }); t.after(() => browser.close());
+  const STALE = /갈래 [AB]의 모델·추론 선택을 확인하세요/;
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 1000 } }), errors = []; page.on('pageerror', e => errors.push(e.message));
+    const open = async query => { await page.goto(`http://127.0.0.1:${server.address().port}?${query}`); await page.getByTestId('subagent-zone').waitFor(); };
+    const start = page.getByRole('button', { name: '구현 시작', exact: true });
+    const branch = id => page.getByTestId(`subagent-branch-${id}`);
+    const calls = () => page.evaluate(() => window.calls);
+
+    // REQ-69E0-04.AC-03-T1 (a): a branch picked and then set back to '구현 담당과 같음' is not sent.
+    await open('');
+    await page.getByRole('button', { name: '✓ High', exact: true }).waitFor();
+    await branch('A').getByRole('button', { name: 'Builder', exact: true }).click();
+    await branch('A').getByRole('button', { name: '✓ Builder', exact: true }).waitFor();
+    await branch('A').getByRole('button', { name: '구현 담당과 같음', exact: true }).click();
+    await branch('A').getByRole('button', { name: '✓ 구현 담당과 같음', exact: true }).waitFor();
+    await start.click();
+    await page.waitForFunction(() => window.calls.length === 1);
+    assert.deepEqual((await calls())[0].subagents, {});
+    await page.getByText('구현 시작 예약', { exact: true }).waitFor();
+
+    // REQ-69E0-04.AC-03-T1 (b): with a stored branch pick, changing the product and starting without new branch picks
+    // sends no stale pick, and the start is not refused for that branch.
+    await open('saved=1');
+    await branch('A').getByRole('button', { name: '✓ Builder', exact: true }).waitFor();
+    await page.getByTestId('executor-zone').getByRole('button', { name: 'Claude Code', exact: true }).click();
+    await page.getByTestId('executor-zone').getByRole('button', { name: 'Writer', exact: true }).click();
+    await page.getByRole('button', { name: '✓ Max (기본)', exact: true }).first().waitFor();
+    await start.click();
+    await page.waitForFunction(() => window.calls.length === 1);
+    assert.deepEqual((await calls())[0], { id: 'task', provider: 'claude', model: 'writer', thinking: 'max', holdId: 1, start: true, placement: 'worktree', review: { enabled: false }, subagents: {} });
+    await page.getByText('구현 시작 예약', { exact: true }).waitFor();
+    assert.equal(await page.getByText(STALE).count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.server.choices), {});
+
+    // REQ-69E0-04.AC-04-T1: a freshly mounted card shows the stored branch pick, and starting as is keeps it.
+    await open('saved=1');
+    await branch('A').getByRole('button', { name: '✓ Builder', exact: true }).waitFor();
+    await branch('A').getByRole('button', { name: '✓ High', exact: true }).waitFor();
+    await branch('B').getByRole('button', { name: '✓ 구현 담당과 같음', exact: true }).waitFor();
+    await start.click();
+    await page.waitForFunction(() => window.calls.length === 1);
+    assert.deepEqual((await calls())[0].subagents, { A: { model: 'builder', thinking: 'high' } });
+    assert.deepEqual(await page.evaluate(() => window.server.choices), { A: { model: 'builder', thinking: 'high' } });
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+});

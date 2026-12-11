@@ -30,10 +30,6 @@ export interface RepoProbe {
   snapshot(cwd: string): Promise<Baseline | null>;
   /** What git shows changed since the baseline, as text for a reviewer. */
   changes(cwd: string, baseline: Baseline): Promise<string>;
-  /** False when commits are missing from the upstream branch; null when git cannot tell. */
-  pushed(cwd: string): Promise<boolean | null>;
-  /** Pins HEAD and its upstream before checking, so a retry never follows a later commit. */
-  pushTarget?(cwd: string): Promise<PushTarget | null>;
   /** Explicit targets never fall back to another repository or its current HEAD. */
   pushedTarget?(target: PushTarget): Promise<boolean | null>;
   repository?(cwd: string): Promise<string | null>;
@@ -74,6 +70,7 @@ export interface RepoIdentity {
 }
 
 const execute = promisify(execFile);
+const FAST_FORWARD_TIMEOUT_MS = 120_000;
 export async function git(cwd: string, args: string[], options: { timeout?: number; evidence?: boolean } = {}): Promise<string> {
   // An agent-written core.fsmonitor would otherwise run as the daemon on every status probe.
   const { stdout } = await execute("git", ["-c", "core.fsmonitor=false", ...args], {
@@ -349,30 +346,10 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
       try {
         await run(target.repository, ["merge-base", "--is-ancestor", target.commit, advertised]);
         return true;
-      } catch {
-        return false;
+      } catch (error) {
+        // Only exit 1 means "not an ancestor"; a timeout, signal or other failure cannot tell.
+        return (error as { code?: unknown }).code === 1 ? false : null;
       }
-    } catch {
-      return null;
-    }
-  }
-  async function pushTarget(cwd: string): Promise<PushTarget | null> {
-    try {
-      const root = await repository(cwd);
-      if (!root) return null;
-      const commit = (await run(root, ["rev-parse", "HEAD"])).trim();
-      const branch = (await run(root, ["symbolic-ref", "--quiet", "HEAD"])).trim();
-      const [remote, ref] = (
-        await run(root, [
-          "for-each-ref",
-          "--format=%(upstream:remotename)%00%(upstream:remoteref)",
-          branch,
-        ])
-      )
-        .trim()
-        .split("\0");
-      if (!remote || remote === "." || !ref?.startsWith("refs/heads/")) return null;
-      return { repository: root, remote, branch: ref.slice("refs/heads/".length), commit };
     } catch {
       return null;
     }
@@ -546,7 +523,9 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
     async fastForward(cwd, commit) {
       if (!/^[a-f0-9]{40,64}$/.test(commit)) return { ok: false, detail: "전체 커밋 해시가 아닙니다." };
       try {
-        await run(cwd, ["merge", "--ff-only", "--no-edit", commit]);
+        // Updating a large checkout can take longer than a status probe; killing it mid-way would
+        // misreport (and could interrupt) the fast-forward.
+        await run(cwd, ["merge", "--ff-only", "--no-edit", commit], { timeout: FAST_FORWARD_TIMEOUT_MS });
         return { ok: true, detail: "" };
       } catch (error) {
         const stderr = (error as { stderr?: string }).stderr ?? "";
@@ -572,7 +551,6 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
       }
     },
     repository,
-    pushTarget,
     pushedTarget,
     remoteTip,
     async snapshot(cwd) {
@@ -647,36 +625,5 @@ export function createRepoProbe(run: typeof git = git): RepoProbe {
       if (complete && unchanged) sections.push(noChanges);
       return sections.join("\n");
     },
-    async pushed(cwd) {
-      const target = await pushTarget(cwd);
-      return target ? pushedTarget(target) : null;
-    },
   };
-}
-
-/** Remove only an inspected linked checkout after its evidence has been preserved. */
-export async function removeBranchWorktree(repository: string, tree: {path:string; branch:string}, integrated: string,
-  probe: RepoProbe, copyEvidence: () => Promise<void>) {
-  async function inspect() {
-    const [origin, checkout] = await Promise.all([probe.identity?.(repository), probe.identity?.(tree.path)]);
-    if (!origin || !checkout || checkout.root !== await resolvedFolder(tree.path) || origin.root === checkout.root ||
-        checkout.common !== origin.common || checkout.branch !== tree.branch ||
-        await probe.isAncestor?.(repository, checkout.head, integrated) !== true ||
-        await probe.isAncestor?.(repository, integrated, origin.head) !== true) throw new Error("미병합 또는 소속 불일치");
-    if ((await git(tree.path, ["status","--porcelain","-z","--untracked-files=all"])) ||
-        (await git(tree.path, ["stash","list","-1"]))) throw new Error("변경 파일 또는 stash가 있습니다.");
-    const ignored = await git(tree.path, ["ls-files","--others","--ignored","--exclude-standard","-z"]);
-    if (ignored.split("\0").some(file => file && !/^(?:evidence|\.build)\//.test(file)))
-      throw new Error("증거 폴더 밖에 무시된 파일이 있습니다.");
-    const hazards = await probe.cleanupHazards?.(tree.path, integrated);
-    if (!hazards || hazards.length) throw new Error(hazards?.join(", ") || "Git 안전 검사 확인 불가");
-    return checkout.head;
-  }
-  const head = await inspect();
-  await copyEvidence();
-  if (head !== await inspect()) throw new Error("증거 복사 중 HEAD 변경");
-  await git(repository, ["worktree","remove","--",tree.path]);
-  if ((await git(repository, ["rev-parse","--verify","refs/heads/" + tree.branch])).trim() !== head)
-    throw new Error("정리 중 브랜치 변경");
-  await git(repository, ["branch","-d","--",tree.branch]);
 }

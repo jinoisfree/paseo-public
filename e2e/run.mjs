@@ -4,7 +4,7 @@ import { gitTestEnvironment } from "../plugin/role-workflow/tests/git-test-envir
 // Manual end-to-end check: an isolated Paseo daemon (temporary PASEO_HOME, random port) loads this
 // checkout's role-workflow and talks to a fake Claude model, so no real account or quota is used.
 // The harness shape follows babo-jeonguk/paseo-usage-auto-resume (MIT).
-// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--follow-up [--follow-up-cases <list>]] [--coordination-only] [--coordination-tools] [--coordination-web] [--keep]
+// usage: node e2e/run.mjs [--paseo <cli>] [--autorec-only] [--parallel-only] [--follow-up [--follow-up-cases <list>]] [--coordination-only] [--coordination-tools] [--coordination-web] [--coordination-deploy] [--keep]
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -840,6 +840,7 @@ try {
       assert(reviewer.currentModeId==="plan" || reviewer.config?.modeId==="plan" || reviewer.modeId==="plan","reviewer is not in plan mode");
       assert(reviewer.labels?.["role-workflow.role"] === "reviewer", "reviewer label missing");
       assert(reviewer.launchEnv?.PASEO_ROLE_WORKFLOW_ROLE === "reviewer", "reviewer environment role missing");
+      assert(reviewer.launchEnv?.PASEO_ROLE_WORKFLOW_CONTRACT === String(flow.contract), "reviewer environment contract missing");
       assert(flow.reviewer.workspaceId===flow.plan.workspaceId,"reviewer left planner workspace");
       const accepted=await rpc("workflow.select-executor",{id:flow.id,holdId:flow.heldApproval.id,provider:"claude",model:model.id,thinking,...(blocked?{unverified:true}:{})});
       assert(accepted.ok,accepted.detail);
@@ -1083,6 +1084,12 @@ try {
         review: { enabled: false }, start: true, placement: "worktree", subagents: { B: { model: model.id, thinking } } });
       assert(started.ok, started.detail);
       flow = await waitFor("executor waits after the rejected report", async () => state().workflows.find(w => w.id === flow.id && w.subagents?.repairs === 1 && w.asker === "execute"), 120000);
+      // REQ-69E0-02: the host-created executor carries the task contract into its own prompt assembly.
+      const executorAgent = JSON.parse(readFileSync(agentFile(flow.execute.id), "utf8"));
+      assert(executorAgent.launchEnv?.PASEO_ROLE_WORKFLOW_CONTRACT === "10", "the executor was created without the task contract");
+      const executorPrompt = executorAgent.config?.systemPrompt ?? "";
+      assert(executorPrompt.includes("subagentRuns") && executorPrompt.includes("coordination_submit") &&
+        executorPrompt.includes("호스트가 관리하는 다른 담당 대화(계획·구현·검증 담당)"), "the contract 10 executor prompt lacks its automation paragraphs");
       const beforeRestart = JSON.stringify(flow.subagents.evidence);
       assert(flow.subagents.evidence?.baseline?.head, "the Git baseline was not stored before first delivery");
       await mkdir(dirname(join(repository, long)), { recursive: true });

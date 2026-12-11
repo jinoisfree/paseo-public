@@ -2,19 +2,39 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   appendRoleInstructions,
-  CLAUDE_INSTRUCTIONS,
-  CODEX_INSTRUCTIONS,
+  composePrompt,
+  executorInstructions,
+  plannerInstructions,
+  reviewerInstructions,
 } from "../server/roles.ts";
+import { DEFAULT_REVIEW_ROUNDS } from "../shared/plan-review.ts";
 
 test("Claude receives planning and Codex receives execution instructions", () => {
+  const claude = composePrompt("claude", undefined, { automated: false });
+  const codex = composePrompt("codex", undefined, { automated: false });
+  assert.equal(claude, appendRoleInstructions("claude"));
+  assert.equal(codex, appendRoleInstructions("codex"));
   assert.equal(
-    appendRoleInstructions("claude"),
-    `<paseo-role-workflow-v1>\n${CLAUDE_INSTRUCTIONS}\n</paseo-role-workflow-v1>`,
+    claude,
+    `<paseo-role-workflow-v1>\n${plannerInstructions("Codex", false)}\n</paseo-role-workflow-v1>`,
   );
   assert.equal(
-    appendRoleInstructions("codex"),
-    `<paseo-role-workflow-v1>\n${CODEX_INSTRUCTIONS}\n</paseo-role-workflow-v1>`,
+    codex,
+    `<paseo-role-workflow-v1>\n${executorInstructions("Claude", false)}\n</paseo-role-workflow-v1>`,
   );
+  assert.match(claude, /문제 분석·계획·검토 담당이다. 구현 실행은 별도의 Codex 대화에서 진행한다/);
+  assert.match(claude, /'Codex에게 전달할 명령'/);
+  assert.match(codex, /구현·검증 담당이다. 문제 분석과 구현 계획은 별도의 Claude 대화에서 준비한다/);
+  assert.match(codex, /'Claude에게 전달할 결과'/);
+});
+
+test("REQ-02.AC-03-T1 the reviewer review limit comes from DEFAULT_REVIEW_ROUNDS", () => {
+  const reviewer = reviewerInstructions();
+  assert.ok(reviewer.includes(`기본 최대 ${DEFAULT_REVIEW_ROUNDS}회`));
+  assert.ok(!reviewer.includes("최대2회"));
+  const composed = composePrompt("codex", undefined, { role: "reviewer", automated: true, sharedRoles: true });
+  assert.ok(composed.includes(`기본 최대 ${DEFAULT_REVIEW_ROUNDS}회`));
+  assert.ok(!composed.includes("최대2회"));
 });
 test("preserves existing instructions, is idempotent, and replaces the role on provider change", () => {
   const claude = appendRoleInstructions("claude", "프로젝트 지침을 지켜라.");
@@ -61,35 +81,31 @@ test("unconnected conversations keep the copy-and-paste wording", async () => {
 
 test("a mode block leads the prompt and marks every federated block as conditional", async () => {
   const { composePrompt } = await import("../server/roles.ts");
-  const { modeSelectPrompt, executorModelPrompt } = await import("../server/protocol.ts");
-  const model = executorModelPrompt([{ id: "m", label: "Model" }], "codex", true);
+  const { modeSelectPrompt } = await import("../server/protocol.ts");
   const prompt = composePrompt("claude", "project rules", {
     role: "plan",
     automated: true,
     mode: modeSelectPrompt("claude"),
-    trailing: model,
   });
   const order = [
     "project rules",
     "<paseo-mode-select-v1>",
     "<paseo-role-workflow-v1>",
     "<paseo-automation-v1>",
-    "<paseo-executor-model-v1>",
   ].map((marker) => prompt.indexOf(marker));
   assert.deepEqual(
     order,
     order.toSorted((a, b) => a - b),
   );
   assert.ok(order.every((index) => index >= 0));
-  assert.equal((prompt.match(/\[연합개발 전용\]/g) || []).length, 3);
-  for (const tag of ["role-workflow", "automation", "executor-model"])
+  assert.equal((prompt.match(/\[연합개발 전용\]/g) || []).length, 2);
+  for (const tag of ["role-workflow", "automation"])
     assert.match(prompt, new RegExp(`<paseo-${tag}-v1>\\n\\[연합개발 전용\\]`));
   assert.equal(
     composePrompt("claude", prompt, {
       role: "plan",
       automated: true,
       mode: modeSelectPrompt("claude"),
-      trailing: model,
     }),
     prompt,
   );

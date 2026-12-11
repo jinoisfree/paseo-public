@@ -91,35 +91,9 @@ export function worktreeContext(w: Workflow) {
 
 /** Read-only approval gate: local, tracking and actual push-destination tips must be included. */
 export async function checkWorktreeBase(w: Workflow, probe: RepoProbe | null, targets: PushTarget[]) {
-  const integrations = targets.filter(t => t.publicIntegration);
-  if (integrations.length) {
-    const denied = { ok: false, detail: "공개 통합의 개발 HEAD·기준·공개 HEAD·원격 기준을 확인하지 못했습니다. 새 후보를 검토하세요.", needsMerge: false };
-    try {
-      if (w.isolation !== "worktree" || w.mode !== "federated" || !w.worktree ||
-        !probe?.identity || !probe.branchTips || !probe.isAncestor || !probe.remoteTip) return denied;
-      const origin = await probe.identity(w.cwd), placed = await probe.identity(w.worktree.path);
-      const development = await probe.snapshot(w.worktree.path);
-      if (!origin || !placed || origin.common !== placed.common || placed.branch !== w.worktree.branch ||
-        !development || development.head !== placed.head || development.dirty.length || development.incomplete || development.repositories?.length) return denied;
-      for (const target of integrations) {
-        if (target.snapshot) return denied;
-        const integration = target.publicIntegration!;
-        const repository = await probe.identity(target.repository), baseline = await probe.snapshot(target.repository);
-        const tips = await probe.branchTips(w.cwd, w.worktree.baseBranch ?? origin.branch, target.remote);
-        if (!repository || repository.common !== placed.common || repository.root === placed.root ||
-          repository.head !== target.commit || placed.head !== integration.developmentCommit ||
-          !baseline || baseline.head !== repository.head || baseline.dirty.length || baseline.incomplete || baseline.repositories?.length || !tips ||
-          await probe.isAncestor(w.cwd, tips.head, placed.head) !== true ||
-          await probe.isAncestor(target.repository, tips.tracking, target.commit) !== true ||
-          await probe.isAncestor(target.repository, integration.publicBase, target.commit) !== true) return denied;
-        const remote = await probe.remoteTip(target);
-        if (!remote || (remote !== integration.publicBase &&
-          await probe.isAncestor(target.repository, target.commit, remote) !== true)) return denied;
-      }
-    } catch { return denied; }
-    if (integrations.length === targets.length) return { ok: true, detail: "공개 통합 기준 검증 완료. 개발 checkout과 증거를 보존합니다.", needsMerge: false };
-    targets = targets.filter(t => !t.publicIntegration);
-  }
+  // Retired public integration targets are refused by the push runner itself (prepare and execute),
+  // which records the refusal; this gate does not judge them as ordinary or snapshot targets.
+  if (targets.some(t => t.publicIntegration)) return { ok: true, detail: "", needsMerge: false };
   const snapshots = targets.filter(t => t.snapshot);
   if (snapshots.length) {
     const denied = { ok: false, detail: "공개 스냅샷의 개발 HEAD·기준·tree·원격 단일 부모를 확인하지 못했습니다. 새 후보와 승인을 준비하세요.", needsMerge: false };
@@ -210,7 +184,13 @@ export async function integrateWorktree(w: Workflow, probe: RepoProbe | null, re
     return;
   }
   const origin = await probe.identity(w.cwd);
-  const target = record.targets.find((t) => origin && t.branch.replace(/^refs\/heads\//, "") === origin.branch);
+  // A branch name alone is not enough: another repository may push a branch of the same name.
+  let target: ManagedPush["targets"][number] | undefined;
+  for (const t of record.targets) {
+    if (!origin || t.branch.replace(/^refs\/heads\//, "") !== origin.branch) continue;
+    const owner = await probe.identity(t.repository).catch(() => null);
+    if (owner?.common === origin.common) { target = t; break; }
+  }
   if (!origin || !target) {
     w.integration = {
       commit: record.targets[0]?.commit ?? "",

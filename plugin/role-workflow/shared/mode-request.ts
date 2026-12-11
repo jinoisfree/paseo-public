@@ -1,16 +1,18 @@
-/** Only a direct choice or an imperative at the start of the message changes intent. */
-export function requestedMode(text: string): "general" | "federated" | null {
-  const first = text
+/** The first sentence of a message, without a leading "no," or "just". */
+function firstSentence(text: string): string {
+  return text
     .trim()
     .split(/\n|[.!。]/, 1)[0]
     .trim()
     .replace(/^(?:아니[,]?\s+|그냥\s+)/, "");
-  if (
-    /^연합개발(?:로)?\s*(?:전환|진행|시작)?\s*(?:하지\s*(?:마(?:세요)?|말아(?:줘|주세요)?|말고\s*일반개발로\s*(?:해|진행해)(?:줘|주세요)?)|취소(?:해|해줘|해\s*주세요)?)(?:요)?$/.test(
-      first,
-    )
-  )
-    return "general";
+}
+const federationStop =
+  /^연합개발(?:로)?\s*(?:전환|진행|시작)?\s*(?:하지\s*(?:마(?:세요)?|말아(?:줘|주세요)?|말고\s*일반개발로\s*(?:해|진행해)(?:줘|주세요)?)|취소(?:해|해줘|해\s*주세요)?)(?:요)?$/;
+
+/** Only a direct choice or an imperative at the start of the message changes intent. */
+export function requestedMode(text: string): "general" | "federated" | null {
+  const first = firstSentence(text);
+  if (federationStop.test(first)) return "general";
   const match =
     /^(일반개발|연합개발)(?:\s*(?:로|으로)\s*(?:진행|전환|시작|변경|바꿔|해|하)[^]*)?$/.exec(first);
   if (!match) return null;
@@ -32,23 +34,20 @@ export function requestedMode(text: string): "general" | "federated" | null {
   return match[1] === "일반개발" ? "general" : "federated";
 }
 
-/** A mention resumes a stopped federation only when its sentence asks to proceed. */
-export function requestsFederation(text: string): boolean {
-  if (requestedMode(text) === "general") return false;
-  const mentions = text
-    .trim()
-    .split(/(?<=[.!?。！？])|[\r\n]+/u)
-    .filter((sentence) => sentence.includes("연합개발"));
-  return (
-    mentions.length > 0 &&
-    mentions.every(
-      (sentence) =>
-        // Stop commands exclude a mention; past descriptions and nouns can request a resume.
-        !/[?？"'“”‘’`]|할까|할지|하면(?!서)|하려면|하지\s*(?:마|말)|(?:^|[\s,])마(?:요|세요|라)?(?=\s|[,.!。！？]|$)|말고|말아|않|아니(?!라)|금지|(?:중지|취소)\s*(?:해|하|시켜)|그만\s*(?:해|하|둬|두)|(?:^|\s)(?:중지|취소|그만)(?=\s*[.!。！？]?$)|멈춰|멈추|설명|비교|차이|뭐야|뭔가/.test(
-          sentence,
-        ),
-    )
-  );
+export type ModeLabel = "브레인스토밍" | "일반개발" | "연합개발" | "병렬개발";
+/**
+ * Contract 8 and later (`composeCurrentPrompt` in server/roles.ts): the first sentence only names a mode, alone or with a
+ * plain request to go on in it ("병렬개발", "연합개발로 진행해줘"). Anything said after that ("연합개발로 해서 테스트
+ * 추가해줘", "병렬개발 테스트") is a request the planner answers with the mode question instead.
+ */
+export function requestedModeLabel(text: string): ModeLabel | null {
+  const first = firstSentence(text);
+  if (federationStop.test(first)) return "일반개발";
+  const match =
+    /^(브레인스토밍|일반개발|연합개발|병렬개발)(?:\s*(?:로|으로)\s*(?:(?:진행|전환|시작|변경)\s*)?(?:해\s*줘|해\s*주세요|해|하자|하세요|합시다|할게|하겠습니다|한다|바꿔\s*(?:줘|주세요)?)?(?:요)?)?$/.exec(
+      first,
+    );
+  return (match?.[1] as ModeLabel | undefined) ?? null;
 }
 
 const workflowReference = /^(?:(?:이|현재|기존|해당|중단된|중지된|멈춘|일시[ \t]*정지된)[ \t]+)*(?:(?:자동[ \t]*)?작업|워크플로우?|(?:일반|연합|병렬)개발)(?:을|를|으로|로)?[ \t]*/u;
@@ -81,6 +80,10 @@ export function requestsBrainstorm(text: string): boolean {
 }
 export function workflowRequestedMode(w: {contract?: number; brainstorm?: boolean; singlePlan?: unknown}, text: string): "general" | "federated" | null {
   if ((w.contract ?? 1) >= 8 && w.brainstorm && !w.singlePlan) return null;
+  if ((w.contract ?? 1) >= 8 && !w.brainstorm) {
+    const label = requestedModeLabel(text);
+    return label === "일반개발" ? "general" : label === "연합개발" ? "federated" : null;
+  }
   if ((w.contract ?? 1) < 6 || !w.brainstorm) return requestedMode(text);
   const match = /^(일반개발|연합개발)(?:로\s*(?:진행해줘|해줘))?$/.exec(text.trim());
   return match ? (match[1] === "일반개발" ? "general" : "federated") : null;
@@ -92,4 +95,17 @@ export function modeLabels(w: {singlePlan?: unknown; brainstorm?: boolean; contr
   if (w.singlePlan) return ["일반개발", "연합개발"];
   if (w.brainstorm) return ["일반개발", "연합개발", "병렬개발", "개발 안 함"];
   return ["브레인스토밍", "일반개발", "연합개발", "병렬개발"];
+}
+
+/**
+ * Contract 8 and later: the mode label a planner-bound message chooses. An exact label of the current question counts in
+ * every stage; outside a brainstorm the opening forms of `requestedModeLabel` count as well.
+ */
+export function workflowRequestedLabel(w: {singlePlan?: unknown; brainstorm?: boolean; contract?: number}, text: string): string | null {
+  const labels = modeLabels(w);
+  const exact = text.trim();
+  if (labels.includes(exact)) return exact;
+  if (w.brainstorm || w.singlePlan) return null;
+  const label = requestedModeLabel(text);
+  return label && labels.includes(label) ? label : null;
 }

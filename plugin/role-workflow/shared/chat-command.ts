@@ -1,5 +1,6 @@
 import type { z } from "zod";
 import type { workflowViewSchema } from "./contracts";
+import { capabilities } from "./capabilities";
 
 type ChatWorkflow = Pick<
   z.infer<typeof workflowViewSchema>,
@@ -24,7 +25,13 @@ export function chatControl(
   return { id: workflow.id, action, message: action === "resume" ? args.trim() : "" };
 }
 
-type FederateWorkflow = ChatWorkflow & Pick<z.infer<typeof workflowViewSchema>, "mode">;
+type FederateWorkflow = ChatWorkflow & Pick<z.infer<typeof workflowViewSchema>, "mode"> & { contract?: number };
+
+/** The server keeps a settled mode of a current-contract task (`capabilities().current`); /federate cannot convert it. */
+export const MODE_LOCKED = "진행 중인 작업의 방식은 바꿀 수 없습니다. 다른 방식은 새 작업으로 시작하세요";
+export function federateLocked(workflow: Pick<FederateWorkflow, "mode" | "contract">) {
+  return workflow.mode === "general" && capabilities(workflow).current;
+}
 type FederateAction =
   | { kind: "control"; input: ReturnType<typeof chatControl> }
   | { kind: "message"; text: string };
@@ -42,6 +49,7 @@ export function chatFederate(
   if (!workflow) throw new Error("이 대화는 자동 작업에 연결되어 있지 않습니다.");
   if (workflow.mode === "federated")
     return { kind: "control", input: chatControl([workflow], agentId, "resume", args) };
+  if (federateLocked(workflow)) throw new Error(MODE_LOCKED);
   if (workflow.planAgentId !== agentId)
     throw new Error("실행 대화에서는 전환할 수 없습니다. 계획 대화에서 입력하세요.");
   if (agentStatus === "running" || agentStatus === "initializing")

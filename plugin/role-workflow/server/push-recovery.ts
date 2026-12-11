@@ -1,5 +1,6 @@
 import path from "node:path";
 import { proseArtifacts, pushTargetsSchema, type PushTarget } from "../shared/artifacts";
+import { stripFences } from "../shared/fences";
 import { resolvedPushTargets } from "./artifacts";
 import type { History, WorkflowPort } from "./engine";
 import type { RepoProbe } from "./git";
@@ -30,7 +31,7 @@ interface Row {
 }
 
 function decision(text: string): Decision | undefined {
-  const prose = text.replace(/```[^]*?(?:```|$)|~~~[^]*?(?:~~~|$)/g, "");
+  const prose = stripFences(text);
   if (!prose.includes("<paseo-workflow>")) return;
   if (prose.split("<paseo-workflow>").length > 2) throw new Error("ambiguous decision");
   return parseDecision(prose);

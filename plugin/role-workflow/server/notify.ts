@@ -76,19 +76,39 @@ export function createNotifier(options: Options = {}) {
   const fetcher: Fetcher = options.fetch ?? postJson,
     now = options.now ?? Date.now;
   const log = options.log ?? console.error;
+  /** The owner policy is the only source once it exists; legacy files apply only before migration. */
+  async function settings(): Promise<{ phoneNotifications?: boolean; phoneNotificationEndpoint?: string } | null> {
+    const file = ownerPolicyPath(home);
+    let text: string;
+    try {
+      text = await readFile(file, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        return legacyNotifications(legacyPublicConfigs(options.configPath));
+      text = "";
+    }
+    try {
+      return ownerPolicySchema.parse(JSON.parse(text)).notifications;
+    } catch {
+      try {
+        log(`role-workflow notification: 지시서(${file})를 읽을 수 없어 알림을 보내지 않습니다. 파일을 복구하세요.`);
+      } catch {
+        /* Logging must not interrupt a workflow. */
+      }
+      return null;
+    }
+  }
   async function destination(): Promise<string | null> {
-    let policy: { phoneNotifications?: boolean; phoneNotificationEndpoint?: string } = {};
-    try { policy = ownerPolicySchema.parse(JSON.parse(await readFile(ownerPolicyPath(home), "utf8"))).notifications; }
-    catch { /* A missing or broken owner file falls through to legacy destinations. */ }
-    const config = { ...await legacyNotifications(legacyPublicConfigs(options.configPath)), ...policy };
+    const config = await settings();
+    if (!config) return null;
     const enabled = options.enabled ?? config.phoneNotifications === true;
     const endpoint = options.endpoint ?? config.phoneNotificationEndpoint;
     if (!enabled || !endpoint) return null;
     try { return new URL(endpoint).protocol === "https:" ? endpoint : null; }
     catch { return null; }
   }
-  async function tokens(): Promise<string[]> {
-    if (!await destination()) return [];
+  async function tokens(endpoint: string | null): Promise<string[]> {
+    if (!endpoint) return [];
     try {
       const value = JSON.parse(await readFile(path.join(home, "push-tokens.json"), "utf8"));
       if (!Array.isArray(value.subscriptions)) return [];
@@ -113,11 +133,11 @@ export function createNotifier(options: Options = {}) {
     Array.from(s.replace(/\s+/g, " ").trim()).slice(0, n).join("");
   return {
     async activeCount() {
-      return (await tokens()).length;
+      return (await tokens(await destination())).length;
     },
     async send(event: NotificationEvent): Promise<Result> {
-      const active = await tokens();
       const endpoint = await destination();
+      const active = await tokens(endpoint);
       const result: Result = { tokens: active.length, status: null, ok: true, error: null };
       if (!active.length || !endpoint) return result;
       let serverId = "";

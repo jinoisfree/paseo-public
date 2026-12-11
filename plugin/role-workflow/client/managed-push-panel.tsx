@@ -78,15 +78,8 @@ function PushTargets({
             브랜치: {target.branch}
           </Text>
           <Text selectable style={s.text}>
-            {target.snapshot || target.publicIntegration ? "공개 커밋" : "커밋"}: {target.commit}
+            {target.snapshot ? "공개 커밋" : "커밋"}: {target.commit}
           </Text>
-          {target.publicIntegration && <View style={s.spacing}>
-            <Text selectable style={s.text}>대응 개발 커밋: {target.publicIntegration.developmentCommit}</Text>
-            <Text selectable style={s.text}>공개 기준 커밋: {target.publicIntegration.publicBase}</Text>
-            <Text style={s.muted}>공개판에 검토한 변경만 통합 · 개발 tree와 다름 · 개발 checkout·worktree·증거 유지 · ff-only/자동 정리 없음</Text>
-            <Text style={s.muted}>공개 대상 푸시 뒤 개발 worktree는 보존됩니다.</Text>
-            <Text style={s.muted}>필수 검사의 종료 코드·로그는 계획 담당이 보고한 값입니다. 앱은 검사를 다시 실행하지 않으니 중요한 검사는 로그를 직접 확인하세요.</Text>
-          </View>}
           {target.snapshot && <View style={s.spacing}>
             <Text selectable style={s.text}>대응 개발 커밋: {target.snapshot.developmentCommit}</Text>
             <Text selectable style={s.text}>동일 tree 검증: {target.snapshotTree}</Text>

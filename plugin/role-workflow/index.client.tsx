@@ -32,7 +32,6 @@ function WorkflowSidebarItem({ currentScreen, openScreen }: PluginSidebarItemPro
 }
 
 export default function contribute(client: PluginClientContext) {
-  const openAgent = (agentId: string) => client.openScreen({screenId:"workflow",params:{agentId}});
   const cleanups = [
     client.addTimelineRenderer({
       kind: "general-agent",
@@ -50,7 +49,7 @@ export default function contribute(client: PluginClientContext) {
       kind: "workflow-report",
       version: 1,
       schema: workflowCardSchema,
-      Component: props => <WorkflowCard {...props} openAgent={openAgent} />,
+      Component: WorkflowCard,
     }),
     client.addTimelineRenderer({
       kind: "placement-picker", version: 1, schema: placementPickerCardSchema, Component: PlacementPickerCard,
@@ -59,14 +58,13 @@ export default function contribute(client: PluginClientContext) {
       kind: "mode-picker",
       version: 1,
       schema: modePickerCardSchema,
-      Component: props => <ModePickerCard {...props} openAgent={openAgent}
-        openWorkflow={workflowId => client.openScreen({screenId:"workflow",params:{workflowId}})} />,
+      Component: ModePickerCard,
     }),
     client.addTimelineRenderer({
       kind: "executor-picker",
       version: 1,
       schema: executorPickerCardSchema,
-      Component: props => <ExecutorPickerCard {...props} openAgent={openAgent} />,
+      Component: ExecutorPickerCard,
     }),
     client.addTimelineRenderer({
       kind: "executor-coordination",
@@ -113,13 +111,18 @@ export default function contribute(client: PluginClientContext) {
       context: "agent",
       async onSubmit({ agent, args, rpc, paseo }) {
         reportControl("");
-        const { workflows } = await rpc(status, {});
-        const action = chatFederate(workflows, agent.id, agent.status, args);
-        if (action.kind === "control")
-          reportControl(resumeResult(await rpc(control, action.input)));
-        else {
-          await paseo.agents.ref(agent.id).send(action.text);
-          reportControl("연합개발 전환 지시를 보냈습니다. 계획 담당의 응답을 기다립니다.");
+        try {
+          const { workflows } = await rpc(status, {});
+          const action = chatFederate(workflows, agent.id, agent.status, args);
+          if (action.kind === "control")
+            reportControl(resumeResult(await rpc(control, action.input)));
+          else {
+            await paseo.agents.ref(agent.id).send(action.text);
+            reportControl("연합개발 전환 지시를 보냈습니다. 계획 담당의 응답을 기다립니다.");
+          }
+        } catch (error) {
+          // A refusal (e.g. a settled mode) is shown on the screen instead of a success line.
+          reportControl(error instanceof Error ? error.message : String(error));
         }
         client.openScreen({ screenId: "workflow" });
       },

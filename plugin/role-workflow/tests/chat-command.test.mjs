@@ -138,3 +138,20 @@ test("federate prefers an unfinished workflow without reordering input", () => {
   assert.deepEqual(workflows, [completed, general]);
   assert.equal(chatFederate([general, completed], "plan-agent", "idle", "").kind, "message");
 });
+
+// REQ-69E0-10.AC-01-T1: a current-contract task whose mode is settled as general cannot be converted; nothing is sent.
+const MODE_LOCKED = "진행 중인 작업의 방식은 바꿀 수 없습니다. 다른 방식은 새 작업으로 시작하세요";
+for (const contract of [4, 7, 10]) {
+  test(`federate refuses a settled general task of contract ${contract} without a conversion message`, () => {
+    for (const agentId of ["plan-agent", "execute-agent"])
+      assert.throws(() => chatFederate([{ ...general, contract }], agentId, "idle", "지시"), { message: MODE_LOCKED });
+  });
+  test(`federate still converts an undecided task of contract ${contract}`, () => {
+    const action = chatFederate([{ ...general, mode: "undecided", contract }], "plan-agent", "idle", "");
+    assert.equal(action.kind, "message");
+    assert.match(action.text, /연합개발/);
+  });
+}
+test("federate keeps converting a general task of contract 3 or earlier", () => {
+  for (const contract of [1, 3]) assert.equal(chatFederate([{ ...general, contract }], "plan-agent", "idle", "").kind, "message");
+});

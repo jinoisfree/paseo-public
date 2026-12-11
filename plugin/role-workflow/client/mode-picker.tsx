@@ -8,19 +8,18 @@ import { modePickerCardSchema } from "../shared/timeline-cards";
 export { modePickerCardSchema };
 
 /** Posted when a request names a mode without choosing it; one press records the choice. */
-export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<typeof modePickerCardSchema>> & {
-  openWorkflow?: (id: string) => void;
-  openAgent?: (id: string) => void;
-}) {
+export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<typeof modePickerCardSchema>>) {
   const choose = useRpc(selectMode);
   const read = useRpc(status);
   const [workflow, setWorkflow] = useState<z.infer<typeof workflowViewSchema>>();
+  // The choices depend on the task's contract; none is offered before the first status read says which it is.
+  const [loaded, setLoaded] = useState(false);
   const contract = workflow?.contract ?? 5;
   const load = useCallback(async () => (await read({})).workflows.find(w => w.id === item.data.workflowId),
     [read, item.data.workflowId]);
   useEffect(() => {
     let live = true;
-    const refresh = () => void load().then(row => { if (live) setWorkflow(row); }).catch(() => {});
+    const refresh = () => void load().then(row => { if (live) { setWorkflow(row); setLoaded(true); } }).catch(() => {});
     refresh();
     const timer = setInterval(refresh, 3000);
     return () => { live = false; clearInterval(timer); };
@@ -55,6 +54,7 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
     },
     [choose, item.data.workflowId, load],
   );
+  if (!loaded) return <View style={styles.box}><Text style={styles.muted}>진행 방식을 불러오는 중…</Text></View>;
   return (
     <View style={styles.box}>
       <Text style={styles.text}>진행 방식을 선택하세요</Text>

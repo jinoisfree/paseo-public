@@ -40,10 +40,10 @@ async function generation(f) {
   return { file, row, bytes, value: JSON.parse(bytes) };
 }
 
-async function start(t, { withPushTarget = false } = {}) {
+async function start(t, { withPushTarget = false, contract = 9 } = {}) {
   let now = Date.now();
   const probe = withPushTarget ? createRepoProbe() : null;
-  const f = await fixture(t, { contract: 9, now: () => now, probe });
+  const f = await fixture(t, { contract, now: () => now, probe });
   let pushTarget;
   if (probe) {
     await git(f.dir, ["init", "-q", "-b", "main"]);
@@ -503,6 +503,46 @@ test("a missing generation leaves the original marker and exposes a recovery hol
   assert.equal(view.executeAgentId, null);
   assert.equal(marker.exec((await f.state()).detail)[0], marker.exec(row.detail)[0]);
   assert.equal(f.sent.length, 1);
+});
+
+// REQ-69E0-05: a delivery whose protected record cannot be restored is a recovery hold, not a retired parallel task.
+for (const contract of [9, 10])
+  test(`REQ-05.AC-01-T1: contract ${contract} with a damaged delivery journal asks for delivery recovery, not retirement`, async t => {
+    const { f } = await start(t, { contract });
+    const { file, row } = await generation(f);
+    await writeFile(file, "{ damaged");
+    const engine = new WorkflowEngine(f.file, f.port);
+    t.after(() => engine.close());
+    const view = (await engine.list()).workflows.find(entry => entry.id === f.id);
+    assert.equal(view.retired, false);
+    assert.match(view.detail, /^전달 복구 확인 필요/);
+    const notRetired = error => /전달 복구 확인 필요/.test(error.message) && !/예전 병렬개발/.test(error.message);
+    await assert.rejects(() => engine.control(f.id, "resume"), notRetired);
+    await assert.rejects(() => engine.control(f.id, "pause"), notRetired);
+    for (const refused of [await engine.selectExecutor(f.id, { ...choice, start: true }), await engine.selectMode(f.id, "general")]) {
+      assert.equal(refused.ok, false);
+      assert.doesNotMatch(refused.detail, /예전 병렬개발/);
+    }
+    await engine.tick();
+    assert.equal(f.sent.length, 1, "nothing is driven while the delivery waits for recovery");
+    // An earlier build still reads the same safe wait: the guard planner and the original marker stay on disk.
+    const stored = await f.state();
+    assert.equal(stored.plan.id, `rollback-guard:${f.id}:plan`);
+    assert.equal(marker.exec(stored.detail)[0], marker.exec(row.detail)[0]);
+  });
+
+test("REQ-05.AC-02-T1: a recorded contract 8·9 parallel task is still retired", async t => {
+  const { f } = await start(t);
+  await f.engine.close();
+  const snapshot = JSON.parse(await readFile(f.file, "utf8"));
+  const parallel = { ...structuredClone(snapshot.workflows[0]), id: "parallel-task", detail: "예전 병렬개발", parallel: { enabled: true } };
+  snapshot.workflows.push(parallel);
+  await writeFile(f.file, JSON.stringify(snapshot));
+  const engine = new WorkflowEngine(f.file, f.port);
+  t.after(() => engine.close());
+  const view = (await engine.list()).workflows.find(entry => entry.id === parallel.id);
+  assert.equal(view.retired, true);
+  await assert.rejects(() => engine.control(parallel.id, "resume"), /예전 병렬개발/);
 });
 
 test("an unreferenced captured generation cannot advance the workflow after a failed pointer write", async t => {

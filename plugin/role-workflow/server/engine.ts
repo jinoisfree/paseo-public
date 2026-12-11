@@ -2,16 +2,14 @@ import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
 import { MAX_RUN_REPAIRS, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
-import { removeBranchWorktree, git } from "./git";
 import { observeSubagentTiming } from "./subagent-timing";
-import { preserveEvidence } from "./worktree-cleanup";
 import { canonicalDecision, decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
 import { recommendedSettings } from "../shared/recommended";
 import { resolveModelFromCatalog } from "./model-resolution";
 import { unknownData } from "./data-records";
 import { compressionDecision, type ContextUsage } from "../shared/compression";
-import { executorSelectionSchema, selectionStageLabel, type ExecutorSelection, type SelectionStage } from "../shared/executor-selection";
+import { executorSelectionSchema, selectionStageLabel, type ExecutorSelection } from "../shared/executor-selection";
 import { applySelectionBatch, selectionAnswers, pendingFields, timelineSelections, explicitSelection } from "./executor-selection";
 import type { ExecutorModel } from "./protocol";
 import { capabilities } from "../shared/capabilities";
@@ -22,7 +20,7 @@ import { verdictProblem, verdictView, VERDICT_REPAIR } from "./verdict";
 import { generalAnswers, configChoice, type GeneralQuestion } from "./general-agent";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { rm, readFile, lstat, realpath } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { WorkspaceLifecycle, bindWorkspaceLifecycle } from "./workspace-lifecycle";
 import { z } from "zod";
 import type { AgentPermissionResponse } from "@getpaseo/protocol/agent-types";
@@ -47,11 +45,11 @@ import {
   type TitleRole,
 } from "./protocol";
 import { executorDefaults, oppositeProvider } from "../shared/assignment";
-import { requestsWorkflowResume, requestsBrainstorm, normalizeModeLabel, modeLabels, workflowRequestedMode } from "../shared/mode-request";
+import { requestsWorkflowResume, requestsBrainstorm, normalizeModeLabel, modeLabels, workflowRequestedMode, workflowRequestedLabel } from "../shared/mode-request";
 import { JsonStore } from "./store";
 import { ManagedPushRunner } from "./managed-push";
 import { managedPushSchema, type ManagedPush } from "../shared/managed-push";
-import type { RepoIdentity, RepoProbe } from "./git";
+import type { RepoProbe } from "./git";
 import { pushPending, type TurnEvidence } from "./push-evidence";
 import {
   pushReviewSchema,
@@ -365,10 +363,22 @@ function withoutEmptyOptionals<T extends { followUp?: unknown; designPlans?: unk
  * A contract 8·9 parallel task (a parent projected for rollback, a parent still carrying its runtime, or one of its
  * branches). Its records and worktrees stay as they were; this build never drives, pushes or cleans it.
  */
-export function retiredParallel(w: { id: string; parentId?: string | null; parallel?: unknown; plan: { id: string } | null }) {
+export function retiredParallel(w: { id: string; parentId?: string | null; parallel?: unknown; plan: { id: string } | null; detail?: string }) {
   const enabled = !!w.parallel && typeof w.parallel === "object" && (w.parallel as { enabled?: unknown }).enabled === true;
-  return !!w.parentId || enabled || w.plan?.id === guardId(w.id, "plan");
+  return !!w.parentId || enabled || (w.plan?.id === guardId(w.id, "plan") && !deliveryRecoveryWait(w));
 }
+/**
+ * A result delivery whose protected record could not be restored at load: it keeps the safe wait an earlier build reads
+ * (the guard planner, so that build never drives it) and still carries its delivery marker. It is not a parallel task.
+ */
+function deliveryRecoveryWait(w: { id: string; plan: { id: string } | null; detail?: string }) {
+  return w.plan?.id === guardId(w.id, "plan") && hasResultDeliveryMarker(w.detail ?? "");
+}
+/** A record this build never drives, pushes or cleans: a retired parallel task or a delivery waiting for recovery. */
+function inertRecord(w: Workflow) {
+  return retiredParallel(w) || deliveryRecoveryWait(w);
+}
+const DELIVERY_RECOVERY_REFUSAL = "전달 복구 확인 필요: 구현 결과 전달 기록을 복구하지 못해 이 작업을 진행하지 않습니다. 기록은 보존됩니다.";
 
 function describeExecutionStart(w: Workflow) {
   const placement = w.placement;
@@ -613,6 +623,9 @@ const REVIEW_IN_PROGRESS = "계획 담당이 구현 결과를 검토하고 있�
 const INITIAL_REQUEST_READ = { attempts: 5, intervalMs: 300 } as const;
 
 const CONTINUE = "중단된 지점부터 이어서 진행하세요. 이미 끝낸 작업은 반복하지 마세요.";
+/** The planner's re-request after the user releases a preserved plan response that can no longer be correlated. */
+const REPLAN = "직전 계획 응답은 전달 연관성을 확인하지 못해 적용하지 않았습니다. 현재 계획을 다시 내 주세요(plan 상태 블록).";
+const PLAN_ISSUE_DROPPED = "보존했던 계획 응답을 버렸습니다. 진행 중인 요청이 끝나면 계획 담당에게 계획을 다시 요청하세요.";
 const HELD = " (전달 전인 실행 지시는 보류했습니다. 답변에 따라 계획 담당이 진행하거나 바꿉니다.)";
 
 /** Messages this plugin delivers start with the flow id; anything else is the user's own text. */
@@ -769,7 +782,7 @@ export class WorkflowEngine {
     failed: (w, f, turn, kind) => this.followUpFailed(w, f, turn, kind),
     resend: (w, f) => this.followUpResend(w, f),
     scopeProblems: (w, d) => this.followUpScope(w, d),
-    ready: (w, d) => this.followUpReady(w, d),
+    ready: (w) => this.followUpReady(w),
     enact: (w, d, inbox, instruction) => this.followUpEnact(w, d, inbox, instruction),
   });
   private readonly archives = new Archives({
@@ -864,7 +877,7 @@ export class WorkflowEngine {
     readOriginal: (query) => this.port.readDeliveryTurn?.(query) ?? Promise.resolve({ kind: "waiting", reason: "completion-unproven" }),
     readLatest: (agentId) => this.port.history(agentId),
     checkpoint: () => this.save(),
-    protectedDelivery: (w) => retiredParallel(w) || this.planReviewGate.followUpActive(w) ||
+    protectedDelivery: (w) => inertRecord(w) || this.planReviewGate.followUpActive(w) ||
       this.resultDeliveries.has(w.id) || w.status === "active" && !!this.pendingResultDelivery(w) && w.pending?.stage !== "queued",
     now: () => this.now(),
     settings: () => this.settings(),
@@ -931,7 +944,7 @@ export class WorkflowEngine {
     db.settings = this.policyState.settings;
     return db;
   }
-  private resultDeliverySafeWait(w: Workflow, marker: string): Workflow {
+  private resultDeliverySafeWait(w: Workflow, marker: string, detail = `구현 결과 전달 보호 중입니다. 새 버전에서 이어집니다. ${marker}`): Workflow {
     return {
       ...w, status: "needs_input", progress: "active", pending: null, inbox: null, held: null, asker: null,
       plan: memberSchema.parse({ id: guardId(w.id, "plan"), workspaceId: null, generation: 0,
@@ -943,7 +956,7 @@ export class WorkflowEngine {
       pushTargets: [], pushCheck: null, pushUnverified: false, pushApprovalPending: false, pushReceipt: null,
       worktreeCleanup: null, worktree: null, worktreeHistory: [], writerWait: null, history: [],
       generalState: generalStateSchema.parse({}), generalTransition: false, generalDelivery: null, transitionTurns: [],
-      detail: `구현 결과 전달 보호 중입니다. 새 버전에서 이어집니다. ${marker}`,
+      detail,
     };
   }
   private async pruneResultDelivery(id: string, active?: StagedResultDelivery) {
@@ -983,8 +996,9 @@ export class WorkflowEngine {
         db.workflows[i] = restored;
         await this.pruneResultDelivery(w.id, staged);
       } catch (error) {
-        db.workflows[i] = this.resultDeliverySafeWait(w, w.detail.slice(w.detail.indexOf("[result-delivery:")));
-        db.workflows[i].detail = `전달 복구 확인 필요 (${error instanceof Error ? error.message.slice(0, 120) : "기록 읽기 실패"}). ${w.detail.slice(w.detail.indexOf("[result-delivery:"))}`;
+        const marker = w.detail.slice(w.detail.indexOf("[result-delivery:"));
+        db.workflows[i] = this.resultDeliverySafeWait(w, marker,
+          `전달 복구 확인 필요 (${error instanceof Error ? error.message.slice(0, 120) : "기록 읽기 실패"}). ${marker}`);
       }
     }
     return db;
@@ -1008,11 +1022,11 @@ export class WorkflowEngine {
   }
   /** A general job whose follow-up review is running keeps its runtime in the authority file only. */
   private followUpRuntime(w: Workflow) {
-    return capabilities(w).followUpReview && !retiredParallel(w) && !!w.followUp && FOLLOW_UP_ACTIVE.includes(w.followUp.stage);
+    return capabilities(w).followUpReview && !inertRecord(w) && !!w.followUp && FOLLOW_UP_ACTIVE.includes(w.followUp.stage);
   }
   /** A general job with any follow-up generation keeps its authority file; ended ones hold only the final record. */
   private followUpRecorded(w: Workflow) {
-    return capabilities(w).followUpReview && !retiredParallel(w) && !w.parentId && !!w.followUp && !FOLLOW_UP_ACTIVE.includes(w.followUp.stage) && w.followUp.stage !== "stopped";
+    return capabilities(w).followUpReview && !inertRecord(w) && !w.parentId && !!w.followUp && !FOLLOW_UP_ACTIVE.includes(w.followUp.stage) && w.followUp.stage !== "stopped";
   }
   private followUpEndedRecord(w: Workflow): FollowUpAuthority {
     return { format: FOLLOW_UP_FORMAT, id: w.id, generation: w.followUp!.generation, hash: w.followUp!.version?.hash ?? "", ended: w.followUp! };
@@ -1037,7 +1051,7 @@ export class WorkflowEngine {
    */
   private async restoreFollowUps(db: Database) {
     for (const w of db.workflows) {
-      if (!capabilities(w).followUpReview || w.parentId || retiredParallel(w)) continue;
+      if (!capabilities(w).followUpReview || w.parentId || inertRecord(w)) continue;
       // A prior reader with a strict schema can project a format wait and leave
       // the authority file untouched. Its original marker must still agree.
       const previousFormatWait = w.followUp?.stage === "stopped" && w.followUp.reason.startsWith("후속 검토 기록을 읽지 못했습니다(");
@@ -1110,7 +1124,7 @@ export class WorkflowEngine {
     return reasons;
   }
   /** Whether the flow the reviewed plan targets can take its instruction now; `limit` explains a hold by the cycle limit. */
-  private async followUpReady(w: Workflow, d: Decision): Promise<{ ok: boolean; limit?: string }> {
+  private async followUpReady(w: Workflow): Promise<{ ok: boolean; limit?: string }> {
     if (!(w.status === "active" && !w.pending && !w.inbox && !(w.planConflict && w.planConflict.stage !== "resolved"))) return { ok: false };
     const settings = await this.startSettings(w.cwd, w.plan?.config.provider ?? "claude");
     if (w.cycles >= settings.maxCycles) return { ok: false, limit: this.limitDetail(w) };
@@ -1174,7 +1188,7 @@ export class WorkflowEngine {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(row => row.id === input.id);
       if (!w || !capabilities(w).followUpReview) return { ok: false, detail: "후속 계획 검토 대상 작업이 아닙니다." };
-      if (retiredParallel(w)) return { ok: false, detail: w.detail };
+      if (inertRecord(w)) return { ok: false, detail: w.detail };
       try {
         if (input.action === "reviewer") {
           if (!input.provider || !input.model) return { ok: false, detail: "검증 제품·모델을 선택하세요." };
@@ -1234,7 +1248,7 @@ export class WorkflowEngine {
     const marked: [Workflow, Workflow["notifiedStatus"]][] = [];
     const markedWaits = this.markWriterWaits(db, events);
     for (const w of db.workflows) {
-      if (!retiredParallel(w)) this.syncDuplicateNotice(w);
+      if (!inertRecord(w)) this.syncDuplicateNotice(w);
       if (w.notifiedStatus === w.status) continue;
       const previous = w.notifiedStatus;
       marked.push([w, previous]);
@@ -1250,7 +1264,7 @@ export class WorkflowEngine {
       else if (w.status === "completed" && w.cycles >= 1 && db.settings.notifyCompleted)
         kind = "completed";
       const member = w.plan ?? w.execute;
-      if (kind && member && automates(w) && !retiredParallel(w)) {
+      if (kind && member && automates(w) && !inertRecord(w)) {
         events.push({
           kind,
           title: `${kind === "stopped" ? "작업 중단" : "작업 완료"} · ${w.title}`,
@@ -1271,7 +1285,7 @@ export class WorkflowEngine {
     const roots = db.workflows.filter(w => !w.parentId);
     const persisted = { ...db, settings: this.frozenSettings, workflows: (await Promise.all(roots.map(async w => {
       // A retired parallel task is written back exactly as it was read; its runtime files are never touched.
-      if (retiredParallel(w)) return w;
+      if (inertRecord(w)) return w;
       const delivery = this.resultDeliveries.get(w.id);
       if (delivery) {
         const staged = await this.resultJournal.stage(delivery, delivery.ended ? { id: w.id } : withoutEmptyOptionals(w));
@@ -1353,12 +1367,12 @@ export class WorkflowEngine {
     }
   }
   private earlyReviewPicker(w: Workflow) {
-    return capabilities(w).planReview && !retiredParallel(w) && w.mode === "federated";
+    return capabilities(w).planReview && !inertRecord(w) && w.mode === "federated";
   }
   private firstPlan(w: Workflow) {
     return (
       capabilities(w).firstPlanGate &&
-      !retiredParallel(w) &&
+      !inertRecord(w) &&
       !w.execute &&
       !w.lastInstruction
     );
@@ -1583,7 +1597,7 @@ export class WorkflowEngine {
       if (!w || !capabilities(w).planReview || !this.firstPlan(w)) throw new Error("첫 계획에서만 검증을 선택할 수 있습니다.");
       const draft = this.earlyReviewPicker(w) && !w.heldApproval && choice.holdId === undefined && !choice.extra;
       if (!draft && (!choice.holdId || w.heldApproval?.id !== choice.holdId)) return { ok: false, detail: "계획이 바뀌었습니다. 현재 계획을 다시 확인하세요." };
-      if (retiredParallel(w)) return { ok: false, detail: w.detail };
+      if (inertRecord(w)) return { ok: false, detail: w.detail };
       await this.planReviewGate.choose(w, choice);
       await this.save();
       if (!draft && w.status === "active") await this.advance(w);
@@ -1600,6 +1614,7 @@ export class WorkflowEngine {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find((entry) => entry.id === id);
       if (!w) throw new Error("작업을 찾을 수 없습니다.");
+      if (deliveryRecoveryWait(w)) return { ok: false, detail: DELIVERY_RECOVERY_REFUSAL };
       if (retiredParallel(w)) return { ok: false, detail: "지원이 끝난 예전 병렬개발 작업은 시작할 수 없습니다." };
       if (!capabilities(w).executorSelection) throw new Error("연합개발 작업에서만 구현 담당을 선택할 수 있습니다.");
       if (capabilities(w).firstPlanGate && choice.holdId && w.approvedHold === choice.holdId)
@@ -1674,7 +1689,8 @@ export class WorkflowEngine {
         if (plan && !plan.branches.some(branch => branch.id === id)) return { ok: false, detail: `계획에 없는 갈래 ${id}의 모델을 골랐습니다.` };
         if (!pick.model.trim()) return { ok: false, detail: `갈래 ${id}의 모델을 고르세요.` };
       }
-      const picked = { ...w.subagents.choices, ...choice.subagents };
+      // The card sends its whole selection: a branch it leaves out runs with the executor's own model (REQ-69E0-04).
+      const picked = { ...choice.subagents };
       if (plan && draft.provider && draft.thinking !== null) {
         try {
           await this.checkedSubagentChoices(w, plan, draft.provider, { model: draft.model, thinking: draft.thinking }, picked);
@@ -1748,7 +1764,7 @@ export class WorkflowEngine {
     return { ok: true, detail: "승인한 계획을 구현 담당에게 전달합니다." };
   }
   private async startReservedImplementation(w: Workflow): Promise<boolean> {
-    if (retiredParallel(w) || !capabilities(w).planReview || !this.firstPlan(w) || !w.implementationReserved || !w.heldApproval ||
+    if (inertRecord(w) || !capabilities(w).planReview || !this.firstPlan(w) || !w.implementationReserved || !w.heldApproval ||
         !(w.reviewSelection.enabled === false && w.planReview.stage === "off" ||
           w.reviewSelection.enabled === true && w.planReview.stage === "passed" && w.planReview.hash === w.heldApproval.decisionHash) ||
         w.selectionDraft?.stage !== "ready" || w.pending) return false;
@@ -2245,7 +2261,7 @@ export class WorkflowEngine {
     return this.serial(async () => {
       if (this.stopped || !this.port.readDeliveryTurn) return false;
       const w = (await this.db()).workflows.find(row => row.execute?.id === agentId || row.reviewer?.id === agentId);
-      if (!w || retiredParallel(w)) return false;
+      if (!w || inertRecord(w)) return false;
       if (w.reviewer?.id === agentId) {
         if (!(await this.planReviewGate.followUpDeliveryEnded(w, agentId, ended, failure))) return false;
         await this.planReviewGate.followUpStep(w);
@@ -2289,7 +2305,7 @@ export class WorkflowEngine {
       const w = (await this.db()).workflows.find(
         (candidate) => memberRole(candidate, agentId) !== null,
       );
-      if (!w || retiredParallel(w)) return;
+      if (!w || inertRecord(w)) return;
       // Internal callers without a provider lifecycle identity still require the exact port read.
       if (this.port.readDeliveryTurn && w.execute?.id === agentId && await this.handleDeliveryEnded(w)) return;
       // Pausing removes the automatic check, but an exact late hook still belongs to the duplicate delivery.
@@ -2364,8 +2380,8 @@ export class WorkflowEngine {
       // otherwise the first reviewer answer would carry its instruction in as the goal of the whole task and of every branch.
       if (!w.goal && w.plan?.id === agentId && w.brainstorm && goal.trim()) w.goal = goal.slice(0, 32000);
       if (w.contract >= 8 && w.mode === "undecided" && w.plan?.id === agentId) {
-        const label = userText(request || goal).trim();
-        await this.choosePlanningMode(w, label);
+        const label = workflowRequestedLabel(w, userText(request || goal));
+        if (label) await this.choosePlanningMode(w, label);
         if (w.singlePlan && w.mode === "undecided") {
           this.seen(w, key);
           this.touch(w, "먼저 일반개발/연합개발을 고르세요.");
@@ -2424,7 +2440,7 @@ export class WorkflowEngine {
           await this.executorChoice.acceptSelection(w, "explicit", explicit, undefined, true);
         }
       }
-      if (capabilities(w).executorSelection && !retiredParallel(w) && w.plan?.id === agentId &&
+      if (capabilities(w).executorSelection && !inertRecord(w) && w.plan?.id === agentId &&
           w.selection!.stage !== "ready" && failed === null && !this.sideDecision(w, "plan", text)) {
         const snapshot = await this.port.inspect(agentId);
         if (w.status !== "paused") w.status = snapshot?.permission ? "active" : "needs_input";
@@ -3652,6 +3668,7 @@ export class WorkflowEngine {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find((candidate) => candidate.id === id);
       if (!w?.plan) return { ok: false, detail: "작업을 찾을 수 없습니다." };
+      if (deliveryRecoveryWait(w)) return { ok: false, detail: DELIVERY_RECOVERY_REFUSAL };
       if (retiredParallel(w)) return { ok: false, detail: "지원이 끝난 예전 병렬개발 작업입니다." };
       if (w.mode !== "undecided") {
         const current = w.subagents ? "parallel" : w.mode;
@@ -3728,6 +3745,7 @@ export class WorkflowEngine {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find((candidate) => candidate.id === id);
       if (!w) throw new Error("자동 작업을 찾을 수 없습니다.");
+      if (deliveryRecoveryWait(w)) throw new Error(DELIVERY_RECOVERY_REFUSAL);
       if (retiredParallel(w)) throw new Error("지원이 끝난 예전 병렬개발 작업은 이어서 진행할 수 없습니다. 기록과 worktree는 보존됩니다.");
       if (capabilities(w).standalone) {
         if (isFinished(w) || w.status === "completed") throw new Error("완료된 작업은 압축 유지보수를 시작하지 않습니다.");
@@ -3776,7 +3794,7 @@ export class WorkflowEngine {
   requestRecovery(id: string, agentId: string) {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(row => row.id === id && row.plan?.id === agentId);
-      if (this.stopped || !w || retiredParallel(w)) return { ok: false, detail: "현재 계획 담당의 작업 문맥을 확인하지 못했습니다." };
+      if (this.stopped || !w || inertRecord(w)) return { ok: false, detail: "현재 계획 담당의 작업 문맥을 확인하지 못했습니다." };
       if (!this.recovery.candidate(w)) return { ok: false, detail: "대조할 미결 일반 전달이 없습니다." };
       const outcome = await this.reconcileDelivery(w, "request", true);
       if (outcome?.kind === "decision" && outcome.reason === "explicit-check-used")
@@ -3806,7 +3824,7 @@ export class WorkflowEngine {
     if (!automatic && !w.asker && !w.held && !w.heldApproval && this.recovery.pendingDuplicate(w))
       throw new Error("중복 실행이 확인되어 인계를 보류합니다. 담당 대화에서 두 실행 결과를 확인하세요.");
     await this.checkResume(w, message);
-    await this.prepareResume(w, automatic);
+    const notice = await this.prepareResume(w, automatic);
     if (w.status !== "active") { await this.save(); return w.status; }
     const recovery = w.quotaPause ?? w.transientPause;
     if (automatic && recovery && !recovery.followUp) w.recoveryCheck = null;
@@ -3818,7 +3836,7 @@ export class WorkflowEngine {
       w.pending!.sourcePendingId = recovery.sourcePendingId;
     }
     if (message && !w.planIssue) this.redirect(w, message);
-    this.touch(w, "자동 작업을 재개합니다.");
+    this.touch(w, notice ? `자동 작업을 재개합니다. ${notice}` : "자동 작업을 재개합니다.");
     await this.save();
     if (automatic && recovery?.followUp) await this.planReviewGate.followUpStep(w, true);
     await this.advance(w);
@@ -3836,7 +3854,8 @@ export class WorkflowEngine {
     w.asker = null;
     this.queue(w, "execute", subagentReturn(stopped.issue.split("\n")), "execute", true);
   }
-  private async prepareResume(w: Workflow, automatic: boolean) {
+  /** Returns a notice the resume must show, when it discarded something the user should know about. */
+  private async prepareResume(w: Workflow, automatic: boolean): Promise<string | null> {
     if (!automatic) {
       w.recoveryCheck = null;
       this.recovery.stopQuota(w);
@@ -3856,18 +3875,45 @@ export class WorkflowEngine {
     w.status = "active";
     if (!automatic) this.retrySubagentReturn(w);
     if (w.execute && w.execute.workspaceId === null) await this.executorChoice.restoreExecutor(w);
+    let notice: string | null = null;
     if (w.planIssue) {
       const issue = w.planIssue;
       if (w.pending?.id === issue.pendingId &&
           await this.received(w, issue.response, issue.pendingId)) {
         w.inbox = { ...issue.response, answers: true };
         w.planIssue = null;
+      } else if (!automatic && (notice = await this.releasePlanIssue(w, issue)) !== null) {
+        // Released: the flow continues with what is outstanding or with a fresh plan request.
       } else {
+        // The response may still be matched later, so the delivery it answers stays outstanding as well.
         w.status = "needs_input";
         this.touch(w, issue.reason);
+        return null;
       }
     }
     await this.clearSettled(w);
+    return notice || null;
+  }
+  /**
+   * The user's resume of a preserved plan response that history did not match. Null keeps it: the planner's latest turn
+   * is that response (or cannot be read), so a later resume may still match it. Otherwise the response is discarded for
+   * good. An arrived reply or another outstanding request stands as it is (`queue` would replace it); only when nothing
+   * else is outstanding, or the outstanding delivery can no longer be answered, is the planner asked for the plan again.
+   */
+  private async releasePlanIssue(w: Workflow, issue: NonNullable<Workflow["planIssue"]>): Promise<string | null> {
+    const samePending = w.pending?.id === issue.pendingId;
+    if (!w.inbox && samePending && !(await this.plannerMovedOn(w, issue))) return null;
+    w.planIssue = null;
+    this.seen(w, issue.response.key);
+    if (w.inbox || (w.pending && !samePending)) return PLAN_ISSUE_DROPPED;
+    this.queue(w, "plan", REPLAN, w.phase);
+    return "";
+  }
+  /** The planner already finished a later turn that the engine handled, so history can never match the preserved response again. */
+  private async plannerMovedOn(w: Workflow, issue: NonNullable<Workflow["planIssue"]>): Promise<boolean> {
+    if (!w.plan || w.plan.id !== issue.response.agentId) return false;
+    const history = await this.port.history(w.plan.id, issue.pendingId).catch(() => null);
+    return !!history && !!history.key && history.key !== issue.response.key && w.processed.includes(history.key);
   }
   private async received(w: Workflow, response: Inbox, pendingId: string): Promise<boolean> {
     const member = [w.plan, w.execute, w.reviewer].find((m) => m?.id === response.agentId);
@@ -3893,6 +3939,9 @@ export class WorkflowEngine {
       throw new Error("기존 구현 지시의 결과를 확인하고 있습니다. 미결 선택 질문에는 질문 카드에서 답변하세요.");
     if (message && w.pending?.stage === "sending")
       throw new Error("전달 중인 요청이 있습니다. 답변 없이 재개하여 전달 상태를 먼저 확인하세요.");
+    // Releasing a preserved plan leaves an arrived reply or another request as it is, so there is nothing to carry a message.
+    if (message && w.planIssue && (w.inbox || (w.pending && w.pending.id !== w.planIssue.pendingId)))
+      throw new Error("진행 중인 요청이 있어 재개 메시지를 함께 전달할 수 없습니다. 메시지 없이 재개하면 보존했던 계획 응답을 버리고 진행 중인 요청을 이어 갑니다.");
     // A parallel task stopped after its last sub-agent return (an earlier build recorded it as the planner's question) resumes plainly.
     const subagentStop = !!w.subagents?.issue && w.subagents.repairs > MAX_RUN_REPAIRS;
     if (!message && w.asker && !w.pending && !w.inbox && !subagentStop)
@@ -3940,7 +3989,7 @@ export class WorkflowEngine {
   }
   /** A resume must leave something queued, running or asked, or the flow looks alive and idles. */
   private async keepMoving(w: Workflow) {
-    if (retiredParallel(w) || this.resultDeliveries.has(w.id) || w.status !== "active" || w.pending || w.inbox || !w.processed.length || this.planReviewGate.followUpActive(w)) return;
+    if (inertRecord(w) || this.resultDeliveries.has(w.id) || w.status !== "active" || w.pending || w.inbox || !w.processed.length || this.planReviewGate.followUpActive(w)) return;
     if (w.asker) this.keepWaiting(w);
     else this.queue(w, this.floor(w), CONTINUE, w.phase);
     await this.save();
@@ -4008,7 +4057,7 @@ export class WorkflowEngine {
     });
   }
   private async syncWorkflow(w: Workflow) {
-    if (retiredParallel(w)) return;
+    if (inertRecord(w)) return;
     await this.syncStartPin(w);
     await this.managedPushes.syncManagedPush(w);
     await this.worktreeCleanup.run(w);
@@ -4019,7 +4068,7 @@ export class WorkflowEngine {
   }
   /** Retries and mode transitions; true when the federated flow may take its next step. */
   private async tidyWorkflow(w: Workflow, reconcile?: "tick" | "restart") {
-    if (retiredParallel(w)) return false;
+    if (inertRecord(w)) return false;
     // A reservation survives a restart: once its plan may go, it starts here exactly once (approveExecutor records the hold).
     if (w.implementationReserved && w.heldApproval && w.approvedHold !== w.heldApproval.id && this.firstPlan(w))
       await this.startReservedImplementation(w);
@@ -4257,7 +4306,8 @@ export class WorkflowEngine {
         this.compressionReasons.set(member.id, compressionDecision(member.config.provider, await this.settings(), null).reason);
         w.status = "paused";
         this.touch(w, "연결된 대화가 보관되었거나 없어 자동 진행을 멈췄습니다.");
-        return;
+        // Like every other stop here: the rest of the step (recovery, delivery) must not run over this pause.
+        return false;
       }
       member.usage = snapshot.usage;
       responding ||= snapshot.status === "running" || snapshot.status === "initializing";
@@ -4444,7 +4494,7 @@ export class WorkflowEngine {
     await this.save();
   }
   async coordinationRole(agentId: string): Promise<"plan" | "execute" | null> {
-    const w = (await this.db()).workflows.find(row => memberRole(row, agentId) !== null && row.contract >= 4 && !retiredParallel(row));
+    const w = (await this.db()).workflows.find(row => memberRole(row, agentId) !== null && row.contract >= 4 && !inertRecord(row));
     const role = w && memberRole(w, agentId);
     return role === "plan" || role === "execute" ? role : null;
   }
@@ -4467,7 +4517,7 @@ export class WorkflowEngine {
     };
   }
   private canCoordinate(w: Workflow) {
-    return !retiredParallel(w) && w.contract >= 4 && w.mode === "federated" && !!w.plan && !!w.execute &&
+    return !inertRecord(w) && w.contract >= 4 && w.mode === "federated" && !!w.plan && !!w.execute &&
       w.status !== "completed" && this.resultDeliveries.get(w.id)?.phase !== "forwarding";
   }
   private coordinationEvent(w: Workflow, delivery: ResultDelivery, caller: CoordinationCaller, event: CoordinationEvent, request?: CoordinationSubmit) {
@@ -4851,7 +4901,7 @@ export class WorkflowEngine {
   }
 
   private async advance(w: Workflow) {
-    if (this.stopped || w.status !== "active" || w.generalTransition || retiredParallel(w)) return;
+    if (this.stopped || w.status !== "active" || w.generalTransition || inertRecord(w)) return;
     if (this.recovery.candidate(w) && !w.quotaPause && !w.transientPause) return;
     const reviewingKey = w.planConflict?.stage === "review" ? w.planConflict.key : undefined;
     try {
@@ -5638,7 +5688,9 @@ export class WorkflowEngine {
     if (d?.status === "plan" && role === "plan" && pending.role === "plan" &&
         pending.stage !== "queued") {
       const reason = "계획 응답의 전달 연관성을 확인하지 못했습니다. 응답을 보존했습니다. 원 대화의 수신 내역을 확인한 뒤 재개하면 같은 응답의 이력을 다시 조회합니다.";
-      if (!w.planIssue) w.planIssue = { response: inbox, pendingId: pending.id, reason };
+      // The latest plan is the one history can still match; the response it replaces is never admitted later.
+      if (w.planIssue && w.planIssue.response.key !== inbox.key) this.seen(w, w.planIssue.response.key);
+      w.planIssue = { response: inbox, pendingId: pending.id, reason };
       w.inbox = null;
       w.status = "needs_input";
       this.touch(w, reason);

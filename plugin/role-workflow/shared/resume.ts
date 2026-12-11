@@ -7,7 +7,8 @@ export function resumePill(workflows: readonly Workflow[], agentId: string) {
     (w) => w.planAgentId === agentId || w.executeAgentId === agentId,
   );
   const w = matches.find((candidate) => candidate.status !== "completed") ?? matches[0];
-  if (!w || w.mode !== "federated" || !["paused", "needs_input", "error"].includes(w.status))
+  // A retired (read-only) task refuses every control, so it offers no resume.
+  if (!w || w.retired || w.mode !== "federated" || !["paused", "needs_input", "error"].includes(w.status))
     return null;
   return { id: w.id, label: w.status === "needs_input" ? "답변 필요" : "재개", detail: w.detail };
 }

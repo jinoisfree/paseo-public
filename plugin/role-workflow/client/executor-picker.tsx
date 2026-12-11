@@ -118,7 +118,7 @@ function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus:
 }
 
 /** Picks the federated executor from the live catalog, with every thinking option shown. */
-type PickerProps = {workflow: Workflow; theme: PluginHostProps["theme"]; onChanged?: () => void; placementDefault?: "ask" | "worktree" | "wait"; openAgent?: (id: string) => void};
+type PickerProps = {workflow: Workflow; theme: PluginHostProps["theme"]; onChanged?: () => void; placementDefault?: "ask" | "worktree" | "wait"};
 export function ExecutorPicker(props: PickerProps) {
   if (props.workflow.retired) return null;
   return <SinglePicker {...props} />;
@@ -284,13 +284,21 @@ function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoi
   const { enabled, provider, model, thinking } = choice;
   const update = (patch: Partial<ReviewChoice>) => onChoice({ ...choice, ...patch });
   const [error, setError] = useState("");
+  const [catalogError, setCatalogError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const review = workflow.planReview;
   useEffect(() => {
     let live = true;
-    read({ id: workflow.id }).then(result => { if (live) setCatalog(result); }).catch(e => { if (live) setError(String(e)); });
-    return () => { live = false; };
-  }, [workflow.id, read]);
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    read({ id: workflow.id }).then(result => { if (live) { setCatalog(result); setCatalogError(""); } }).catch(e => {
+      if (!live) return;
+      setCatalogError(String(e));
+      // A failed candidate list is read again, like the status poll; otherwise the review could never be chosen.
+      retry = setTimeout(() => setAttempt(n => n + 1), 3000);
+    });
+    return () => { live = false; clearTimeout(retry); };
+  }, [workflow.id, read, attempt]);
   const available = catalog?.providers.some(p => p.models.some(m => !m.reason)) ?? false;
   const models = catalog?.providers.find(p => p.provider === provider)?.models ?? [];
   const selected = models.find(m => m.id === model);
@@ -325,35 +333,37 @@ function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoi
     {review?.stage === "limit" && option("검증 1회 더", false, () => void extra(), "extra", !approval, "review-limit")}
     {review && <Text selectable style={styles.muted}>{reviewProgress(review, { selection: workflow.reviewSelection, hasPlan: !!workflow.heldApproval })}</Text>}
     {!!review?.error && <Text style={styles.muted}>{review.error}</Text>}
+    {!!catalogError && <Text style={styles.muted}>{catalogError}</Text>}
     {!!error && <Text style={styles.muted}>{error}</Text>}
   </>, locked ? "진행 중·완료" : complete ? "선택됨" : "선택 필요");
 }
 
-function LivePicker({ find, theme, decision, openAgent }: { find: (rows: Workflow[]) => Workflow | undefined; theme: PluginHostProps["theme"]; decision?: Decision; openAgent?: (id: string) => void }) {
+function LivePicker({ find, theme, decision }: { find: (rows: Workflow[]) => Workflow | undefined; theme: PluginHostProps["theme"]; decision?: Decision }) {
   const read = useRpc(status);
   const [workflow, setWorkflow] = useState<Workflow | null>(null);
   const [placementDefault, setPlacementDefault] = useState<"ask" | "worktree" | "wait">("ask");
   const load = useCallback(() => {
     read({})
       .then(({ workflows, settings }) => { setPlacementDefault(settings?.executorPlacement ?? "ask"); setWorkflow(find(workflows.filter(row => !row.retired && picksExecutor(row))) ?? null); })
-      .catch(() => setWorkflow(null));
+      // One failed read keeps the card and what the user is choosing on it; the next poll refreshes it.
+      .catch(() => {});
   }, [find, read]);
   useEffect(() => { load(); const timer = setInterval(load, 3000); return () => clearInterval(timer); }, [load]);
   if (!workflow) return null;
   if (decision && (workflow.firstPlan ?? (workflow.contract ?? 1) >= 6) && (!workflow.heldApproval || decisionHash(decision) !== workflow.heldApproval.decisionHash))
     return <Text style={{color: theme.colors.foregroundMuted}}>이전 계획입니다. 현재 계획을 확인하세요.</Text>;
-  return <ExecutorPicker key={`${workflow.id}:${workflow.heldApproval?.id ?? 0}`} {...{workflow, theme, openAgent}} onChanged={load} placementDefault={placementDefault} />;
+  return <ExecutorPicker key={`${workflow.id}:${workflow.heldApproval?.id ?? 0}`} {...{workflow, theme}} onChanged={load} placementDefault={placementDefault} />;
 }
 
 /** Shown under a plan card: finds the planner's open workflow and offers the picker. */
-export function PlanExecutorPicker({ agentId, theme, decision, openAgent }: { agentId: string; theme: PluginHostProps["theme"]; decision?: Decision; openAgent?: (id: string) => void }) {
+export function PlanExecutorPicker({ agentId, theme, decision }: { agentId: string; theme: PluginHostProps["theme"]; decision?: Decision }) {
   const find = useCallback((rows: Workflow[]) => rows.find((row) => row.planAgentId === agentId), [agentId]);
-  return <LivePicker {...{find, theme, decision, openAgent}} />;
+  return <LivePicker {...{find, theme, decision}} />;
 }
 
 /** Contract 5 posts at federation; contract 6 posts after the first plan is held. */
-export function ExecutorPickerCard({ item, theme, openAgent }: PluginTimelineItemProps<z.infer<typeof executorPickerCardSchema>> & {openAgent?: (id: string) => void}) {
+export function ExecutorPickerCard({ item, theme }: PluginTimelineItemProps<z.infer<typeof executorPickerCardSchema>>) {
   const id = item.data.workflowId;
   const find = useCallback((rows: Workflow[]) => rows.find((row) => row.id === id), [id]);
-  return <LivePicker {...{find, theme, openAgent}} />;
+  return <LivePicker {...{find, theme}} />;
 }

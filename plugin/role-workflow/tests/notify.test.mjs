@@ -191,3 +191,61 @@ test("public distribution leaves phone notifications off until configured", asyn
   await writeFile(configPath, JSON.stringify({phoneNotifications:false, phoneNotificationEndpoint:"https://example.invalid/push"}));
   assert.equal(await notifier.activeCount(), 0);
 });
+
+async function policyHome(t, notifications, legacy) {
+  const home = await mkdtemp(path.join(tmpdir(), "notify-policy-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  await writeFile(path.join(home, "push-tokens.json"), JSON.stringify({ subscriptions: [{ token: "fixture", expiresAt: "2030-01-01" }] }));
+  const configPath = path.join(home, "config.json");
+  await writeFile(configPath, JSON.stringify(legacy));
+  if (notifications !== undefined) {
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(path.join(home, "owner"), { recursive: true });
+    const policy = typeof notifications === "string" ? notifications : JSON.stringify({
+      version: 1, revision: 1, roleWorkflow: {}, notifications,
+      decisions: { roleWorkflow: { date: "2026-12-11" }, notifications: { date: "2026-12-11" } },
+    });
+    await writeFile(path.join(home, "owner", "policy.json"), policy);
+  }
+  const sent = [], logs = [];
+  const notifier = createNotifier({
+    home, configPath, log: message => logs.push(message),
+    fetch: async (url, init) => {
+      sent.push(url);
+      return { ok: true, status: 200, json: async () => ({ data: JSON.parse(init.body).map(() => ({ status: "ok" })) }) };
+    },
+  });
+  return { notifier, sent, logs };
+}
+const legacyOn = { phoneNotifications: true, phoneNotificationEndpoint: "https://legacy.example.invalid/push" };
+
+test("REQ-08.AC-01-T2 an owner policy that enables notifications without an address is not filled from the legacy config", async t => {
+  const { notifier, sent } = await policyHome(t, { phoneNotifications: true }, legacyOn);
+  await notifier.send(event);
+  assert.equal(sent.length, 0);
+  assert.equal(await notifier.activeCount(), 0);
+});
+
+test("REQ-08.AC-01-T1 an owner policy that turns notifications off wins over the legacy config", async t => {
+  const { notifier, sent } = await policyHome(t, { phoneNotifications: false }, legacyOn);
+  await notifier.send(event);
+  assert.equal(sent.length, 0);
+  const own = await policyHome(t, { phoneNotifications: true, phoneNotificationEndpoint: "https://owner.example.invalid/push" }, legacyOn);
+  await own.notifier.send(event);
+  assert.deepEqual(own.sent, ["https://owner.example.invalid/push"]);
+});
+
+test("REQ-08.AC-02-T1 without an owner policy the legacy config is read; a broken policy sends nothing and logs once", async t => {
+  const legacy = await policyHome(t, undefined, legacyOn);
+  await legacy.notifier.send(event);
+  assert.deepEqual(legacy.sent, ["https://legacy.example.invalid/push"]);
+  const broken = await policyHome(t, "{ not json", legacyOn);
+  await broken.notifier.send(event);
+  assert.equal(broken.sent.length, 0);
+  assert.equal(broken.logs.length, 1);
+  assert.match(broken.logs[0], /owner\/policy\.json/);
+  const invalid = await policyHome(t, JSON.stringify({ version: 1 }), legacyOn);
+  await invalid.notifier.send(event);
+  assert.equal(invalid.sent.length, 0);
+  assert.equal(invalid.logs.length, 1);
+});

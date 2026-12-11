@@ -1,82 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { requestsFederation, requestsWorkflowResume } from "../shared/mode-request.ts";
-
-test("federation resume accepts affirmative mentions and trims whitespace", () => {
-  for (const text of [
-    "연합개발 재개해줘",
-    "연합개발",
-    "연합개발 계속",
-    "연합개발로 다시 진행해",
-    "  연합개발 계속\n",
-    "먼저 테스트해줘. 연합개발 계속!",
-    "질문이 있어?\n연합개발 재개해줘",
-    "중지된 연합개발 다시 해줘",
-    "중지했던 연합개발 재개해",
-    "취소됐던 연합개발 재개",
-    "멈췄던 연합개발 계속",
-    "연합개발 마무리까지 진행해",
-    "연합개발로 마저 해줘",
-    "연합개발 마감까지 계속",
-    "연합개발 진행하면서 테스트도 해줘",
-    "중지됐던 연합개발 재개해",
-    "취소된 연합개발 재개해",
-    "멈춘 연합개발 재개해",
-    "연합개발 중지 후 다시 진행해",
-    "일반개발이 아니라 연합개발 계속",
-  ])
-    assert.equal(requestsFederation(text), true, text);
-});
-
-test("federation resume rejects questions, stops, explanations and quoted mentions", () => {
-  for (const text of [
-    "",
-    "계속해줘",
-    "연합개발 하지마",
-    "연합개발이 뭐야?",
-    "연합개발 중지해",
-    "연합개발 말고 일반개발로 해",
-    "연합개발과 일반개발 비교해줘",
-    "일반개발로 해. 연합개발 계속",
-    "연합개발 재개해줘?",
-    "연합개발 재개해줘？",
-    "연합개발 계속. 연합개발 중지해",
-    "연합개발 중지시켜",
-    "연합개발 취소해줘",
-    "연합개발 그만해",
-    "연합개발 멈춰줘",
-    "연합개발 하지 마세요",
-    "연합개발 하지 말아줘",
-    "연합개발 마요",
-    "연합개발 마세요",
-    "연합개발 마라",
-    "연합개발 중지",
-    "연합개발 중지 하세요",
-    "연합개발 그만둬",
-    "연합개발 그만두자",
-    "연합개발 멈추자",
-    "연합개발 취소 하자",
-    ...[
-      "할까",
-      "할지",
-      "하면",
-      "하려면",
-      "말아",
-      "마",
-      "않",
-      "아니",
-      "금지",
-      "취소",
-      "그만",
-      "멈춰",
-      "설명",
-      "차이",
-      "뭔가",
-    ].map((word) => `연합개발 ${word}`),
-    ...['"', "'", "“", "”", "‘", "’", "`"].map((quote) => `${quote}연합개발${quote}`),
-  ])
-    assert.equal(requestsFederation(text), false, text);
-});
+import { readFileSync } from "node:fs";
+import { requestedMode, requestedModeLabel, requestsBrainstorm, requestsWorkflowResume, workflowRequestedLabel, workflowRequestedMode } from "../shared/mode-request.ts";
+import { composeCurrentPrompt } from "../server/roles.ts";
 
 test("workflow resume recognizes direct requests in each mode", () => {
   for (const text of [
@@ -129,4 +55,63 @@ test("workflow resume ignores negatives, questions, quotations and other chat", 
     'The user wrote "resume the workflow".',
   ])
     assert.equal(requestsWorkflowResume(text), false, text);
+});
+
+// A-17 (REQ-69E0-11 via REQ-69E0-03): the host read more than the prompt names as a mode choice.
+test("A-17: a contract 8+ request that goes on past the mode is not a mode choice", () => {
+  for (const contract of [8, 10])
+    assert.equal(workflowRequestedMode({ contract, brainstorm: false }, "연합개발로 해서 테스트 추가해줘"), null, `contract ${contract}`);
+});
+
+// REQ-69E0-03: the opening request is read exactly as the contract 8+ prompt names it.
+const contract10 = { contract: 10, brainstorm: false };
+/** Every example sentence the undecided-mode prompt quotes (server/roles.ts). */
+function promptExamples(contract) {
+  const prompt = composeCurrentPrompt("claude", "", "undecided", null, "", "", contract);
+  const accepted = /첫 문장이 (.+?)처럼 방식만 지정한 경우만/.exec(prompt)[1];
+  const refused = /(?:인정한다\. )(.+?)처럼 방식 이름이 들어간/.exec(prompt)[1];
+  const quoted = (text) => [...text.matchAll(/'([^']+)'/g)].map((match) => match[1]);
+  return { accepted: quoted(accepted), refused: quoted(refused) };
+}
+
+test("REQ-03.AC-01-T1: a contract 8+ opening that only names a mode decides it", () => {
+  for (const [text, label] of [
+    ["병렬개발", "병렬개발"], ["병렬개발로 진행해줘", "병렬개발"], ["병렬개발\n본문 요청", "병렬개발"],
+    ["브레인스토밍", "브레인스토밍"], ["브레인스토밍으로 진행해줘", "브레인스토밍"], ["브레인스토밍\n본문 요청", "브레인스토밍"],
+    ["연합개발", "연합개발"], ["연합개발로 진행해줘", "연합개발"], ["일반개발로 해줘", "일반개발"],
+  ]) {
+    assert.equal(requestedModeLabel(text), label, text);
+    assert.equal(workflowRequestedLabel(contract10, text), label, text);
+  }
+  for (const contract of [8, 10]) {
+    const { accepted, refused } = promptExamples(contract);
+    assert.deepEqual(accepted, ["브레인스토밍", "병렬개발", "연합개발", "연합개발로 진행해줘", "일반개발로 해줘"]);
+    for (const text of accepted) assert.notEqual(workflowRequestedLabel({ contract, brainstorm: false }, text), null, text);
+    for (const text of refused) assert.equal(workflowRequestedLabel({ contract, brainstorm: false }, text), null, text);
+    assert.deepEqual(refused, ["연합개발 테스트"]);
+  }
+  assert.equal(workflowRequestedMode(contract10, "연합개발로 진행해줘"), "federated");
+  assert.equal(workflowRequestedMode(contract10, "일반개발로 해줘"), "general");
+});
+
+test("REQ-03.AC-02-T1: a contract 8+ request that says more than the mode stays undecided", () => {
+  for (const text of ["병렬개발 테스트", "병렬개발이 뭐야?", "연합개발로 해서 테스트 추가해줘", "연합개발 테스트", "브레인스토밍 해서 정리해줘"]) {
+    assert.equal(requestedModeLabel(text), null, text);
+    assert.equal(workflowRequestedLabel(contract10, text), null, text);
+    assert.equal(workflowRequestedMode(contract10, text), null, text);
+  }
+  // Inside a brainstorm only the exact labels of its last question count, as before.
+  assert.equal(workflowRequestedLabel({ contract: 10, brainstorm: true }, "개발 안 함"), "개발 안 함");
+  assert.equal(workflowRequestedLabel({ contract: 10, brainstorm: true }, "병렬개발로 진행해줘"), null);
+});
+
+test("REQ-03.AC-03-T1: contract 7 readings are those recorded at base_commit", () => {
+  const table = JSON.parse(readFileSync(new URL("./fixtures/contract7-mode-table.json", import.meta.url), "utf8"));
+  assert.equal(table.length, 11);
+  for (const row of table) {
+    assert.equal(requestedMode(row.input), row.requestedMode, row.input);
+    assert.equal(workflowRequestedMode({ contract: 7, brainstorm: false }, row.input), row.contract7, row.input);
+    assert.equal(workflowRequestedMode({ contract: 7, brainstorm: true }, row.input), row.contract7Brainstorm, row.input);
+    assert.equal(requestsBrainstorm(row.input), row.requestsBrainstorm, row.input);
+  }
 });

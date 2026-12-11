@@ -673,6 +673,45 @@ test("Claude execution validates its model, thinking and mode before creating an
   assert.ok(queries.every((provider) => provider === "claude"));
 });
 
+test("REQ-02 created conversations receive the workflow contract without storing it", async () => {
+  const creates = [];
+  const api = {
+    providers: {
+      listModels: async () => ({ models: [{ id: "m", isDefault: true }] }),
+      listModes: async () => ({ modes: [{ id: "default" }] }),
+    },
+    workspaces: {
+      create: async () => ({
+        id: "ws",
+        agents: {
+          create: async (request) => {
+            creates.push(request);
+            return { id: request.agentId };
+          },
+        },
+      }),
+    },
+  };
+  const port = createPort(() => api);
+  const member = {
+    id: "e",
+    generation: 1,
+    config: { provider: "codex" },
+    env: { KEEP: "1", PASEO_ROLE_WORKFLOW_CONTRACT: "3" },
+  };
+  const before = structuredClone(member.env);
+  for (const [role, contract] of [["execute", 10], ["reviewer", 7]]) {
+    await port.create({ id: "f", cwd: "/work", projectId: "p", title: "계약", number: 1, contract }, role, member);
+    const env = creates.at(-1).env;
+    assert.equal(env.PASEO_ROLE_WORKFLOW_CONTRACT, String(contract));
+    assert.equal(env.PASEO_ROLE_WORKFLOW_ROLE, role);
+    assert.equal(env.PASEO_ROLE_WORKFLOW_MANAGED, "1");
+    assert.equal(env.KEEP, "1");
+  }
+  // The contract travels only in the creation request; the stored member env is untouched.
+  assert.deepEqual(member.env, before);
+});
+
 test("history pages back until the message that started a long turn is in view", async () => {
   const tools = (count) => Array.from({ length: count }, () => ({ item: { type: "tool_call" } }));
   const user = { type: "user_message", text: "작업 ID: f", clientMessageId: "delivered" };

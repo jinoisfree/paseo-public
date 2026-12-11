@@ -7,6 +7,9 @@ import { mkdtemp, mkdir, readFile, realpath, rm, stat, symlink, writeFile } from
 import os from "node:os";
 import path from "node:path";
 import { ManagedPushRunner, REMOTE_ADVANCED_ERROR } from "../server/managed-push.ts";
+import { ManagedPushes } from "../server/managed-pushes.ts";
+import { pushTargetsSchema } from "../shared/artifacts.ts";
+import { managedPushSchema, managedPushStateSchema } from "../shared/managed-push.ts";
 
 const execute = promisify(execFile);
 async function git(cwd, args) {
@@ -592,4 +595,140 @@ test("the default driver runs git without stdin and records exit codes", async (
   assert.equal(done.state, "pushed");
   assert.equal(done.targets[0].exitCode, 0);
   assert.equal(await checked(f.remote, ["rev-parse", "refs/heads/main"]), f.hash);
+});
+
+const RETIRED = /지원이 끝난 공개 통합 푸시입니다/;
+async function publicRemote(f) {
+  const remote = path.join(f.root, "public.git");
+  await checked(f.root, ["init", "--bare", "-q", remote]);
+  await checked(remote, ["fetch", "-q", f.repository, `${f.hash}:refs/heads/main`]);
+  await checked(f.repository, ["remote", "add", "public", remote]);
+  return remote;
+}
+const refs = (remote) => checked(remote, ["for-each-ref", "--format=%(refname) %(objectname)"]);
+const integration = (f) => ({ developmentCommit: f.hash, publicBase: f.hash });
+
+test("REQ-12.AC-02-T1 a new publicIntegration target is refused at prepare; old records still parse", async (t) => {
+  const f = await fixture(t);
+  const retired = { ...f.target, publicIntegration: integration(f) };
+  for (const targets of [[retired], [f.target, retired]])
+    await assert.rejects(f.runner.prepare("flow", 0, targets), RETIRED);
+  assert.equal(pushes(f.calls).length, 0);
+  assert.deepEqual(await readdirOrEmpty(f.records), []);
+  assert.equal(pushTargetsSchema.safeParse([retired]).success, true);
+  const old = {
+    id: "11111111-2222-4333-8444-555555555555", workflowId: "flow", epoch: 0, state: "pushed",
+    createdAt: "2026-10-01T00:00:00Z", updatedAt: "2026-10-01T00:01:00Z", approvedAt: "2026-10-01T00:00:30Z",
+    targets: [{ ...retired, remoteUrl: f.remote, exitCode: 0, verified: true }], error: "",
+  };
+  const parsed = managedPushSchema.parse(old);
+  assert.deepEqual(parsed.targets[0].publicIntegration, retired.publicIntegration);
+});
+
+async function readdirOrEmpty(folder) {
+  const { readdir } = await import("node:fs/promises");
+  return readdir(folder).catch(() => []);
+}
+
+for (const [name, order] of [
+  ["REQ-12.AC-02b-T1 an old prepared record with a later publicIntegration target pushes nothing", ["normal", "public"]],
+  ["REQ-12.AC-02b-T2 an old prepared record with a leading publicIntegration target pushes nothing", ["public", "normal"]],
+]) {
+  test(name, async (t) => {
+    const f = await fixture(t);
+    const remote = await publicRemote(f);
+    const next = await f.commit();
+    const prepared = await f.runner.prepare("flow", 0, [{ ...f.target, commit: next }, { ...f.target, remote: "public", commit: next }]);
+    // An earlier build stored the public row with its retired mode.
+    const [normal, publicRow] = prepared.targets;
+    publicRow.publicIntegration = integration(f);
+    prepared.targets = order.map((kind) => (kind === "normal" ? normal : publicRow));
+    await replaceRecord(f, prepared);
+    const before = [await refs(f.remote), await refs(remote)];
+    f.calls.length = 0;
+    const result = await f.runner.execute(prepared.id);
+    assert.deepEqual([await refs(f.remote), await refs(remote)], before, "no remote was written");
+    assert.equal(pushes(f.calls).length, 0);
+    assert.equal(result.state, "failed");
+    assert.match(result.error, RETIRED);
+    const stored = await f.runner.read(prepared.id);
+    assert.equal(stored.state, "failed");
+    assert.match(stored.error, RETIRED);
+    const ordinary = stored.targets.find((target) => !target.publicIntegration);
+    assert.equal(ordinary.startedAt, null);
+    assert.equal(ordinary.exitCode, null);
+    assert.deepEqual(managedPushStateSchema.options, ["prepared", "running", "checking", "pushed", "failed", "unknown"]);
+    assert.equal((await f.runner.execute(prepared.id)).state, "failed", "a second approval does not run it");
+    assert.equal(pushes(f.calls).length, 0);
+  });
+}
+
+test("REQ-12.AC-02c-T1 finished old publicIntegration records stay readable without probing or pushing", async (t) => {
+  const f = await fixture(t);
+  const remote = await publicRemote(f);
+  const prepared = await f.runner.prepare("flow", 0, [{ ...f.target, remote: "public" }]);
+  const finished = {
+    ...prepared,
+    state: "pushed",
+    approvedAt: prepared.createdAt,
+    targets: [{ ...prepared.targets[0], publicIntegration: integration(f), exitCode: 0, verified: true, startedAt: prepared.createdAt, finishedAt: prepared.createdAt }],
+  };
+  await replaceRecord(f, finished);
+  f.calls.length = 0;
+  const read = await f.runner.read(prepared.id);
+  assert.equal(read.state, "pushed");
+  assert.deepEqual(read.targets[0].publicIntegration, integration(f));
+  assert.deepEqual((await f.runner.history("flow")).map((record) => record.id), [prepared.id]);
+  assert.equal((await f.runner.recheck(prepared.id)).state, "pushed");
+  assert.equal(f.calls.length, 0);
+  assert.equal(await checked(remote, ["rev-parse", "refs/heads/main"]), f.hash);
+});
+
+test("paused exact planner approval request does not require resuming implementation; other inboxes block", async (t) => {
+  const f = await fixture(t);
+  const old = f.hash;
+  const commit = await f.commit();
+  const target = { ...f.target, commit };
+  const w = {
+    id: "fixture", number: 1, cwd: f.repository, mode: "general", isolation: "shared", worktree: null,
+    pushTargets: [target], integration: null, pushEpoch: 1, progress: "done", status: "paused",
+    pending: null, inbox: null, plan: { id: "planner" }, execute: null, reviewer: null, managedPush: null,
+  };
+  const engine = new ManagedPushes({
+    runner: () => f.runner, executions: () => new Map(), checking: () => new Set(),
+    port: () => ({ inspect: async () => ({ status: "idle" }), send: async () => {} }), probe: () => null,
+    stopped: () => false, serial: (work) => work(), db: async () => ({ workflows: [w] }), save: async () => {},
+    now: () => Date.now(), touch: (flow, detail) => { flow.detail = detail; },
+    settings: async () => ({ titleMarker: false, autoArchiveWorktree: true }), invalidatePush: () => {},
+    setPushUnverified: () => {}, renameWorkspaces: async () => {}, queuePushReview: async () => {},
+    cleanupWorktree: async () => {}, quiet: () => true, busyWriter: async () => null,
+  });
+  const text = (status) => `<paseo-workflow>${JSON.stringify({ status, summary: "ready", next: "approve", handoff: "fixture", checks: [], pushTargets: [target] })}</paseo-workflow>`;
+  w.inbox = { agentId: "planner", failed: null, text: text("continue"), canceled: false, compacted: false, answers: false };
+  await assert.rejects(engine.prepareManagedPush(w.id), /작업 전달/);
+  w.inbox.text = text("input");
+  const before = structuredClone(w.inbox);
+  const prepared = await engine.prepareManagedPush(w.id);
+  assert.equal(prepared.state, "prepared");
+  assert.deepEqual(w.inbox, before);
+  // A completed compaction earlier in the same turn does not invalidate its final approval request.
+  w.inbox.compacted = true;
+  const compactedBefore = structuredClone(w.inbox);
+  assert.equal((await engine.prepareManagedPush(w.id)).state, "prepared");
+  assert.deepEqual(w.inbox, compactedBefore);
+  w.plan.compaction = {};
+  await assert.rejects(engine.prepareManagedPush(w.id), /실행 중인 대화/);
+  w.plan.compaction = null;
+  w.inbox.canceled = true;
+  await assert.rejects(engine.prepareManagedPush(w.id), /작업 전달/);
+  w.inbox.canceled = false;
+  assert.equal(pushes(f.calls).length, 0);
+  w.inbox.agentId = "executor";
+  await assert.rejects(engine.prepareManagedPush(w.id), /작업 전달/);
+  w.inbox.agentId = "planner";
+  w.inbox.failed = "failed";
+  await assert.rejects(engine.prepareManagedPush(w.id), /작업 전달/);
+  w.inbox.failed = null;
+  w.pushTargets = [{ ...target, commit: old }];
+  await assert.rejects(engine.prepareManagedPush(w.id), /작업 전달/);
 });

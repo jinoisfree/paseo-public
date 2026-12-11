@@ -125,8 +125,15 @@ export class ManagedPushes {
       : w.isolation === "worktree" && w.mode === "federated"
       ? `${detail}\n${approval}구현 담당에게 최신 기준 브랜치를 worktree 브랜치에 merge하고 충돌을 정리한 뒤 전체 시험을 다시 실행하도록 보완 plan을 지시하세요. 결과를 재검증한 커밋으로 pushTargets를 갱신하세요. 두 작업의 의도 판단이 필요한 충돌은 사용자에게 input으로 묻고, rebase·force로 이력을 다시 쓰지 마세요. 플러그인은 merge를 실행하지 않습니다.`
       : REMOTE_ADVANCED_NOTICE;
-    await this.host.port().send(w.plan!.id, `작업 ID: ${w.id}\n${instruction}`,
-      `role-workflow-worktree-merge:${w.id}:${key}`).catch(() => {});
+    try {
+      // The same message ID keeps a retried notice from being delivered twice.
+      await this.host.port().send(w.plan!.id, `작업 ID: ${w.id}\n${instruction}`,
+        `role-workflow-worktree-merge:${w.id}:${key}`);
+    } catch {
+      // Not delivered: forget the mark so the next attempt sends it again.
+      w.worktreeMergeNotices = w.worktreeMergeNotices.filter(notice => notice !== key);
+      await this.host.save().catch(() => {});
+    }
   }
   async managedRequest(id: string, requestId: string) {
     const w = await this.pushWorkflow(id);
@@ -248,11 +255,9 @@ export class ManagedPushes {
   async syncManagedPush(w: Workflow) {
     const current = w.managedPush;
     if (!current || this.host.executions().has(current.id)) return;
+    let record: ManagedPush;
     try {
-      const record = await this.host.runner().read(current.id);
-      if (JSON.stringify(record) !== JSON.stringify(current))
-        await this.applyManagedPush(w, record);
-      await this.retryManagedPush(w);
+      record = await this.host.runner().read(current.id);
     } catch {
       // Unreadable receipts must stay visible as unknown, never be reconstructed from prose.
       if (current.state !== "unknown")
@@ -261,7 +266,13 @@ export class ManagedPushes {
           state: "unknown",
           error: "푸시 기록을 읽지 못했습니다. 원본 기록 복구가 필요합니다.",
         });
+      return;
     }
+    // A failure while applying a record that was read (saving, titles) is not a read failure:
+    // it propagates to the caller's retry instead of turning a confirmed push into "unknown".
+    if (JSON.stringify(record) !== JSON.stringify(current))
+      await this.applyManagedPush(w, record);
+    await this.retryManagedPush(w);
   }
   async retryManagedPush(w: Workflow) {
     const retry = w.managedRetry;

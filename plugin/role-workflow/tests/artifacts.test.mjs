@@ -34,7 +34,7 @@ test("push targets verify the specified repository, remote, branch and commit, i
   git(work, "remote", "add", "target", remote);
   git(work, "remote", "add", "other", path.join(root, "other.git"));
   const target = { repository: work, remote: "target", branch: "release", commit: head };
-  assert.equal(await probe.pushed(root), null);
+  assert.equal(await probe.pushedTarget({ ...target, repository: root }), null, "a folder outside the repository cannot tell");
   assert.equal(await probe.pushedTarget(target), true);
   assert.notEqual(await probe.pushedTarget({ ...target, remote: "other" }), true);
   assert.notEqual(await probe.pushedTarget({ ...target, branch: "different" }), true);

@@ -56,7 +56,7 @@ test("AC-302 R11-1: a real corrupt commit is unreadable rather than a missing ob
   assert.equal(await createRepoProbe().hasCommit(dir, hash), null);
 });
 
-test("probe reads the baseline, what changed since it, and whether commits are pushed", async (t) => {
+test("probe reads the baseline, what changed since it, and whether an explicit target is pushed", async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), "role-git-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const work = path.join(root, "work");
@@ -74,16 +74,16 @@ test("probe reads the baseline, what changed since it, and whether commits are p
   await writeFile(path.join(work, "a.txt"), "one\n");
   git(work, "add", "a.txt");
   git(work, "commit", "-qm", "first");
-  assert.equal(await probe.pushed(work), null, "no upstream means git cannot tell");
-  git(work, "remote", "add", "origin", path.join(root, "remote.git"));
   const branch = git(work, "symbolic-ref", "--short", "HEAD").trim();
+  const target = { repository: await probe.repository(work), remote: "origin", branch, commit: git(work, "rev-parse", "HEAD").trim() };
+  assert.equal(await probe.pushedTarget(target), null, "no remote means git cannot tell");
+  git(work, "remote", "add", "origin", path.join(root, "remote.git"));
   // Populate only the disposable local fixture; no user remote is written by tests.
   git(path.join(root, "remote.git"), "fetch", "-q", work, `HEAD:refs/heads/${branch}`);
   git(work, "config", `branch.${branch}.remote`, "origin");
   git(work, "config", `branch.${branch}.merge`, `refs/heads/${branch}`);
   git(work, "fetch", "-q", "origin");
-  assert.equal(await probe.pushed(work), true);
-  const target = await probe.pushTarget(work);
+  assert.equal(await probe.pushedTarget(target), true);
   assert.equal(await probe.hasCommit(work, target.commit), true);
   assert.equal(await probe.hasCommit(work, "0".repeat(40)), false);
   assert.equal(await probe.commit(work, target.commit.slice(0, 7)), target.commit);
@@ -92,13 +92,6 @@ test("probe reads the baseline, what changed since it, and whether commits are p
     null,
     "an execution hash cannot be replaced by current HEAD",
   );
-  assert.deepEqual(target, {
-    repository: await probe.repository(work),
-    remote: "origin",
-    branch,
-    commit: git(work, "rev-parse", "HEAD").trim(),
-  });
-
   await writeFile(path.join(work, "old.txt"), "left by the user\n");
   const baseline = await probe.snapshot(work);
   assert.match(baseline.head, /^[0-9a-f]{40}$/);
@@ -117,7 +110,8 @@ test("probe reads the baseline, what changed since it, and whether commits are p
   assert.match(text, /★ \?\? new\.txt/);
   assert.match(text, /\n {2}\?\? old\.txt/);
   assert.doesNotMatch(text, /감지되지 않았다/);
-  assert.equal(await probe.pushed(work), false);
+  const later = { ...target, commit: git(work, "rev-parse", "HEAD").trim() };
+  assert.equal(await probe.pushedTarget(later), false);
   assert.equal(
     await probe.pushedTarget(target),
     true,
@@ -125,12 +119,12 @@ test("probe reads the baseline, what changed since it, and whether commits are p
   );
   git(work, "update-ref", `refs/remotes/origin/${branch}`, "HEAD");
   assert.equal(git(work, "rev-list", "--count", "@{u}..HEAD").trim(), "0");
-  assert.equal(await probe.pushed(work), false, "a stale local tracking ref cannot fake a push");
+  assert.equal(await probe.pushedTarget(later), false, "a stale local tracking ref cannot fake a push");
   git(path.join(root, "remote.git"), "fetch", "-q", work, `HEAD:refs/heads/${branch}`);
-  assert.equal(await probe.pushed(work), true, "only the remote containing HEAD qualifies");
+  assert.equal(await probe.pushedTarget(later), true, "only the remote containing the commit qualifies");
   git(work, "remote", "set-url", "origin", path.join(root, "missing.git"));
   assert.equal(
-    await probe.pushed(work),
+    await probe.pushedTarget(later),
     null,
     "an unavailable remote never establishes completion",
   );
@@ -527,4 +521,54 @@ test("AC-205 N-3: overflowing submodule output remains a buffer limit reason rat
     return "";
   });
   await assert.rejects(probe.cleanupHazards("/repo", "a".repeat(40)), /32MB/);
+});
+
+test("REQ-07.AC-01-T1 pushedTarget treats only merge-base exit 1 as missing and other ancestry failures as unknown", async t => {
+  const root = await mkdtemp(path.join(tmpdir(), "role-git-ancestry-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const work = path.join(root, "work"), remote = path.join(root, "remote.git");
+  git(root, "init", "-q", "--bare", "remote.git");
+  git(root, "init", "-q", "work");
+  for (const [key, value] of [["user.email", "test@example.com"], ["user.name", "test"], ["commit.gpgsign", "false"], ["gc.auto", "0"], ["core.commitGraph", "false"]])
+    git(work, "config", key, value);
+  const commit = message => { git(work, "commit", "-q", "--allow-empty", "-m", message); return git(work, "rev-parse", "HEAD").trim(); };
+  const base = commit("base");
+  const branch = git(work, "symbolic-ref", "--short", "HEAD").trim();
+  const local = commit("local only");
+  git(work, "checkout", "-q", "-b", "other", base);
+  const advertised = commit("remote side");
+  git(remote, "fetch", "-q", work, `${advertised}:refs/heads/${branch}`);
+  git(work, "remote", "add", "origin", remote);
+  const target = { repository: work, remote: "origin", branch, commit: local };
+  const probe = createRepoProbe();
+  assert.equal(await probe.pushedTarget(target), false, "a real non-ancestor (exit 1) is missing");
+  // Damage the shared parent: both commits stay readable, but the ancestry walk itself fails.
+  const object = path.join(work, ".git", "objects", base.slice(0, 2), base.slice(2));
+  await chmod(object, 0o600);
+  await writeFile(object, "corrupt fixture object");
+  assert.equal(await probe.pushedTarget(target), null, "a damaged ancestry walk cannot tell");
+
+  for (const failure of [
+    { code: 128 },
+    { code: 129 },
+    { killed: true, signal: "SIGTERM", code: null },
+    { code: "ETIMEDOUT" },
+  ]) {
+    const stub = createRepoProbe(async (cwd, args) => {
+      if (args[0] === "cat-file" || args[0] === "check-ref-format") return "";
+      if (args[0] === "remote") return "/remote.git\n";
+      if (args.includes("ls-remote")) return `${"b".repeat(40)}\trefs/heads/main\n`;
+      if (args[0] === "merge-base") throw Object.assign(new Error("merge-base failed"), failure);
+      throw new Error(`unexpected git ${args.join(" ")}`);
+    });
+    const fake = { repository: "/repo", remote: "origin", branch: "main", commit: "a".repeat(40) };
+    assert.equal(await stub.pushedTarget(fake), null, JSON.stringify(failure));
+  }
+  const missing = createRepoProbe(async (cwd, args) => {
+    if (args[0] === "merge-base") throw Object.assign(new Error("not ancestor"), { code: 1 });
+    if (args[0] === "remote") return "/remote.git\n";
+    if (args.includes("ls-remote")) return `${"b".repeat(40)}\trefs/heads/main\n`;
+    return "";
+  });
+  assert.equal(await missing.pushedTarget({ repository: "/repo", remote: "origin", branch: "main", commit: "a".repeat(40) }), false);
 });

@@ -857,3 +857,32 @@ test("AC-205 N-3: repeated submodule timeout stays pending with a direct archive
   assert.match(f.w.worktreeCleanup.detail, /Paseo에서 해당 작업 공간을 직접 보관/);
   assert.deepEqual(f.calls, []);
 });
+
+test("REQ-09.AC-01-T1 a snapshot retention notice is written once and later checks change nothing", async () => {
+  const { WorktreeCleanup } = await import("../server/worktree-cleanup.ts");
+  let clock = Date.parse("2026-12-11T00:00:00Z"), saves = 0;
+  const host = {
+    save: async () => { saves++; },
+    now: () => clock,
+    touch: (w, detail) => { w.detail = detail; w.updatedAt = new Date(clock).toISOString(); },
+  };
+  const w = {
+    id: "snapshot", mode: "federated", isolation: "worktree", progress: "pushed", detail: "before", updatedAt: "earlier",
+    worktree: { path: "/example/worktree", branch: "feature", base: "a".repeat(40), workspaceId: "tree" },
+    pushTargets: [{ repository: "/example/repo", remote: "origin", branch: "main", commit: "b".repeat(40), snapshot: { developmentCommit: "c".repeat(40) } }],
+    managedPush: null, worktreeCleanup: null,
+  };
+  const cleanup = new WorktreeCleanup(host);
+  await cleanup.run(w);
+  // REQ-09.AC-02: the first check records the retention policy as before.
+  assert.equal(saves, 1);
+  assert.equal(w.worktreeCleanup.preserveSnapshot, true);
+  assert.equal(w.worktreeCleanup.stage, "skipped");
+  assert.match(w.detail, /공개 이력 분리 보존 정책/);
+  const before = { detail: w.detail, updatedAt: w.updatedAt, cleanup: structuredClone(w.worktreeCleanup) };
+  clock += 60_000;
+  await cleanup.run(w);
+  await cleanup.manuallyArchived(w);
+  assert.equal(saves, 1, "repeated checks do not save");
+  assert.deepEqual({ detail: w.detail, updatedAt: w.updatedAt, cleanup: w.worktreeCleanup }, before);
+});

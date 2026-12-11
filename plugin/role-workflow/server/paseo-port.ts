@@ -807,7 +807,13 @@ export function createPort(
         idempotencyKey: `role-workflow-agent:${member.id}`,
         title: beside ? `${TAB_NAMES[base] ?? base} ${role === "reviewer" ? "계획 검증" : "실행"}` : title,
         config: member.config,
-        env: { ...member.env, PASEO_ROLE_WORKFLOW_MANAGED: "1", PASEO_ROLE_WORKFLOW_ROLE: role },
+        // The contract is computed from the workflow on every creation and never stored in Member.env.
+        env: {
+          ...member.env,
+          PASEO_ROLE_WORKFLOW_MANAGED: "1",
+          PASEO_ROLE_WORKFLOW_ROLE: role,
+          ...(Number.isInteger(w.contract) ? { PASEO_ROLE_WORKFLOW_CONTRACT: String(w.contract) } : {}),
+        },
         labels: {
           "role-workflow.id": w.id,
           "role-workflow.role": role,

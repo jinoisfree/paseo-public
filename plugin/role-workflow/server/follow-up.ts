@@ -63,7 +63,7 @@ export interface FollowUpHost {
   /** The stored delegation compared with what the plan asks for; one reason per difference. */
   scopeProblems(w: Workflow, d: Decision): Promise<string[]>;
   /** Whether the flow the plan targets can take the instruction right now; `limit` explains a hold by the cycle limit. */
-  ready(w: Workflow, d: Decision): Promise<{ ok: boolean; limit?: string }>;
+  ready(w: Workflow): Promise<{ ok: boolean; limit?: string }>;
   /** Hands the reviewed plan to the common path of its flow; true only when the executor's instruction is queued. */
   enact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean>;
 }
@@ -682,7 +682,7 @@ export class FollowUpReview {
         return;
       }
     }
-    const ready = await this.host.ready(w, d);
+    const ready = await this.host.ready(w);
     if (ready.limit) {
       // Held, not delivered: the pass stays recorded and goes out once after the user raises the limit and resumes.
       w.status = "paused";

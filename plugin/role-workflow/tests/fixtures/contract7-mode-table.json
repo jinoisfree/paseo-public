@@ -1,0 +1,79 @@
+[
+ {
+  "input": "병렬개발",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "병렬개발로 진행해줘",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "병렬개발\n본문 요청",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "브레인스토밍",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": true
+ },
+ {
+  "input": "브레인스토밍으로 진행해줘",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "브레인스토밍\n본문 요청",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": true
+ },
+ {
+  "input": "병렬개발 테스트",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "병렬개발이 뭐야?",
+  "requestedMode": null,
+  "contract7": null,
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "연합개발로 해서 테스트 추가해줘",
+  "requestedMode": "federated",
+  "contract7": "federated",
+  "contract7Brainstorm": null,
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "연합개발로 진행해줘",
+  "requestedMode": "federated",
+  "contract7": "federated",
+  "contract7Brainstorm": "federated",
+  "requestsBrainstorm": false
+ },
+ {
+  "input": "일반개발로 해줘",
+  "requestedMode": "general",
+  "contract7": "general",
+  "contract7Brainstorm": "general",
+  "requestsBrainstorm": false
+ }
+]

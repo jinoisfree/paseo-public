@@ -169,6 +169,7 @@ export default function contribute(server: PluginServerContext) {
               role,
               automated,
               sharedRoles: automated,
+              contract: managedContract(env),
               mode: gated
                 ? modeSelectPrompt(provider, mode === "undecided" ? "ask" : mode!, true)
                 : "",
@@ -544,6 +545,16 @@ function creation(settings: Settings, env: Record<string, string>) {
     mode,
     gated: mode !== null,
   };
+}
+
+/**
+ * The host passes the workflow's contract to each conversation it creates. Without it
+ * (older hosts, user-created conversations) the prompt stays exactly as before.
+ */
+function managedContract(env: Record<string, string>): number | undefined {
+  if (env.PASEO_ROLE_WORKFLOW_MANAGED !== "1") return undefined;
+  const value = env.PASEO_ROLE_WORKFLOW_CONTRACT;
+  return value && /^[1-9]\d{0,3}$/.test(value) ? Number(value) : undefined;
 }
 
 function titlePrompts(title: boolean, progress: boolean): string {

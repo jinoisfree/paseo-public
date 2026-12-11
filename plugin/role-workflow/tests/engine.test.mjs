@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { TestWorkflowEngine as WorkflowEngine } from "./lifecycle-fixture.mjs";
 import { readTurn } from "../server/paseo-port.ts";
+import { fixture as modeFixture } from "./brainstorm-fixture.mjs";
 
 const decision = (status, next = "next task") =>
   `<paseo-workflow>${JSON.stringify({ status, summary: `${status} summary`, next, handoff: "goal, decisions, files, evidence", checks: ["node --test: passed"] })}</paseo-workflow>`;
@@ -8035,3 +8036,51 @@ for (const outcome of ["completed", "failed"]) {
     }
   });
 }
+
+// REQ-69E0-03: the first sentence of a contract 7 task is read exactly as base_commit 00319cf read it
+// (tests/fixtures/contract7-mode-table.json).
+const CONTRACT7_FIRST_TURN = [
+  ["병렬개발", "undecided", false],
+  ["병렬개발로 진행해줘", "undecided", false],
+  ["병렬개발\n본문 요청", "undecided", false],
+  ["브레인스토밍", "undecided", true],
+  ["브레인스토밍으로 진행해줘", "undecided", false],
+  ["브레인스토밍\n본문 요청", "undecided", true],
+  ["병렬개발 테스트", "undecided", false],
+  ["병렬개발이 뭐야?", "undecided", false],
+  ["연합개발로 해서 테스트 추가해줘", "federated", false],
+  ["연합개발로 진행해줘", "federated", false],
+  ["일반개발로 해줘", "general", false],
+];
+for (const [request, mode, brainstorm] of CONTRACT7_FIRST_TURN)
+  test(`REQ-03.AC-03-T1: contract 7 first request ${JSON.stringify(request)} keeps its base reading`, async (t) => {
+    const f = await modeFixture(t, { mode: "undecided", contract: 7 });
+    const w = await f.say(request);
+    assert.deepEqual([w.mode, w.brainstorm, !!w.subagents], [mode, brainstorm, false]);
+  });
+
+test("REQ-03.AC-01-T2: a contract 10 first request naming parallel development decides it without the mode card", async (t) => {
+  const f = await modeFixture(t, { mode: "undecided", contract: 10 });
+  const w = await f.say("병렬개발로 진행해줘");
+  assert.equal(w.mode, "federated");
+  assert.equal(w.subagents?.enabled, true);
+  assert.deepEqual(f.modeCards, []);
+});
+
+test("REQ-03.AC-02 (A-17): a contract 10 request that goes on past the mode stays undecided and gets the card", async (t) => {
+  const f = await modeFixture(t, { mode: "undecided", contract: 10 });
+  const w = await f.say("연합개발로 해서 테스트 추가해줘");
+  assert.equal(w.mode, "undecided");
+  assert.equal(f.modeCards.length, 1);
+});
+
+// REQ-69E0-07 AC-02 (regression guard): an unreadable remote inclusion is "unknown", never "missing".
+for (const [probeResult, expected] of [[null, "unknown"], [false, "missing"]])
+  test(`REQ-07.AC-02-T1: pushedTarget ${probeResult} records the push target as ${expected}`, async (t) => {
+    const probe = { ...verifiedPushProbe, pushedTarget: async () => probeResult };
+    const f = await fixture(t, undefined, "general", false, "claude", probe);
+    await finishPush(f.engine, "planner", "1", "제목: 푸시 확인\n작업상태: 푸시");
+    const w = JSON.parse(await readFile(f.file, "utf8")).workflows[0];
+    assert.deepEqual(w.pushCheck.targets.map((target) => target.result), [expected]);
+    assert.match(f.renamed.at(-1).title, /^🟢 /, "an unconfirmed push is not shown as pushed");
+  });

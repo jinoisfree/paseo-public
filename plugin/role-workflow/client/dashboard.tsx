@@ -26,7 +26,9 @@ import {
 } from "../shared/contracts";
 
 import { useControlFeedback } from "./control-feedback";
+import { settingsValuesSchema } from "../shared/settings-schema";
 import { resumeResult } from "../shared/resume";
+import { federateLocked } from "../shared/chat-command";
 import { ArchivePanel } from "./archive-panel";
 import { ManagedPushPanel, useManagedPushFocus } from "./managed-push-panel";
 import { executorDefaults, type WorkflowProvider } from "../shared/assignment";
@@ -41,7 +43,7 @@ const modeNames = { federated: "연합개발", general: "일반개발", undecide
 const selectedState = { selected: true };
 const unselectedState = { selected: false };
 const unconfirmedRecovery = new Set([
-  "receipt-missing", "turn-ambiguous", "completion-unproven", "history-incomplete", "read-failed", "identity-unverified",
+  "receipt-missing", "turn-ambiguous", "completion-unproven", "history-incomplete", "read-failed",
   "manual-turn-unattributed", "later-turn",
 ]);
 const recoveryMetrics = [
@@ -49,6 +51,9 @@ const recoveryMetrics = [
   ["duplicate", "중복 실행"],
   ["manuallyRedelivered", "수동 재전달"],
 ] as const;
+
+/** An empty or non-numeric entry stays invalid instead of silently becoming 0. */
+const typedNumber = (value: string) => (value.trim() === "" ? NaN : Number(value));
 
 function recoveryDuration(milliseconds: number) {
   const seconds = Math.max(0, Math.floor(milliseconds / 1000));
@@ -86,7 +91,8 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
     saveProgress = useRpc(setProgress),
     testPush = useRpc(testNotification),
     readModels = useRpc(models);
-  const [archiveDays, setArchiveDays] = useState<string | null>(null);
+  // What the user typed into a settings field, kept as text until saved or read again (a number field never shows NaN).
+  const [typed, setTyped] = useState<Record<string, string>>({});
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [filter, setFilter] = useState<WorkflowFilter>("all");
   const [focusedWorkflow, setFocusedWorkflow] = useState<string | undefined>(params?.workflowId);
@@ -108,14 +114,15 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   const [loadError, setLoadError] = useState("");
   const loads = useRef({ started: 0, applied: 0 });
   const [notice, setNotice] = useState("");
-  const controlFeedback = useControlFeedback();
-  useEffect(() => setNotice(controlFeedback), [controlFeedback]);
+  useControlFeedback(setNotice);
   const [pending, setPending] = useState(false);
   const [messages, setMessages] = useState<Record<string, string>>({});
   const [repositoryDrafts, setRepositoryDrafts] = useState<Record<string, string>>({});
   const [repositoryOpen, setRepositoryOpen] = useState<Record<string, boolean>>({});
   const workflows = data?.workflows ?? [];
   const pushFocus = useManagedPushFocus();
+  // '/federate 로 연합개발 전환' is offered only while some task can still take it (chatFederate's own condition).
+  const convertible = workflows.some(w => w.mode !== "federated" && !federateLocked(w));
   const visibleWorkflows = selectWorkflows(workflows, executorAgentId ? "all" : filter).filter(
     w => (!focusedWorkflow || w.id === focusedWorkflow) && (!executorAgentId || w.executeAgentId === executorAgentId),
   ).sort(
@@ -313,13 +320,10 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
     return (
       <>
         <Text style={s.text}>마지막 대화 활동 후 보관 유예 (일)</Text>
-        {field(
+        {typedField(
           "보관 유예 일수",
-          archiveDays ?? String(settings.archiveAfterDays),
-          (value) => {
-            setArchiveDays(value);
-            setDraft({ ...settings, archiveAfterDays: /^\d+$/.test(value) ? Number(value) : NaN });
-          },
+          String(settings.archiveAfterDays),
+          (value) => setDraft({ ...settings, archiveAfterDays: /^\d+$/.test(value) ? Number(value) : NaN }),
           "workflow-archive-days",
         )}
         <Text style={s.muted}>
@@ -428,10 +432,10 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
         )}
         <Text style={s.muted}>자체 압축 모드는 Codex의 네이티브 상한·자동 압축·명시적 /compact를 보존하고 플러그인 선제 압축만 끕니다.</Text>
         <Text style={s.text}>기존 공통 압축 기준 (%) · Claude 별도 정책 꺼짐 / 이전 Codex 호환 모드</Text>
-        {field(
+        {typedField(
           "기존 공통 압축 기준",
           String(Math.round(draft.threshold * 100)),
-          (value) => setDraft({ ...draft, threshold: Number(value) / 100 }),
+          (value) => setDraft({ ...draft, threshold: typedNumber(value) / 100 }),
           "workflow-threshold",
         )}
         {button(`Claude 별도 압축 정책: ${draft.claudeCompression ? "켜짐" : "꺼짐"}`, () =>
@@ -442,13 +446,13 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
         )}
         {draft.claudeCompression && <>
           <Text style={s.text}>Claude 1,000,000 컨텍스트의 압축 사용 토큰</Text>
-          {field("Claude 1M 압축 토큰", String(draft.claudeCompression.oneMillionTokenLimit), value =>
-            setDraft({ ...draft, claudeCompression: { ...draft.claudeCompression!, oneMillionTokenLimit: Number(value) } }),
+          {typedField("Claude 1M 압축 토큰", String(draft.claudeCompression.oneMillionTokenLimit), value =>
+            setDraft({ ...draft, claudeCompression: { ...draft.claudeCompression!, oneMillionTokenLimit: typedNumber(value) } }),
             "workflow-claude-million-tokens",
           )}
           <Text style={s.text}>그 외 Claude 컨텍스트 압축 기준 (%)</Text>
-          {field("Claude 압축 비율", String(Math.round(draft.claudeCompression.threshold * 100)), value =>
-            setDraft({ ...draft, claudeCompression: { ...draft.claudeCompression!, threshold: Number(value) / 100 } }),
+          {typedField("Claude 압축 비율", String(Math.round(draft.claudeCompression.threshold * 100)), value =>
+            setDraft({ ...draft, claudeCompression: { ...draft.claudeCompression!, threshold: typedNumber(value) / 100 } }),
             "workflow-claude-threshold",
           )}
         </>}
@@ -461,11 +465,11 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
         <Text style={s.text}>최대 계획·실행 반복 / 최대 자동 지시 수</Text>
         <Text style={s.muted}>같은 지시의 장애 재시도는 한 번만 계산합니다. 새 지시는 한도를 사용하며, 질문·승인·직접 정지는 자동으로 해제하지 않습니다.</Text>
         <View style={s.row}>
-          {field("최대 반복 횟수", String(draft.maxCycles), (value) =>
-            setDraft({ ...draft, maxCycles: Number(value) }),
+          {typedField("최대 반복 횟수", String(draft.maxCycles), (value) =>
+            setDraft({ ...draft, maxCycles: typedNumber(value) }),
           )}
-          {field("최대 자동 지시 수", String(draft.maxTurns), (value) =>
-            setDraft({ ...draft, maxTurns: Number(value) }),
+          {typedField("최대 자동 지시 수", String(draft.maxTurns), (value) =>
+            setDraft({ ...draft, maxTurns: typedNumber(value) }),
           )}
         </View>
         <View style={s.row}>
@@ -551,10 +555,11 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           draft.claudeStartMode,
           (value) => setDraft({ ...draft, claudeStartMode: value }),
         )}
-        {field(
+        {typedField(
           "폴더 열기 루트 (한 줄에 하나)",
           draft.folderRoots.join("\n"),
-          (value) => setDraft({ ...draft, folderRoots: value.split("\n") }),
+          // Blank lines are layout, not roots: they are dropped from the saved list but stay in the field while typing.
+          (value) => setDraft({ ...draft, folderRoots: value.split("\n").filter(line => line.trim()) }),
           undefined,
           true,
         )}
@@ -563,9 +568,13 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           () => void run(async () => {
             if (loadError || data?.error || !data?.settings || draftRevision === null)
               throw new Error("설정 상태를 다시 읽은 뒤 저장하세요.");
+            const checked = settingsValuesSchema.safeParse(draft);
+            if (!checked.success)
+              throw new Error(`설정 값을 확인하세요: ${[...new Set(checked.error.issues.map(issue => issue.path.join(".")))].join(", ")}`);
             const result = await write({ settings: draft, expectedRevision: draftRevision });
             setDraft(result.settings);
             setDraftRevision(result.revision);
+            setTyped({});
           }, "설정을 저장했습니다."),
           "workflow-save",
           !!(loadError || data?.error || !data?.settings || draftRevision === null),
@@ -575,6 +584,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           if (next.error || !next.settings || next.settingsRevision === null)
             throw new Error(next.error ?? "설정을 읽지 못했습니다.");
           setData(next); setDraft(next.settings); setDraftRevision(next.settingsRevision);
+          setTyped({});
           setLoadError("");
         }, "설정을 다시 읽었습니다."), "workflow-reload-settings")}
         <Text style={s.muted}>
@@ -592,7 +602,8 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   }
   /** Escapes from a stop that only the user can settle; each says what it skips. */
   function recoveryControls(w: Parameters<typeof workflowLabel>[0]) {
-    if (!w.automatic && w.mode !== "federated") return null;
+    // The server refuses every control of a retired (read-only) task.
+    if (w.retired || (!w.automatic && w.mode !== "federated")) return null;
     return (
       <>
         {w.deliveryUnconfirmed && !w.generalTransition && (
@@ -713,6 +724,13 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
       </>
     );
   }
+  /** A settings field that shows the typed text, while `apply` writes its parsed value into the draft. */
+  function typedField(label: string, shown: string, apply: (value: string) => void, id?: string, multiline = false) {
+    return field(label, typed[label] ?? shown, (value) => {
+      setTyped((previous) => ({ ...previous, [label]: value }));
+      apply(value);
+    }, id, multiline);
+  }
   function field(
     label: string,
     value: string,
@@ -735,7 +753,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
     <ScrollView contentContainerStyle={s.content} style={s.surface}>
       <Text style={s.heading}>개발 작업</Text>
       <Text style={s.muted}>
-        답변이 필요한 작업을 먼저 표시합니다. /federate 로 연합개발 전환, /resume 으로 재개, /pause
+        답변이 필요한 작업을 먼저 표시합니다. {convertible ? "/federate 로 연합개발 전환, " : ""}/resume 으로 재개, /pause
         로 일시정지할 수 있습니다. /push는 푸시 대상을 보여주며, 별도 승인 버튼을 눌러야 실행됩니다.
         일시정지는 현재 응답을 마친 뒤 적용됩니다.
       </Text>
@@ -819,7 +837,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
             <Text style={s.muted}>구현 선택: {selectionStageLabel[w.selection.stage ?? "provider"]} {w.selection.error}</Text>
           )}
           {!w.retired && picksExecutor(w) && <ExecutorPicker key={`${w.id}:${w.heldApproval?.id ?? 0}`} workflow={w} theme={theme} onChanged={() => void load()}
-            openAgent={navigation && (agentId => navigation.openAgent({agentId}))} />}
+            placementDefault={data?.settings?.executorPlacement ?? "ask"} />}
           {w.planConflict && w.planConflict.stage !== "resolved" && (
             <Text style={s.text}>적용 보류 계획: {w.planConflict.next}{"\n"}{w.planConflict.reason}{w.planConflict.rejected ? `\n${w.planConflict.rejected.reason}` : ""}</Text>
           )}
@@ -856,7 +874,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           {(w.automatic || w.mode === "federated") && w.status === "completed" && (
             <Text style={s.muted}>이 계획 대화에 새 지시를 보내면 다시 시작합니다</Text>
           )}
-          {(w.automatic || w.mode === "federated") && !w.generalTransition && w.status !== "completed" && (
+          {(w.automatic || w.mode === "federated") && !w.retired && !w.generalTransition && w.status !== "completed" && (
             <>
               <Text style={s.muted}>사용자 답변·추가 지시 (필요한 경우)</Text>
               {field(`${w.title} 추가 지시`, messages[w.id] ?? "", (value) =>
@@ -877,7 +895,11 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           {capabilities(w).standalone && w.status !== "completed" && !["done", "pushed", "no_push"].includes(w.progress ?? "active") && <>
             {w.status === "active" && button("압축 유지보수 일시정지", () => void run(() => act({id:w.id,action:"pause",message:""}), "압축 유지보수를 일시정지했습니다."))}
             {w.quotaWaiting && button("한도 자동 재개 취소", () => void run(() => act({id:w.id,action:"pause",message:""}), "자동 재개를 취소했습니다. 대화에서 직접 이어갈 수 있습니다."))}
-            {w.status === "paused" && !w.quotaWaiting && button("압축 유지보수 재개", () => void run(() => act({id:w.id,action:"resume",message:""}), "압축 유지보수를 재개했습니다."))}
+            {w.status === "paused" && !w.quotaWaiting && button("압축 유지보수 재개", () => void run(async () => {
+              // The server answers with the state it reached; a resume that did not happen is not reported as one.
+              const result = await act({id:w.id,action:"resume",message:""});
+              if (result.status !== "active") throw new Error(result.detail || "압축 유지보수를 재개하지 못했습니다.");
+            }, "압축 유지보수를 재개했습니다."))}
             {w.status === "error" && !w.quotaWaiting && !w.compactionRecovery && button("압축 유지보수 다시 확인", () => void run(() => act({id:w.id,action:"resume",message:""}), "압축 유지보수 상태를 확인했습니다."))}
             {w.status === "error" && w.compactionRecovery && <>
               {button("압축 복구·재시도", () => void run(() => act({id:w.id,action:"retry_compaction",message:""}), "압축 복구 상태를 확인했습니다."))}

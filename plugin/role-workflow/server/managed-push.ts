@@ -33,6 +33,8 @@ const unavailable = "푸시 기록을 읽거나 저장하지 못했습니다. �
 const OUTPUT_LIMIT = 1024 * 1024;
 export const REMOTE_ADVANCED_NOTICE = "원격이 앞서 있어 푸시가 거절되었습니다. 최신 원격을 합친 새 커밋을 검증한 뒤 다시 승인받으세요.";
 export const REMOTE_ADVANCED_ERROR = `기준 앞섬: ${REMOTE_ADVANCED_NOTICE}`;
+/** Public integration targets are retired: still parsed from old records, never prepared or pushed. */
+export const RETIRED_PUBLIC_INTEGRATION = "지원이 끝난 공개 통합 푸시입니다. 일반 또는 스냅샷 푸시 대상으로 새 요청을 준비하세요.";
 
 /** Keep a destination's failure attached to that row, including partially executed requests. */
 function targetErrorSummary(record: ManagedPush): string {
@@ -259,6 +261,8 @@ export class ManagedPushRunner {
     const parsed = pushTargetSchema.safeParse(input);
     if (!parsed.success) throw safeError("저장소, 원격, 브랜치와 전체 커밋 해시가 필요합니다.");
     const value = parsed.data;
+    // Never silently push a retired public integration target as an ordinary branch.
+    if (value.publicIntegration) throw safeError(RETIRED_PUBLIC_INTEGRATION);
     const top = await this.required(
       value.repository,
       ["rev-parse", "--show-toplevel"],
@@ -285,8 +289,6 @@ export class ManagedPushRunner {
       throw safeError(
         "Git URL 치환, 원격 URL 전용 설정 또는 저장소 전용 자격 증명·ssh 명령 설정 때문에 고정된 푸시 주소를 확인할 수 없습니다.",
       );
-    if (value.snapshot && value.publicIntegration) throw safeError("공개 모드를 함께 지정할 수 없습니다.");
-    if (value.publicIntegration) await this.publicIntegration(value, repository, remoteUrl);
     const snapshotTree = value.snapshot ? await this.snapshot(value, repository, remoteUrl) : undefined;
     return {
       ...value,
@@ -301,19 +303,6 @@ export class ManagedPushRunner {
       finishedAt: null,
       error: "",
     };
-  }
-
-  private async publicIntegration(value: PushTarget, repository: string, remoteUrl: string) {
-    const fail = "공개 통합의 HEAD·작업 트리·원격 기준이 달라졌습니다. 새 요청을 준비하세요.";
-    const head = await this.required(repository, ["rev-parse", "HEAD"], fail);
-    const dirty = await this.required(repository, ["-c", "core.fsmonitor=false", "status", "--porcelain"], fail);
-    const base = value.publicIntegration!.publicBase;
-    if (dirty || head !== value.commit || (await this.git(repository, ["merge-base", "--is-ancestor", base, value.commit])).exitCode !== 0) throw safeError(fail);
-    const ref = `refs/heads/${value.branch.replace(/^refs\/heads\//, "")}`;
-    const advertised = await this.required(repository, [...GIT_REMOTE_READ_OPTIONS, "ls-remote", "--exit-code", "--", remoteUrl, ref], fail);
-    const rows = advertised.split(/\r?\n/).map(row => row.split(/\s+/)).filter(row => row[1] === ref);
-    if (rows.length !== 1 || !hashPattern.test(rows[0][0])) throw safeError(fail);
-    if (rows[0][0] !== base && (await this.git(repository, ["merge-base", "--is-ancestor", value.commit, rows[0][0]])).exitCode !== 0) throw safeError(fail);
   }
 
   private async snapshot(value: PushTarget, repository: string, remoteUrl: string) {
@@ -522,7 +511,7 @@ export class ManagedPushRunner {
 
   private async push(record: ManagedPush, target: Target, index: number) {
     await this.current(target);
-    if ((target.snapshot || target.publicIntegration) && await this.verify(target) === true) {
+    if (target.snapshot && await this.verify(target) === true) {
       target.alreadyIncluded = true;
       target.verified = true;
       target.finishedAt = now();
@@ -595,6 +584,15 @@ export class ManagedPushRunner {
     if (record.state !== "prepared" || !(await this.claim(id))) return this.read(id);
     this.owned.add(id);
     record.approvedAt = now();
+    // A record prepared by an earlier build may still name a retired public integration target.
+    // Refuse the whole record before the first target, so no destination is written.
+    if (record.targets.some((target) => target.publicIntegration)) {
+      for (const target of record.targets) if (target.publicIntegration) target.error = RETIRED_PUBLIC_INTEGRATION;
+      record.state = "failed";
+      record.error = RETIRED_PUBLIC_INTEGRATION;
+      await this.save(record).catch(() => {});
+      return record;
+    }
     record.state = "running";
     try {
       await this.save(record);
@@ -644,7 +642,10 @@ export class ManagedPushRunner {
     // Once confirmed, later network failures or branch changes cannot undo it.
     if (record.state === "pushed") return record;
     if (record.state === "prepared" && !(await this.claimed(id))) return record;
-    if (record.targets.some((target) => target.exitCode === null)) {
+    // A started target without an exit code may still be running somewhere. A target that never
+    // started after the runner stopped (state no longer prepared) is simply unexecuted: it is
+    // read-only verified below, so one unconfirmed earlier target cannot leave the record unknown forever.
+    if (record.targets.some((target) => target.exitCode === null && (target.startedAt || record.state === "prepared"))) {
       if (await this.settledByRemote(record)) return record;
       record.state = record.targets.some(
         (target) => target.exitCode !== null && target.exitCode !== 0,
