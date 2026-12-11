@@ -77,7 +77,7 @@ import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
 import { Recovery, duplicateNotice, pendingCharged, recoveryCharged, verifiedDuplicateTurns, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
-import { reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
+import { reviewCanAccept, reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
 import { ExecutorChoice } from "./executor-choice";
 import { ManagedPushes } from "./managed-pushes";
@@ -4163,7 +4163,7 @@ export class WorkflowEngine {
       if (this.recovery.candidate(w)) return false;
     }
     const followUpStage = w.followUp?.stage;
-    if (w.status === "needs_input" && !w.asker && !w.held && !w.heldApproval && !w.pushApprovalPending &&
+    if (w.status === "needs_input" && (!w.asker || w.asker === "plan" || w.asker === "execute") && reviewCanAccept(w) &&
         (!w.recoveryCheck || w.recoveryCheck.nextCheckAt <= this.now()) && (followUpStage === "saved" || followUpStage === "reviewing")) {
       const observed = await this.planReviewGate.followUpRecoverReview(w);
       if (observed.kind === "handled") await this.planReviewGate.followUpStep(w);

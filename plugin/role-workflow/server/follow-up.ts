@@ -98,6 +98,22 @@ export function reviewCanProceed(w: Workflow, retry = false) {
   return retry && !w.asker && (w.status === "error" || w.status === "paused" && !!reviewerRecovery(w));
 }
 
+/**
+ * Whether a finished verdict may be read and accepted: `reviewCanProceed(w)` without the push approval wait and without
+ * a question of the planner or the executor. Sending a failed request again still uses `reviewCanProceed`.
+ */
+export function reviewCanAccept(w: Workflow) {
+  if (w.held || w.heldApproval || w.planIssue || w.generalTransition) return false;
+  const asking = w.asker === "plan" || w.asker === "execute";
+  if (w.status === "active") return !w.asker || asking;
+  if (w.status === "needs_input") return !w.asker || w.asker === "reviewer" || asking;
+  return false;
+}
+/** A review request made by `reviewPending` that has never gone out. */
+function unsent(pending: FollowUpPending) {
+  return pending.stage === "queued" && pending.budgetCharged === false && !pending.deliveryHash && !pending.retry && !pending.counted;
+}
+
 /** What the reviewer and the executor receive for a document: the fixed copy, never the live file. */
 function documentSection(copyRoot: string, version: FollowUpVersion, contents: Map<string, string>): string {
   return version.documents.map(doc =>
@@ -396,11 +412,17 @@ export class FollowUpReview {
   async recoverReview(w: Workflow, retry = false, ended?: DeliveryQuery["ended"], failure?: ReviewFailure): Promise<ReviewRecovery> {
     const request = this.currentReview(w);
     const readDeliveryTurn = this.host.readDeliveryTurn;
-    if (!request || !readDeliveryTurn || !reviewCanProceed(w, retry)) return { kind: "none" };
+    const allowed = (target: Workflow) => retry ? reviewCanProceed(target, true) : reviewCanAccept(target);
+    if (!request || !readDeliveryTurn || !allowed(w)) return { kind: "none" };
     const { f, pending, reviewer } = request;
     const generation = f.generation, hash = pending.hash, agentId = reviewer.id, deliveryId = pending.id;
     const quota = w.quotaPause;
     const currentAttempt = f.reviewAttempt?.deliveryId === deliveryId ? f.reviewAttempt : undefined;
+    // Beside a question or a push approval wait only a completed verdict is accepted: a request never sent is not
+    // read, and a proven failure or cancellation is handled once the main flow's flag is lowered.
+    const flagged = () => !retry && !reviewCanProceed(w);
+    if (flagged() && (unsent(pending) || currentAttempt?.ending?.confirmed && currentAttempt.ending.outcome !== "completed"))
+      return { kind: "none" };
     // A duplicate hook cannot replace a bound outcome or make the new queued attempt look sent.
     if (pending.stage === "queued" && currentAttempt?.retryOf) return { kind: "none" };
     if (ended && currentAttempt?.retryOf?.turnId === ended.turnId) return { kind: "none" };
@@ -415,7 +437,7 @@ export class FollowUpReview {
       return { kind: "waiting", reason: "read-failed" };
     }
     if (w.followUp !== f || f.generation !== generation || f.version?.hash !== hash || f.pending !== pending ||
-        pending.id !== deliveryId || w.reviewer?.id !== agentId || !reviewCanProceed(w, retry)) return { kind: "none" };
+        pending.id !== deliveryId || w.reviewer?.id !== agentId || !allowed(w)) return { kind: "none" };
     if (read.kind === "waiting") {
       if (read.reason === "turn-ambiguous" && currentAttempt?.ending && !currentAttempt.ending.confirmed && !ended)
         delete currentAttempt.ending;
@@ -436,6 +458,12 @@ export class FollowUpReview {
       } };
       return { kind: "retry", deliveryId, turnId, receiptId, agentId };
     }
+    if (outcome !== "completed" && flagged()) {
+      f.reviewAttempt = { ...currentAttempt, deliveryId, ending: {
+        turnId, outcome, failure: failure ?? currentAttempt?.ending?.failure, confirmed: true, receiptId,
+      } };
+      return { kind: "none" };
+    }
     const violation = history.evidence?.changed || history.evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "";
     const observedFailure = failure ?? currentAttempt?.ending?.failure;
     const turn: Inbox = { key: history.key, agentId, text: history.text, turnId, compacted: history.compacted ?? false,
@@ -450,7 +478,7 @@ export class FollowUpReview {
   async reviewDeliveryEnded(w: Workflow, agentId: string, ended?: DeliveryQuery["ended"], failure?: ReviewFailure): Promise<boolean> {
     if (!this.host.readDeliveryTurn || !this.active(w) || w.reviewer?.id !== agentId) return false;
     const request = this.currentReview(w);
-    if (!request || !reviewCanProceed(w) || !ended) return true;
+    if (!request || !reviewCanAccept(w) || !ended) return true;
     const { pending, f } = request;
     const attempt = f.reviewAttempt?.deliveryId === pending.id ? f.reviewAttempt : undefined;
     if (pending.stage === "queued" && (attempt?.retryOf || pending.budgetCharged === false && !pending.deliveryHash)) return true;
@@ -540,7 +568,7 @@ export class FollowUpReview {
         }
         return true;
       }
-      if (!reviewCanProceed(w)) return true;
+      if (!(this.host.readDeliveryTurn ? reviewCanAccept(w) : reviewCanProceed(w))) return true;
       if (this.host.readDeliveryTurn && (!messageIds?.length || messageIds.includes(request.pending.id)))
         await this.recoverReview(w, false, turn.turnId ? { turnId: turn.turnId, outcome: turn.canceled ? "canceled" : turn.failed === null ? "completed" : "failed" } : undefined,
           turn.failed !== null && turn.turnId ? { message: turn.failed, code: turn.failureCode, observedAt: turn.failureObservedAt } : undefined);
@@ -709,10 +737,10 @@ export class FollowUpReview {
     const f = this.active(w);
     if (!f || w.status === "paused") return;
     if (f.pending?.role === "reviewer" && this.host.readDeliveryTurn) {
-      if (w.status !== "active" || !reviewCanProceed(w)) return;
+      if (w.status !== "active" || !reviewCanAccept(w)) return;
       const review = this.currentReview(w);
       if (!review) {
-        if (!w.reviewer && f.stage === "saved" && f.pending.stage === "queued" && f.pending.purpose === "review" && f.pending.hash === f.version?.hash)
+        if (reviewCanProceed(w) && !w.reviewer && f.stage === "saved" && f.pending.stage === "queued" && f.pending.purpose === "review" && f.pending.hash === f.version?.hash)
           await this.deliver(w, f);
         return;
       }
@@ -720,6 +748,8 @@ export class FollowUpReview {
           (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > (this.host.now?.() ?? Date.now()))) return;
       const queued = review.pending.stage === "queued" && !review.pending.deliveryHash;
       const stagedRetry = stagedReviewRetry(f);
+      // A staged resend keeps the sending rule: it waits for every flag of the main flow.
+      if (stagedRetry && !reviewCanProceed(w)) return;
       if (stagedRetry && (reviewRetry || !reviewerRecovery(w))) { await this.deliver(w, f); return; }
       // A newly constructed request is marked unsent. Earlier queued records may instead
       // be a failed or interrupted attempt and must go through the receipt check.
