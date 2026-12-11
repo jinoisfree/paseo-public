@@ -69,3 +69,124 @@ createRoot(document.getElementById('root')).render(<App/>);
     await page.close();
   }
 });
+
+/** Reads the follow-up card's buttons in document order: name, computed box, text weight and the boxes overlapping. */
+const followUpButtons = page => page.evaluate(() => {
+  const card = document.querySelector('[data-testid="follow-up-card"]');
+  const buttons = [...card.querySelectorAll('[role="button"]')].map(element => {
+    const style = getComputedStyle(element);
+    const text = [...element.querySelectorAll('*')].find(child => child.children.length === 0) ?? element;
+    const rect = element.getBoundingClientRect();
+    return { name: element.textContent, element, rect,
+      border: Math.min(...['Top', 'Right', 'Bottom', 'Left'].map(side => parseFloat(style[`border${side}Width`]))),
+      padding: Math.min(...['Top', 'Right', 'Bottom', 'Left'].map(side => parseFloat(style[`padding${side}`]))),
+      weight: getComputedStyle(text).fontWeight,
+      shape: { padding: ['Top', 'Right', 'Bottom', 'Left'].map(side => style[`padding${side}`]).join(' '),
+        radius: style.borderTopLeftRadius, background: style.backgroundColor } };
+  });
+  const overlaps = [];
+  for (const [i, a] of buttons.entries()) for (const b of buttons.slice(i + 1)) {
+    const x = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+    const y = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+    if (x > 0 && y > 0) overlaps.push(`${a.name} / ${b.name}`);
+  }
+  return { overlaps, buttons: buttons.map(({ element, rect, ...rest }) => ({ ...rest, width: rect.width, height: rect.height })) };
+});
+
+/** REQ-20.AC-01-T1 / AC-03-T1 on what `followUpButtons` read: bordered, padded, apart; cancel last and light, primary bold. */
+function assertFollowUpButtons({ overlaps, buttons }, { stage, primary, width }) {
+  const where = `${stage} at ${width}px`;
+  const names = buttons.map(b => b.name);
+  assert.deepEqual(names, [primary, ...(stage === 'scope' ? ['거절'] : []), '검토 취소'], `${where}: cancel is the last button`);
+  for (const b of buttons) {
+    assert.ok(b.border > 0, `${where}: ${b.name} has a border (${b.border})`);
+    assert.ok(b.padding > 0, `${where}: ${b.name} has padding (${b.padding})`);
+    assert.ok(b.width > 0 && b.height > 0, `${where}: ${b.name} is drawn`);
+  }
+  assert.deepEqual(overlaps, [], `${where}: no two buttons overlap`);
+  assert.equal(buttons[0].weight, '700', `${where}: the primary action is bold`);
+  assert.equal(buttons.at(-1).weight, '400', `${where}: cancel is not emphasised`);
+}
+
+// REQ-20 (screen): on the workflow dashboard the follow-up actions are drawn as the dashboard's own buttons.
+test('REQ-20.AC-01-T1 / AC-03-T1: dashboard follow-up actions are bordered dashboard buttons, cancel last and light', { timeout: 90000 }, async t => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const bundle = await build({ stdin: { contents: `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import contribute from './index.client';
+import { settingsSchema, status, workflowViewSchema } from './shared/contracts';
+const steps = ['재검토 요청 저장', '검토자 수신', '계획 보완 중', '통과 기록', '구현 담당 수신'];
+window.calls = [];
+window.setStage = stage => {
+  window.state = { settings: settingsSchema.parse({}), settingsRevision: 0, federation: { available: true, reason: null }, error: null, devices: 0,
+    runtimeCopy: { state: 'ok', root: null, branch: null, dirty: 0, ahead: 0, worktrees: 0, reasons: [] },
+    workflows: [workflowViewSchema.parse({ id: 'job', number: 1, title: '작업', cwd: '/example/repo', mode: 'federated', contract: 10,
+      status: 'active', phase: 'execute', cycles: 0, turns: 0, detail: '진행', updatedAt: '2026-12-11', planAgentId: 'planner',
+      executeAgentId: 'executor', planGeneration: 1, executeGeneration: 1, planCompactions: 0, executeCompactions: 0, planUsage: null,
+      executeUsage: null, automatic: true,
+      followUp: { generation: 2, stage, round: 1, maxRounds: 3, hash: 'f'.repeat(64), path: '/example/follow-up.md', reason: stage + ' 사유', action: '', step: 3, steps } })] };
+};
+const handlers = {
+  'workflow.status': async () => status.output.parse(window.state),
+  'workflow.follow-up-action': async input => { window.calls.push(input); return { ok: true, detail: '' }; },
+  'workflow.models': async () => ({ models: [], error: null }),
+  'workflow.review-options': async () => ({ providers: [] }),
+};
+window.rpc = new Proxy(handlers, { get: (target, name) => target[name] ?? (async () => { throw new Error('unexpected ' + String(name)); }) });
+const theme = { colors: { foreground: '#111', foregroundMuted: '#555', border: '#aaa', surface0: '#fff', surface1: '#eee',
+  surface2: '#ddd', statusDanger: '#b00', statusSuccess: '#070' } };
+const screens = new Map();
+const rpc = (contract, input) => window.rpc[contract.name](input);
+const client = new Proxy({ rpc, openScreen: () => {}, addScreen: item => { screens.set(item.id, item); return () => screens.delete(item.id); },
+  paseo: { agents: { list: async () => ({ subscription: { subscribe: () => {} } }) } } },
+  { get: (target, name) => target[name] ?? (() => () => {}) });
+contribute(client);
+const Dashboard = screens.get('workflow').Component;
+function App() {
+  const [n, setN] = useState(0);
+  window.show = () => setN(x => x + 1);
+  return n ? <Dashboard key={n} params={{}} theme={theme} host={{ id: 'test', label: 'test' }} layout={{ compact: true, platform: 'web' }} navigation={{ openAgent: () => {} }} /> : null;
+}
+createRoot(document.getElementById('root')).render(<App />);
+`, resolveDir: root, loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic',
+    alias: { 'react-native': 'react-native-web' }, plugins: [{ name: 'sdk', setup(b) {
+      b.onResolve({ filter: /^@getpaseo\/plugin(?:\/client(?:\/react-native|\/ui)?)?$/ }, a => ({ path: a.path, namespace: 'sdk' }));
+      b.onLoad({ filter: /.*/, namespace: 'sdk' }, a => ({ resolveDir: root, contents: {
+        '@getpaseo/plugin': 'export const defineRpc = contract => contract;',
+        '@getpaseo/plugin/client': 'export const useRpc = contract => window.rpc[contract.name];',
+        '@getpaseo/plugin/client/react-native': 'export { ScrollView, TextInput } from "react-native-web";',
+        '@getpaseo/plugin/client/ui': 'export const SidebarRow = () => null;',
+      }[a.path] }));
+    } }] });
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', req.url === '/bundle.js' ? 'application/javascript' : 'text/html');
+    res.end(req.url === '/bundle.js' ? bundle.outputFiles[0].text : '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="/bundle.js"></script>');
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => server.close(r)));
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 900 } });
+    page.setDefaultTimeout(10_000);
+    const errors = []; page.on('pageerror', e => errors.push(e.message));
+    await page.goto(`http://127.0.0.1:${server.address().port}`);
+    for (const [stage, primary] of [['scope', '이 변경 승인'], ['limit', '검증 1회 더'], ['blocked', '다시 시도']]) {
+      await page.evaluate(stage => { window.setStage(stage); window.show(); }, stage);
+      await page.getByText(`${stage} 사유`, { exact: true }).waitFor();
+      await page.getByRole('button', { name: primary, exact: true }).waitFor();
+      const read = await followUpButtons(page);
+      assertFollowUpButtons(read, { stage, primary, width });
+      // Same shape as the dashboard's other buttons: the plan conversation button beside the card.
+      const other = await page.evaluate(() => {
+        const element = [...document.querySelectorAll('[data-testid="workflow-job"] [role="button"]')].find(b => b.textContent.startsWith('기획·설계·검증'));
+        const style = getComputedStyle(element);
+        return { padding: ['Top', 'Right', 'Bottom', 'Left'].map(side => style[`padding${side}`]).join(' '), radius: style.borderTopLeftRadius, background: style.backgroundColor };
+      });
+      for (const b of read.buttons) assert.deepEqual(b.shape, other, `${stage} at ${width}px: ${b.name} uses the dashboard button shape`);
+    }
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+});

@@ -178,6 +178,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
     }),
     [s.button, c.foreground, c.border],
   );
+  const followUpButtons = useMemo(() => ({ button: choiceStyles.unselected, text: s.text }), [choiceStyles.unselected, s.text]);
   const load = useCallback(async () => {
     // A slow response must not overwrite a newer one that already arrived.
     const sequence = ++loads.current.started;
@@ -864,7 +865,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
             {w.reviewerAgentId && button("계획 검증 대화", () => navigation?.openAgent({agentId:w.reviewerAgentId!}))}
             {w.mode === "federated" && (w.contract ?? 1) >= 7 && w.planReview && <Text selectable style={s.muted}>{reviewProgress(w.planReview, { selection: w.reviewSelection, hasPlan: !!w.heldApproval })}</Text>}
             {!!w.planReview?.error && <Text style={s.error}>{w.planReview.error}</Text>}
-            {w.followUp && <FollowUpCard id={w.id} view={w.followUp} onChanged={() => void load()} />}
+            {w.followUp && <FollowUpCard id={w.id} view={w.followUp} onChanged={() => void load()} buttonStyle={followUpButtons} />}
             {w.executeAgentId &&
               button(
                 `실행${w.executeGeneration > 1 ? w.executeGeneration : ""} 열기 · ${w.executeUsage === null ? "사용량 미제공" : Math.round(w.executeUsage * 100) + "%"}`,

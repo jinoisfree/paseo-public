@@ -79,7 +79,7 @@ export function FollowUpWaitCard({ item, theme }: PluginTimelineItemProps<z.infe
       {!loaded && <Text style={s.muted}>{failed ? "상태를 불러오지 못했습니다. 다시 확인하는 중…" : "상태를 불러오는 중…"}</Text>}
       {current && view && (
         <FollowUpCard id={pin.workflowId} view={view} expect={{ generation: pin.generation, stage: pin.stage, hash: pin.hash }}
-          onMessage={setMessage} onChanged={() => void load()} />
+          onMessage={setMessage} onChanged={() => void load()} buttonStyle={{ button: s.choice, text: s.text }} />
       )}
       {!!result && <Text selectable style={s.text} testID="follow-up-wait-result">{result}</Text>}
       {!current && !!message && <Text selectable style={s.muted}>{message}</Text>}

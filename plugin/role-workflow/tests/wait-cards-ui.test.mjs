@@ -15,6 +15,27 @@ const targets = [
 const changed = [{ ...targets[0], commit: "bbbbbbbbbbbb".padEnd(40, "1") }, targets[1]];
 const rejection = "카드가 가리키는 후속 검토가 바뀌었습니다. 최신 카드에서 다시 선택하세요.";
 
+/** Reads the follow-up card's buttons in document order: name, computed border/padding, text weight, and overlapping pairs. */
+const followUpButtons = page => page.evaluate(() => {
+  const card = document.querySelector('[data-testid="follow-up-wait-card"] [data-testid="follow-up-card"]');
+  const buttons = [...card.querySelectorAll('[role="button"]')].map(element => {
+    const style = getComputedStyle(element);
+    const text = [...element.querySelectorAll("*")].find(child => child.children.length === 0) ?? element;
+    const rect = element.getBoundingClientRect();
+    return { name: element.textContent, rect,
+      border: Math.min(...["Top", "Right", "Bottom", "Left"].map(side => parseFloat(style[`border${side}Width`]))),
+      padding: Math.min(...["Top", "Right", "Bottom", "Left"].map(side => parseFloat(style[`padding${side}`]))),
+      weight: getComputedStyle(text).fontWeight };
+  });
+  const overlaps = [];
+  for (const [i, a] of buttons.entries()) for (const b of buttons.slice(i + 1)) {
+    const x = Math.min(a.rect.right, b.rect.right) - Math.max(a.rect.left, b.rect.left);
+    const y = Math.min(a.rect.bottom, b.rect.bottom) - Math.max(a.rect.top, b.rect.top);
+    if (x > 0 && y > 0) overlaps.push(`${a.name} / ${b.name}`);
+  }
+  return { overlaps, buttons: buttons.map(({ rect, ...rest }) => ({ ...rest, width: rect.width, height: rect.height })) };
+});
+
 test("REQ-16 wait cards: follow-up choices pin their wait, push card prepares once and never executes", { timeout: 90_000 }, async t => {
   const root = fileURLToPath(new URL("../", import.meta.url));
   const bundle = await build({
@@ -140,6 +161,35 @@ createRoot(document.getElementById('root')).render(<App />);
       await page.waitForFunction(() => window.calls.length === 1);
       assert.deepEqual(await calls(), [{ name: "followUpAction", input: { id: "job", action, expect: { generation: 2, stage, hash } } }]);
     }
+  });
+
+  await t.test("REQ-20.AC-01-T1 / AC-03-T1: the card's actions are bordered, padded buttons that do not overlap; cancel is last and light", async () => {
+    for (const width of [390, 1280]) {
+      await page.setViewportSize({ width, height: 900 });
+      for (const [stage, primary] of [["scope", "이 변경 승인"], ["limit", "검증 1회 더"], ["blocked", "다시 시도"]]) {
+        await reset();
+        const where = `${stage} at ${width}px`;
+        await page.evaluate(([stage, hash]) => {
+          window.followUp = window.waitView(2, stage, hash, `${stage} 모양`);
+          window.show(null);
+          window.show("follow-up-wait", { workflowId: "job", generation: 2, stage, hash });
+        }, [stage, hash]);
+        await page.getByText(`${stage} 모양`, { exact: true }).waitFor();
+        await button(primary).waitFor();
+        const { overlaps, buttons } = await followUpButtons(page);
+        assert.deepEqual(buttons.map(b => b.name), [primary, ...(stage === "scope" ? ["거절"] : []), "검토 취소"], `${where}: cancel is the last button`);
+        for (const b of buttons) {
+          assert.ok(b.border > 0, `${where}: ${b.name} has a border (${b.border})`);
+          assert.ok(b.padding > 0, `${where}: ${b.name} has padding (${b.padding})`);
+          assert.ok(b.width > 0 && b.height > 0, `${where}: ${b.name} is drawn`);
+        }
+        assert.deepEqual(overlaps, [], `${where}: no two buttons overlap`);
+        assert.equal(buttons[0].weight, "700", `${where}: the primary action is bold`);
+        assert.equal(buttons.at(-1).weight, "400", `${where}: cancel is not emphasised`);
+      }
+    }
+    await page.setViewportSize({ width: 390, height: 900 });
+    assert.deepEqual(await calls(), []);
   });
 
   await t.test("REQ-16.AC-09-T3: a click after the server moved on still sends the card's own wait", async () => {
