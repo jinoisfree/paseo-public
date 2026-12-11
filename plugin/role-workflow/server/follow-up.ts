@@ -769,12 +769,12 @@ export class FollowUpReview {
     const f = w.followUp;
     if (!f || !FOLLOW_UP_ACTIVE.includes(f.stage) && f.stage !== "stopped") return { ok: false, detail: "진행 중인 후속 검토가 없습니다." };
     if (action === "cancel") {
-      const separatePlannerQuestion = !!stagedReviewRetry(f) && w.status === "needs_input" && w.asker === "plan";
+      const separateQuestion = !!stagedReviewRetry(f) && w.status === "needs_input" && (w.asker === "plan" || w.asker === "execute");
       const pending = f.pending;
       const waiting = ["scope", "limit", "blocked"].includes(f.stage) || !!w.quotaPause?.followUp || !!w.transientPause?.followUp ||
         (w.status === "needs_input" && w.asker !== null && !!f.pending);
       f.stage = "canceled"; f.pending = null; f.queued = null; f.reason = "사용자가 후속 검토를 취소했습니다."; f.action = ""; f.notice = "";
-      if (separatePlannerQuestion) this.clearRecovery(w, pending ?? undefined);
+      if (separateQuestion) this.clearRecovery(w, pending ?? undefined);
       else {
         this.clearRecovery(w);
         if (waiting) { w.status = "active"; w.asker = null; }
