@@ -4,8 +4,34 @@ import { createServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { build } from "esbuild";
 import { chromium } from "playwright";
+import { block, fixture } from "./brainstorm-fixture.mjs";
+import { createPort } from "../server/paseo-port.ts";
 
 const originRejection = "이 Paseo 호스트에서 답변의 사용자 출처를 확인할 수 없어 질문을 열린 상태로 유지했습니다.";
+
+async function recoverFromTimeline(t, outputs) {
+  const f = await fixture(t, { contract: 1 });
+  const workflow = await f.live();
+  const id = "dashboard-recovery-receipt";
+  workflow.status = "error";
+  workflow.pending = { id, role: "plan", phase: "plan", stage: "sent", instruction: false, prompt: "복구할 계획 지시" };
+  const entries = outputs.flatMap((text, i) => [
+    { turnId: `turn-${i}`, item: { type: "user_message", clientMessageId: id, text: workflow.pending.prompt } },
+    { turnId: `turn-${i}`, turnMetrics: [{ label: "Tokens", value: "1" }], item: { type: "assistant_message", text } },
+  ]).map((row, i) => ({ provider: "claude", seqStart: i + 1, seqEnd: i + 1, ...row }));
+  const agentId = workflow.plan.id;
+  const timeline = {
+    agentId, agent: { ...f.agents.get(agentId), activeTurn: null, pendingPermissions: [] },
+    direction: "tail", projection: "projected", epoch: "test", reset: false, staleCursor: false, gap: false,
+    window: { minSeq: 1, maxSeq: entries.length, nextSeq: entries.length + 1 },
+    startCursor: { epoch: "test", seq: 1 }, endCursor: { epoch: "test", seq: entries.length },
+    hasOlder: false, hasNewer: false, error: null, entries,
+  };
+  const port = createPort(() => ({ agents: { ref: () => ({ timeline: { refetch: async () => timeline } }) } }));
+  f.port.readDeliveryTurn = port.readDeliveryTurn;
+  await f.engine.tick();
+  return f;
+}
 
 test("coordination renderer and dashboard read the same question and submit a scoped reply", { timeout: 60_000 }, async t => {
   const root = fileURLToPath(new URL("../", import.meta.url));
@@ -66,7 +92,8 @@ const questions = () => [
   current,
 ];
 window.rpc = {
-  'workflow.status': async () => status.output.parse({ ...state, error: window.readError || null,
+  'workflow.status': async () => status.output.parse(window.engineStatus ? { ...state, ...window.engineStatus } : {
+    ...state, error: window.readError || null,
     workflows: [{ ...workflow, coordination: [old, ...questions(), supplement],
       detail: window.independentProgress || workflow.detail,
       recoveryDiagnostics,
@@ -243,7 +270,9 @@ createRoot(document.getElementById('root')).render(<App />);
 
   const recoverySummary = page.getByTestId("workflow-recovery-summary");
   await recoverySummary.getByText("표시 중인 작업 2개 중 기록 범위 1개 · 사건 2건", { exact: true }).waitFor();
-  assert.ok(await recoverySummary.getByText("방치 1건 · 중복 실행 1건 · 수동 재전달 1건", { exact: true }).isVisible());
+  for (const name of ["방치", "중복 실행", "수동 재전달"]) {
+    assert.ok(await recoverySummary.getByText(`${name} 1건 (측정 1건 · 미확인 1건)`, { exact: true }).isVisible());
+  }
   assert.ok(await recoverySummary.getByText("귀속 미확인 1건 · 평균 수신 시간 11초 (1건)", { exact: true }).isVisible());
   await page.evaluate(() => window.openExecutor("other-executor"));
   await dashboard.waitFor({ state: "detached" });
@@ -488,6 +517,55 @@ createRoot(document.getElementById('root')).render(<App />);
       workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "notification-channel",
       value: { optionId: "mobile-push" },
     });
+  });
+
+  await t.test("the dashboard measures only what the workflow engine can establish", async t => {
+    const showEngineStatus = async f => {
+      await page.evaluate(() => window.showMissing());
+      await recoverySummary.waitFor({ state: "detached" });
+      await page.evaluate(engineStatus => {
+        window.engineStatus = engineStatus;
+        window.openDashboard();
+      }, await f.engine.list());
+      const card = page.getByTestId(`workflow-${f.id}`);
+      await card.waitFor();
+      return card;
+    };
+
+    const duplicate = await recoverFromTimeline(t, ["첫 번째 실행 결과", "두 번째 실행 결과"]);
+    await showEngineStatus(duplicate);
+    await recoverySummary.getByText("중복 실행 1건 (측정 1건 · 미확인 0건)", { exact: true }).waitFor();
+    assert.ok(await recoverySummary.getByText("수동 재전달 미측정 (측정 0건 · 미확인 1건)", { exact: true }).isVisible());
+    assert.equal(duplicate.sent.length, 0);
+
+    let now = Date.UTC(2026, 10, 26, 10);
+    const quota = await fixture(t, { contract: 1, now: () => now });
+    await quota.engine.configure({ ...await quota.engine.settings(), autoResumeQuota: true });
+    const job = await quota.live();
+    job.status = "active";
+    job.pending = { id: "quota-receipt", role: "plan", phase: "plan", stage: "sent", instruction: false, prompt: "한도 회복 후 작성할 계획" };
+    await quota.engine.ended(job.plan.id, "quota-turn", "", "You've hit your session limit · resets 11am (UTC)");
+    now = job.quotaPause.nextCheckAt;
+    await quota.engine.tick();
+    quota.agents.get(job.plan.id).status = "idle";
+    quota.port.history = async () => { throw new Error("network error during history"); };
+    for (let i = 0; i < 4; i++) {
+      now = job.recoveryCheck?.nextCheckAt ?? now;
+      await quota.engine.tick();
+    }
+    assert.ok(job.quotaPause.nextCheckAt > now);
+    const reserved = await showEngineStatus(quota);
+    await reserved.getByTestId(`recovery-diagnostic-${quota.id}`).filter({ hasText: "quota-reserved" }).waitFor();
+    assert.ok(await recoverySummary.getByText("방치 0건 (측정 1건 · 미확인 0건)", { exact: true }).isVisible());
+    assert.equal(quota.sent.length, 1);
+
+    const asker = await recoverFromTimeline(t, [block("input", { next: "확인 항목을 선택하세요." })]);
+    const awaitingUser = await showEngineStatus(asker);
+    assert.equal((await asker.live()).asker, "plan");
+    await awaitingUser.getByText("확인 항목을 선택하세요.", { exact: true }).waitFor();
+    assert.ok(await recoverySummary.getByText("방치 0건 (측정 1건 · 미확인 0건)", { exact: true }).isVisible());
+    assert.ok(await recoverySummary.getByText("중복 실행 0건 (측정 1건 · 미확인 0건)", { exact: true }).isVisible());
+    assert.equal(asker.sent.length, 0);
   });
   assert.deepEqual(errors, []);
 });

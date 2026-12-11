@@ -77,7 +77,7 @@ import { WorktreeCleanup } from "./worktree-cleanup";
 import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
-import { Recovery, pendingCharged, recoveryCharged, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
+import { Recovery, pendingCharged, recoveryCharged, verifiedDuplicateTurns, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
 import { reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
 import { ExecutorChoice } from "./executor-choice";
@@ -534,7 +534,8 @@ export type DeliveryQuery = {
 };
 export type DeliveryRead =
   | { kind: "settled"; receiptId: string; turnId: string; outcome: "completed" | "failed" | "canceled"; history: History }
-  | { kind: "waiting"; reason: "running" | "receipt-missing" | "turn-ambiguous" | "completion-unproven" | "history-incomplete" | "read-failed" };
+  | { kind: "waiting"; reason: "running" | "receipt-missing" | "turn-ambiguous" | "completion-unproven" | "history-incomplete" | "read-failed";
+      duplicateTurns?: readonly [string, string] };
 export type ReadDeliveryTurn = (query: DeliveryQuery) => Promise<DeliveryRead>;
 type DeliveryFailure = { message: string; code?: string; observedAt?: number };
 export interface WorkflowPort {
@@ -4035,13 +4036,14 @@ export class WorkflowEngine {
     await this.recovery.retryTransient(w);
     if (recoveryItem && reserved && !w.quotaPause && !w.transientPause) {
       const retained = !!this.recovery.candidate(w);
-      this.recovery.observe(w, recoveryItem.eventKey, "delivery-recovery", "wait",
-        "reservation-released", { closed: !retained });
+      this.recovery.observe(w, recoveryItem.diagnosticKey, "delivery-recovery", "wait",
+        "reservation-released", { closed: !retained, unattended: false });
     }
     const current = this.recovery.candidate(w);
     if (current && !w.quotaPause && !w.transientPause) {
       if (reconcile && !reserved) await this.reconcileDelivery(w, reconcile);
-      else if (!w.recoveryDiagnostics?.current) this.recovery.observe(w, current.eventKey, "delivery-recovery", "wait", "lookup-scheduled");
+      else if (!w.recoveryDiagnostics?.current)
+        this.recovery.observe(w, current.diagnosticKey, "delivery-recovery", "wait", "lookup-scheduled", { unattended: false });
       if (this.recovery.candidate(w)) return false;
     }
     const followUpStage = w.followUp?.stage;
@@ -4087,8 +4089,8 @@ export class WorkflowEngine {
         turnId, compacted: history.compacted ?? false, canceled: false, answers: true, resumed: false,
         reconciled: true, evidence: history.evidence,
         reviewerViolation: history.evidence?.changed || history.evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "" };
-      this.recovery.observe(w, item.eventKey, "delivery-recovery", "recover", "original-received",
-        { receivedAt: this.now(), closed: true });
+      this.recovery.observe(w, item.diagnosticKey, "delivery-recovery", "recover", "original-received",
+        { receivedAt: this.now(), closed: true, ...(outcome.observedSingleTurn ? { duplicate: false } : {}) });
       this.touch(w, "원본 지시의 완료 응답을 확인했습니다.");
     } else {
       const check = w.recoveryCheck?.delivery;
@@ -4113,7 +4115,7 @@ export class WorkflowEngine {
         this.recoveryRetryIds.delete(next.id);
         if (w.pending?.stage === "sent") {
           w.recoveryCheck = null;
-          this.recovery.observe(w, item.eventKey, "delivery-recovery", "retry", "failed-turn-confirmed", { closed: true });
+          this.recovery.observe(w, item.diagnosticKey, "delivery-recovery", "retry", "failed-turn-confirmed", { closed: true });
         } else {
           w.status = "error";
           if (w.pending?.stage === "sending") {
@@ -4316,9 +4318,13 @@ export class WorkflowEngine {
     const query = { agentId: delivery.agentId, deliveryId: continuation?.id ?? delivery.deliveryId,
       deliveryHash: continuation?.hash ?? delivery.deliveryHash };
     const read = this.port.readDeliveryTurn!;
+    let duplicate = false;
     const attempt = async (observation?: DeliveryQuery["ended"]): Promise<DeliveryRead> => {
-      try { return await read({ ...query, ended: observation && { turnId: observation.turnId, outcome: observation.outcome } }); }
-      catch { return { kind: "waiting", reason: "read-failed" }; }
+      try {
+        const result = await read({ ...query, ended: observation && { turnId: observation.turnId, outcome: observation.outcome } });
+        if (result.kind === "waiting" && verifiedDuplicateTurns(result)) duplicate = true;
+        return result;
+      } catch { return { kind: "waiting", reason: "read-failed" }; }
     };
     let observed = await attempt(ended ?? delivery.endings.at(-1));
     // Old lifecycle events may arrive after newer or unrelated turns. Only the port can bind an event to this receipt.
@@ -4329,7 +4335,11 @@ export class WorkflowEngine {
       }
       if (observed.kind === "waiting" && delivery.endings.length) observed = await attempt();
     }
+    const eventKey = this.recovery.eventKey(pending.sourcePendingId ?? pending.id, query.deliveryId);
+    const diagnosed = duplicate || w.recoveryDiagnostics?.current?.eventKey === eventKey;
     if (observed.kind === "waiting") {
+      if (diagnosed) this.recovery.observe(w, eventKey, "delivery-recovery", "wait", observed.reason,
+        { unattended: false, duplicate: duplicate || undefined });
       if (observed.reason === "running") {
         if (w.recoveryCheck?.reason.startsWith("구현 결과 확인 대기")) {
           w.recoveryCheck = null;
@@ -4344,6 +4354,10 @@ export class WorkflowEngine {
     const { history, outcome } = observed;
     const failure = delivery.endings.find(event => event.turnId === observed.turnId && event.outcome === outcome)?.failure;
     if (history.maintenance || !history.key) return;
+    if (diagnosed) this.recovery.observe(w, eventKey, "delivery-recovery", outcome === "completed" ? "recover" : "decision",
+      outcome === "completed" ? "original-received" : `turn-${outcome}`, {
+        closed: true, duplicate: duplicate || undefined, ...(outcome === "completed" ? { receivedAt: this.now() } : {}),
+      });
     w.recoveryCheck = null;
     pending.stage = "sent";
     if (continuation) delivery.continuation = null;

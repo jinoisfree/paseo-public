@@ -104,6 +104,11 @@ export const recoveryDiagnosticSchema = z.object({
   unattended: z.boolean(),
   duplicate: z.boolean(),
   manuallyRedelivered: z.boolean(),
+  observationKnown: z.object({
+    unattended: z.boolean(),
+    duplicate: z.boolean(),
+    manuallyRedelivered: z.boolean(),
+  }).optional(),
 });
 export type RecoveryDiagnostic = z.infer<typeof recoveryDiagnosticSchema>;
 

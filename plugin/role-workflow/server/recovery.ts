@@ -23,10 +23,14 @@ function instruction(pending: Workflow["pending"]) {
 
 type Role = "plan" | "execute" | "reviewer";
 type Settled = Extract<DeliveryRead, { kind: "settled" }>;
+export function verifiedDuplicateTurns(read: Extract<DeliveryRead, { kind: "waiting" }>): boolean {
+  const turns = read.duplicateTurns;
+  return !!(turns?.[0].trim() && turns[1].trim() && turns[0] !== turns[1]);
+}
 export type RecoveryTrigger = "tick" | "restart" | "event" | "request";
 export type RecoveryDecision =
   | { kind: "wait"; reason: string; nextCheckAt: number | null }
-  | { kind: "recover"; deliveryId: string; settled: Settled }
+  | { kind: "recover"; deliveryId: string; settled: Settled; observedSingleTurn?: true }
   | { kind: "retry"; deliveryId: string }
   | { kind: "decision"; reason: string };
 const MAX_RECOVERY_READS = 6;
@@ -80,8 +84,14 @@ export class Recovery {
     const deliveryId = pending.stage === "queued" && check?.retryId === pending.id ? check.deliveryId :
       pending.stage === "queued" && pending.retry ? pending.sourcePendingId ?? pending.id : pending.id;
     const failureTurn = w.inbox?.failureTurnId ?? (check?.deliveryId === deliveryId ? check.ending?.turnId : undefined);
-    const eventKey = this.eventKey(pending.sourcePendingId ?? pending.id, failureTurn || deliveryId);
-    return { pending, member, deliveryId, eventKey, failureTurn };
+    const logicalId = pending.sourcePendingId ?? pending.id;
+    const deliveryKey = this.eventKey(logicalId, deliveryId);
+    const eventKey = failureTurn ? this.eventKey(logicalId, failureTurn) : deliveryKey;
+    // A late failure hook may refine the recovery lookup. It is still the same delivery for diagnostics.
+    const recorded = (key: string) => w.recoveryDiagnostics?.current?.eventKey === key ||
+      w.recoveryDiagnostics?.recent.some(event => event.eventKey === key);
+    const diagnosticKey = eventKey !== deliveryKey && !recorded(deliveryKey) && recorded(eventKey) ? eventKey : deliveryKey;
+    return { pending, member, deliveryId, eventKey, diagnosticKey, failureTurn };
   }
 
   due(w: Workflow): number | null {
@@ -98,19 +108,37 @@ export class Recovery {
   }
 
   observe(w: Workflow, eventKey: string, category: string, decision: RecoveryDecision["kind"], reason: string,
-    options: Partial<Pick<RecoveryDiagnostic, "receivedAt" | "closed" | "unattended" | "duplicate" | "manuallyRedelivered">> = {}) {
+    options: Partial<Pick<RecoveryDiagnostic, "receivedAt" | "closed" | "unattended">> & { duplicate?: boolean | null } = {}) {
     const summary = (w.recoveryDiagnostics ??= { current: null, recent: [] });
-    if (summary.recent.some(event => event.eventKey === eventKey)) return;
+    const recent = summary.recent.find(event => event.eventKey === eventKey);
+    const previous = recent ?? (summary.current?.eventKey === eventKey ? summary.current : null);
+    // A confirmed duplicate remains observed even if a later history read is incomplete.
+    const duplicate = previous?.duplicate === true || options.duplicate === true;
+    const duplicateKnown = duplicate || (options.duplicate === undefined
+      ? previous?.observationKnown?.duplicate === true : options.duplicate === false);
+    const manuallyRedelivered = previous?.manuallyRedelivered ?? false;
+    const manualKnown = manuallyRedelivered || previous?.observationKnown?.manuallyRedelivered === true;
+    if (recent) {
+      if (options.duplicate === undefined) return;
+      recent.duplicate = duplicate;
+      recent.observationKnown = { unattended: recent.unattended || recent.observationKnown?.unattended === true,
+        duplicate: duplicateKnown, manuallyRedelivered: manualKnown };
+      return;
+    }
     if (summary.current && summary.current.eventKey !== eventKey) {
-      summary.recent.unshift({ ...summary.current, closed: true, unattended: false });
+      const past = summary.current;
+      summary.recent.unshift({ ...past, closed: true, unattended: false,
+        observationKnown: { unattended: true, duplicate: past.duplicate || past.observationKnown?.duplicate === true,
+          manuallyRedelivered: past.manuallyRedelivered || past.observationKnown?.manuallyRedelivered === true } });
       summary.recent.length = Math.min(summary.recent.length, 32);
     }
-    const previous = summary.current?.eventKey === eventKey ? summary.current : null;
+    const unattended = options.closed ? false : options.unattended ?? previous?.unattended ?? false;
     const current: RecoveryDiagnostic = {
       eventKey, category: previous?.category ?? category, observedAt: previous?.observedAt ?? this.host.now(),
-      decision, reason, receivedAt: previous?.receivedAt ?? null, closed: false, unattended: false,
-      duplicate: previous?.duplicate ?? false, manuallyRedelivered: previous?.manuallyRedelivered ?? false,
-      ...options,
+      decision, reason, receivedAt: options.receivedAt ?? previous?.receivedAt ?? null, closed: options.closed ?? false,
+      unattended, duplicate, manuallyRedelivered,
+      observationKnown: { unattended: unattended || options.closed === true || options.unattended !== undefined ||
+        previous?.observationKnown?.unattended === true, duplicate: duplicateKnown, manuallyRedelivered: manualKnown },
     };
     summary.current = current;
     if (current.closed) {
@@ -123,12 +151,12 @@ export class Recovery {
   async reconcile(w: Workflow, trigger: RecoveryTrigger, explicit = false): Promise<RecoveryDecision> {
     const item = this.candidate(w);
     if (!item) return wait("owned-or-stopped");
-    const { pending, deliveryId, member, eventKey, failureTurn } = item;
+    const { pending, deliveryId, member, eventKey, diagnosticKey, failureTurn } = item;
     const now = this.host.now();
     const reservation = w.quotaPause ?? w.transientPause;
     if (reservation) {
       const reason = w.quotaPause ? "quota-reserved" : "transient-reserved";
-      this.observe(w, eventKey, "delivery-recovery", "wait", reason);
+      this.observe(w, diagnosticKey, "delivery-recovery", "wait", reason, { unattended: false });
       return wait(reason, reservation.nextCheckAt);
     }
     const previous = w.recoveryCheck;
@@ -139,6 +167,7 @@ export class Recovery {
     const attempts = previous?.delivery && previous.delivery.eventKey !== eventKey ? 0 : previous?.attempts ?? 0;
     const stopped = saved.stopped || attempts >= MAX_RECOVERY_READS;
     const explicitAfterStop = explicit && trigger === "request" && stopped && !saved.explicitChecked;
+    let duplicate: boolean | null | undefined;
     const finishWait = (reason: string, count = attempts, decision: "wait" | "decision" = "wait"): RecoveryDecision => {
       const exhausted = (explicitAfterStop || count >= MAX_RECOVERY_READS) && decision === "wait";
       const code = exhausted ? (reason === "retry-preflight" ? "retry-preflight-exhausted" : reason) : reason;
@@ -146,8 +175,9 @@ export class Recovery {
         Math.max(now + transientDelay(count - 1), saved.failure?.quotaRetryAt ?? 0);
       w.recoveryCheck = { attempts: count, reason: code, lastCheckedAt: count === attempts ? previous?.lastCheckedAt ?? now : now,
         nextCheckAt: nextCheckAt ?? now, delivery: { ...saved, stopped: nextCheckAt === null } };
-      this.observe(w, eventKey, "delivery-recovery", exhausted ? "decision" : decision, code,
-        { unattended: false });
+      // A future check has an engine owner; a stopped check has a decision reason for the user.
+      this.observe(w, diagnosticKey, "delivery-recovery", exhausted ? "decision" : decision, code,
+        { unattended: false, duplicate });
       return nextCheckAt === null ? { kind: "decision", reason: code } : wait(code, nextCheckAt);
     };
     // A tool authenticated to the current planner has one extra exact comparison
@@ -178,9 +208,11 @@ export class Recovery {
       if (quotaRetryAt !== undefined && now < quotaRetryAt) return finishWait("quota-unexpired", attempts);
       await reserveRead();
       const latest = await this.host.readLatest(member.id).catch(() => null);
+      duplicate = null;
       if (!latest?.turnId) return finishWait("completion-unproven", readCount);
       if (latest.turnId !== saved.failure.turnId) return finishWait("manual-turn-unattributed", readCount, "decision");
       if (!latest.messageIds.includes(saved.failure.receiptId)) return finishWait("turn-ambiguous", readCount);
+      duplicate = false;
       // A successful preflight consumes its slot even when the normal sender later waits for a writer.
       finishWait("recipient-preflight-confirmed", readCount);
       return { kind: "retry", deliveryId };
@@ -189,8 +221,12 @@ export class Recovery {
       ...(pending.id === deliveryId ? { deliveryHash: pending.deliveryHash } : {}),
       ...(saved.ending ? { ended: saved.ending } : {}) };
     await reserveRead();
-    const read = await this.host.readOriginal(query).catch(() => ({ kind: "waiting", reason: "read-failed" } as const));
-    if (read.kind === "waiting") return finishWait(read.reason, readCount);
+    const read: DeliveryRead = await this.host.readOriginal(query).catch(() => ({ kind: "waiting", reason: "read-failed" } as const));
+    duplicate = null;
+    if (read.kind === "waiting") {
+      if (verifiedDuplicateTurns(read)) duplicate = true;
+      return finishWait(read.reason, readCount);
+    }
     const { receiptId, turnId, history, outcome } = read;
     if (!receiptId || !turnId || !history.key || history.maintenance || !history.messageIds.includes(receiptId) ||
         (receiptId !== deliveryId && (!query.deliveryHash || createHash("sha256").update(history.request ?? "").digest("hex") !== query.deliveryHash)) ||
@@ -199,9 +235,11 @@ export class Recovery {
       return finishWait("turn-ambiguous", readCount);
     if (outcome === "completed") {
       if (!history.text.trim() || history.failed !== null) return finishWait("history-incomplete", readCount);
+      duplicate = false;
       if (w.processed.includes(history.key)) return finishWait("original-already-consumed", readCount, "decision");
-      return { kind: "recover", deliveryId, settled: read };
+      return { kind: "recover", deliveryId, settled: read, observedSingleTurn: true };
     }
+    duplicate = false;
     if (outcome === "canceled") return finishWait("turn-canceled", readCount, "decision");
     if (explicitAfterStop) return finishWait("explicit-failure-confirmed", readCount, "decision");
     const settings = await this.host.settings();

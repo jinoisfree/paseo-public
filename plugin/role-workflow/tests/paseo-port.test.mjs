@@ -1017,6 +1017,129 @@ test("duplicate continuation receipts across history pages cannot settle either 
   }
 });
 
+function duplicateDeliveryRows(...turnIds) {
+  return turnIds.flatMap((turnId) => [
+    { item: { type: "user_message", text: "work", clientMessageId: "push-request" }, turnId },
+    {
+      item: { type: "assistant_message", text: "done" },
+      turnId,
+      turnMetrics: [{ label: "Tokens", value: "1" }],
+    },
+  ]);
+}
+
+test("two explicit terminal delivery turns remain ambiguous and provide duplicate evidence", async () => {
+  const rows = duplicateDeliveryRows("first", "second");
+  rows[2].item.messageId = rows[2].item.clientMessageId;
+  delete rows[2].item.clientMessageId;
+  const expected = { kind: "waiting", reason: "turn-ambiguous", duplicateTurns: ["first", "second"] };
+  for (const sizes of [[4], [2, 2]]) {
+    const fixture = historicalPort(historicalPages(rows, sizes));
+    assert.deepEqual(await fixture.delivery(), expected);
+    assert.equal(fixture.calls.length, sizes.length);
+  }
+  const earlier = [
+    { item: { type: "user_message", text: "other work", clientMessageId: "other" }, turnId: "other" },
+    { item: { type: "assistant_message", text: "other result" }, turnId: "other" },
+  ];
+  const bounded = historicalPort(historicalPages([...earlier, ...rows], [5, 1]));
+  assert.deepEqual(await bounded.delivery(), expected);
+  assert.equal(bounded.calls.length, 1);
+  const latest = historicalPort(historicalPages(rows, [3, 1]));
+  assert.equal((await latest.delivery()).turnId, "second");
+  assert.equal(latest.calls.length, 1);
+
+  delete rows[1].turnMetrics;
+  for (const outcome of ["completed", "failed", "canceled"]) {
+    const fixture = historicalPort(historicalPages(rows));
+    assert.deepEqual(await fixture.delivery({ ended: { turnId: "first", outcome } }), expected);
+  }
+});
+
+test("duplicate evidence selects the first two verified turns when three are visible", async () => {
+  const rows = duplicateDeliveryRows("first", "second", "third");
+  rows.splice(1, 0, structuredClone(rows[0]));
+  const result = await historicalPort(historicalPages(rows)).delivery();
+  assert.deepEqual(result, {
+    kind: "waiting", reason: "turn-ambiguous", duplicateTurns: ["first", "second"],
+  });
+});
+
+test("delivery duplicate evidence checks the older boundary of a receipt at the page edge", async () => {
+  const rows = [
+    { item: { type: "assistant_message", text: "prior reply" }, turnId: "earlier" },
+    ...duplicateDeliveryRows("first", "second"),
+  ];
+  const pages = () => historicalPages(rows, [4, 1]);
+  const expected = { kind: "waiting", reason: "turn-ambiguous" };
+  const fixture = historicalPort(pages());
+  assert.deepEqual(await fixture.delivery(), { ...expected, duplicateTurns: ["first", "second"] });
+  assert.equal(fixture.calls.length, 2);
+  for (const transform of [
+    (p) => { p[1].entries[0].turnId = "first"; },
+    (p) => { p[1].entries[0].turnId = undefined; },
+    (p) => { p[1].gap = true; },
+    (p) => { p[1].reset = true; },
+    (p) => { p[1].staleCursor = true; },
+    (p) => { p[1].epoch = "other"; },
+    (p) => { p[1].window.nextSeq++; },
+    (p) => { p[1].endCursor.seq++; },
+    (p) => { p.pop(); },
+  ]) {
+    const changed = pages();
+    transform(changed);
+    assert.deepEqual(await historicalPort(changed).delivery(), expected);
+  }
+});
+
+test("ambiguous delivery receipts require independent explicit and terminal evidence", async () => {
+  const expected = { kind: "waiting", reason: "turn-ambiguous" };
+  const deliveryHash = createHash("sha256").update("work").digest("hex");
+  for (const transform of [
+    (rows) => { rows[2].turnId = rows[3].turnId = "first"; },
+    (rows) => { rows[2].turnId = undefined; },
+    (rows) => { delete rows[1].turnMetrics; },
+    (rows) => { rows[1].turnMetrics = [{ label: "Tokens" }]; },
+    (rows) => { rows[2].item.text = "another prompt using the same ID"; },
+    (rows) => { rows[2].item.clientMessageId = "restored"; },
+    (rows) => { rows[0].item.clientMessageId = "restored-A"; rows[2].item.clientMessageId = "restored-B"; },
+    (rows) => { rows.push({ item: { type: "assistant_message", text: "reused turn ID" }, turnId: "first" }); },
+    (rows) => { rows.splice(2, 0, { item: { type: "assistant_message", text: "unbound boundary" } }); },
+    (rows) => { rows.splice(1, 0, { item: { type: "user_message", text: "steering", clientMessageId: "other" }, turnId: "first" }); },
+  ]) {
+    const rows = duplicateDeliveryRows("first", "second");
+    transform(rows);
+    assert.deepEqual(await historicalPort(historicalPages(rows)).delivery({ deliveryHash }), expected);
+  }
+  const rows = duplicateDeliveryRows("first", "second");
+  const active = historicalPages(rows);
+  active[0].agent.activeTurn = { turnId: "second" };
+  assert.deepEqual(await historicalPort(active).delivery(), expected);
+  const overlap = historicalPages(rows);
+  overlap[0].entries[1].seqEnd = overlap[0].entries[2].seqStart;
+  assert.deepEqual(await historicalPort(overlap).delivery(), expected);
+  rows.splice(1, 0, { item: { type: "reasoning", text: "about to finish" }, turnId: "first" });
+  const partial = historicalPages(rows);
+  partial[0].entries.splice(1, 1);
+  assert.deepEqual(await historicalPort(partial).delivery(), expected);
+});
+
+test("distinct explicit attempt IDs preserve failure and successful retry decisions", async () => {
+  const rows = duplicateDeliveryRows("failed", "successful");
+  delete rows[1].turnMetrics;
+  rows[2].item.clientMessageId = "policy-retry";
+  rows[2].item.text = "new attempt";
+  const read = (query) => historicalPort(historicalPages(rows)).delivery(query);
+  const failed = await read({ ended: { turnId: "failed", outcome: "failed" } });
+  assert.equal(failed.kind, "settled");
+  assert.equal(failed.outcome, "failed");
+  assert.equal(failed.turnId, "failed");
+  const retry = await read({ deliveryId: "policy-retry" });
+  assert.equal(retry.kind, "settled");
+  assert.equal(retry.outcome, "completed");
+  assert.equal(retry.turnId, "successful");
+});
+
 test("delivery history reports waiting when receipt, active turn, or page evidence is uncertain", async () => {
   const { rows } = historicalFixture();
   const ended = { turnId: "turn-1", outcome: "completed" };

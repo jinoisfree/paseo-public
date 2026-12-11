@@ -259,12 +259,17 @@ function checkHistoricalEntries(
 }
 
 type DeliveryEntry = TimelinePage["entries"][number];
+type DeliveryReceipt = { entry: DeliveryEntry; id: string };
+
+function isExplicitDeliveryReceipt(item: AgentTimelineItem, deliveryId: string): boolean {
+  return item.type === "user_message" &&
+    (item.clientMessageId === deliveryId || item.messageId === deliveryId);
+}
 
 function findDeliveryReceipt(entry: DeliveryEntry, query: DeliveryQuery): string | undefined {
   const item = entry.item;
   if (item.type !== "user_message") return;
-  if (item.clientMessageId === query.deliveryId || item.messageId === query.deliveryId)
-    return query.deliveryId;
+  if (isExplicitDeliveryReceipt(item, query.deliveryId)) return query.deliveryId;
   // Rehydration can replace the original client ID. The hash covers the complete
   // delivered bytes, including the original delivery ID recorded by the engine.
   const receiptId = item.clientMessageId || item.messageId;
@@ -297,6 +302,22 @@ function deliveryOutcome(
   ) return "completed";
 }
 
+function deliveryGroupEnd(
+  entries: DeliveryEntry[],
+  source: number,
+  turnId: string,
+  allowUnboundEnd: boolean,
+): number | undefined {
+  if (entries.slice(0, source).some((entry) => entry.turnId === turnId)) return;
+  let end = source + 1;
+  while (end < entries.length && entries[end].turnId === turnId) end++;
+  // A missing turn ID at the first boundary might be an omitted row in the result,
+  // while discontinuous reuse can make a later turn look like part of the delivery.
+  if ((!allowUnboundEnd && end < entries.length && !entries[end].turnId?.trim()) ||
+      entries.slice(end).some((entry) => entry.turnId === turnId)) return;
+  return end;
+}
+
 function readDeliveryGroup(
   entries: DeliveryEntry[],
   source: number,
@@ -307,18 +328,11 @@ function readDeliveryGroup(
   const turnId = entries[source].turnId;
   if (!turnId?.trim())
     return { kind: "waiting", reason: query.ended ? "turn-ambiguous" : "completion-unproven" };
-  if (entries.slice(0, source).some((entry) => entry.turnId === turnId))
-    return { kind: "waiting", reason: "turn-ambiguous" };
-  let end = source + 1;
-  while (end < entries.length && entries[end].turnId === turnId) end++;
-  // A missing turn ID at the first boundary might be an omitted row in the result,
-  // while discontinuous reuse can make a later turn look like part of the delivery.
   // A failed/canceled hook can identify the outcome without borrowing unbound
   // display text (Paseo's failure display row itself can have no turn ID).
   const unsuccessfulHook = query.ended?.turnId === turnId && query.ended.outcome !== "completed";
-  if ((!unsuccessfulHook && end < entries.length && !entries[end].turnId?.trim()) ||
-      entries.slice(end).some((entry) => entry.turnId === turnId))
-    return { kind: "waiting", reason: "turn-ambiguous" };
+  const end = deliveryGroupEnd(entries, source, turnId, unsuccessfulHook);
+  if (end === undefined) return { kind: "waiting", reason: "turn-ambiguous" };
   if (page.agent.activeTurn?.turnId === turnId)
     return { kind: "waiting", reason: "running" };
   if (query.ended && query.ended.turnId !== turnId)
@@ -338,10 +352,64 @@ function readDeliveryGroup(
   return { kind: "settled", receiptId, turnId, outcome, history };
 }
 
+function deliveryPageCovered(page: HistoricalPage): boolean {
+  if (page.startCursor.seq < page.window.minSeq ||
+      page.hasOlder !== (page.startCursor.seq > page.window.minSeq)) return false;
+  let covered = page.startCursor.seq - 1;
+  for (const { seqStart, seqEnd } of page.entries) {
+    if (seqStart > covered + 1) return false;
+    covered = Math.max(covered, seqEnd);
+  }
+  return covered >= page.endCursor.seq;
+}
+
+function observedDuplicateTurns(
+  entries: DeliveryEntry[],
+  receipts: DeliveryReceipt[],
+  newest: HistoricalPage,
+  hasOlder: boolean,
+  query: DeliveryQuery,
+): readonly [string, string] | undefined {
+  // Projected rows may span several sequence positions within a turn.
+  // A row spanning across a candidate's boundary leaves that turn unproven.
+  const earlierEnds: number[] = [];
+  let latestEnd = -Infinity;
+  for (const { seqEnd } of entries) {
+    earlierEnds.push(latestEnd);
+    latestEnd = Math.max(latestEnd, seqEnd);
+  }
+  const verified = new Map<string, string>();
+  for (const { entry } of receipts) {
+    const { item, turnId } = entry;
+    if (item.type !== "user_message" || !isExplicitDeliveryReceipt(item, query.deliveryId) ||
+        !turnId?.trim() || newest.agent.activeTurn?.turnId === turnId) continue;
+    const source = entries.indexOf(entry);
+    if (source === 0 ? hasOlder : !entries[source - 1]?.turnId?.trim()) continue;
+    if (earlierEnds[source] >= entry.seqStart) continue;
+    const end = deliveryGroupEnd(entries, source, turnId, false);
+    if (end === undefined) continue;
+    const following = entries[end];
+    if (following && earlierEnds[end] >= following.seqStart) continue;
+    const group = entries.slice(source, end);
+    // A different user request in the same turn can own its terminal response.
+    if (group.some(({ item: request }) => request.type === "user_message" &&
+        (!isExplicitDeliveryReceipt(request, query.deliveryId) || request.text !== item.text))) continue;
+    if (query.deliveryHash && createHash("sha256").update(item.text).digest("hex") !== query.deliveryHash)
+      continue;
+    const outcome = deliveryOutcome(group, turnId, query.ended);
+    if (!outcome || (outcome === "completed" && !turnItemsComplete(group))) continue;
+    const previous = verified.get(item.text);
+    if (previous && previous !== turnId) return [previous, turnId];
+    verified.set(item.text, turnId);
+  }
+}
+
 async function readDeliveryTurn(api: OperationalApi, query: DeliveryQuery): Promise<DeliveryRead> {
   const deadline = Date.now() + DELIVERY_HISTORY_BUDGET_MS;
   const entries: DeliveryEntry[] = [];
-  let receipt: { index: number; id: string } | undefined;
+  const receipts: DeliveryReceipt[] = [];
+  const ambiguous = { kind: "waiting", reason: "turn-ambiguous" } as const;
+  let covered = true;
   let newest: HistoricalPage | undefined;
   let before: TimelinePage["startCursor"] = null;
   for (let count = 0; count < HISTORY_PAGES; count++) {
@@ -353,9 +421,9 @@ async function readDeliveryTurn(api: OperationalApi, query: DeliveryQuery): Prom
           : { limit: HISTORY_PAGE },
         ));
     } catch {
-      return { kind: "waiting", reason: "read-failed" };
+      return receipts.length > 1 ? ambiguous : { kind: "waiting", reason: "read-failed" };
     }
-    if (page.error) return { kind: "waiting", reason: "read-failed" };
+    if (page.error) return receipts.length > 1 ? ambiguous : { kind: "waiting", reason: "read-failed" };
     if (
       !newest && !page.reset && !page.staleCursor && !page.gap &&
       page.direction === "tail" && page.projection === "projected" && page.epoch.trim() &&
@@ -370,26 +438,40 @@ async function readDeliveryTurn(api: OperationalApi, query: DeliveryQuery): Prom
       checkHistoricalEntries(page, newest, false);
       historicalCheck(page.entries.length <= HISTORY_PAGE);
     } catch {
-      return { kind: "waiting", reason: "history-incomplete" };
+      return receipts.length > 1 ? ambiguous : { kind: "waiting", reason: "history-incomplete" };
     }
     // Cards are outside any model turn and cannot establish or interrupt its boundary.
     const preceding = page.entries.filter(({ item }) => item.type !== "plugin");
-    if (receipt) receipt.index += preceding.length;
-    for (const [index, entry] of preceding.entries()) {
+    const matches = [];
+    for (const entry of preceding) {
       const id = findDeliveryReceipt(entry, query);
-      if (!id) continue;
-      if (receipt) return { kind: "waiting", reason: "turn-ambiguous" };
-      receipt = { index, id };
+      if (id) matches.push({ entry, id });
     }
     entries.unshift(...preceding);
-    if (receipt && (receipt.index > 0 || !page.hasOlder))
-      return readDeliveryGroup(entries, receipt.index, receipt.id, newest, query);
+    receipts.unshift(...matches);
+    covered &&= deliveryPageCovered(page);
+    const receipt = receipts[0];
+    const source = receipt ? entries.indexOf(receipt.entry) : -1;
+    if (receipts.length > 1) {
+      if (!covered || Date.now() >= deadline) return ambiguous;
+      const duplicateTurns = observedDuplicateTurns(entries, receipts, newest, page.hasOlder, query);
+      if (duplicateTurns && Date.now() < deadline) return { ...ambiguous, duplicateTurns };
+      // An explicit receipt at the page edge could be the start of its turn.
+      // Read its preceding boundary only when it can distinguish two executions.
+      const first = receipt.entry;
+      if (!page.hasOlder || source !== 0 || !first.turnId?.trim() ||
+          !isExplicitDeliveryReceipt(first.item, query.deliveryId) ||
+          !receipts.some(({ entry }) => entry.turnId?.trim() && entry.turnId !== first.turnId &&
+            isExplicitDeliveryReceipt(entry.item, query.deliveryId))) return ambiguous;
+    } else if (receipt && (source > 0 || !page.hasOlder)) {
+      return readDeliveryGroup(entries, source, receipt.id, newest, query);
+    }
     if (!page.hasOlder)
       return { kind: "waiting", reason: "receipt-missing" };
     before = page.startCursor;
-    if (Date.now() >= deadline) return { kind: "waiting", reason: "read-failed" };
+    if (Date.now() >= deadline) return receipts.length > 1 ? ambiguous : { kind: "waiting", reason: "read-failed" };
   }
-  return { kind: "waiting", reason: "history-incomplete" };
+  return receipts.length > 1 ? ambiguous : { kind: "waiting", reason: "history-incomplete" };
 }
 
 /** An explicit source request only: later turns must contain complete text-only replies. */

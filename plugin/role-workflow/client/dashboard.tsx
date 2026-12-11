@@ -44,10 +44,21 @@ const unconfirmedRecovery = new Set([
   "receipt-missing", "turn-ambiguous", "completion-unproven", "history-incomplete", "read-failed", "identity-unverified",
   "manual-turn-unattributed", "later-turn",
 ]);
+const recoveryMetrics = [
+  ["unattended", "방치"],
+  ["duplicate", "중복 실행"],
+  ["manuallyRedelivered", "수동 재전달"],
+] as const;
 
 function recoveryDuration(milliseconds: number) {
   const seconds = Math.max(0, Math.floor(milliseconds / 1000));
   return seconds < 60 ? `${seconds}초` : `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
+}
+
+function recoveryMetric(events: RecoveryDiagnostic[], metric: typeof recoveryMetrics[number][0]) {
+  const measured = events.filter(event => event.observationKnown?.[metric] ?? event[metric]);
+  const count = measured.filter(event => event[metric] && (metric !== "unattended" || !event.closed)).length;
+  return `${measured.length ? `${count}건` : "미측정"} (측정 ${measured.length}건 · 미확인 ${events.length - measured.length}건)`;
 }
 
 function runtimeCopyReason(copy: RuntimeCopyStatus, reason: RuntimeCopyStatus["reasons"][number]) {
@@ -769,9 +780,8 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           <Text style={s.muted}>표시 중인 작업 {visibleWorkflows.length}개 중 기록 범위 {coveredWorkflows}개 · 사건 {recoveryEvents.length}건</Text>
           {recoveryEvents.length === 0 ? <Text style={s.muted}>복구 기록 없음 · 미측정</Text> : (
             <>
-              <Text style={s.text}>방치 {recoveryEvents.filter(event => !event.closed && event.unattended).length}건 · 중복 실행 {recoveryEvents.filter(event => event.duplicate).length}건 · 수동 재전달 {recoveryEvents.filter(event => event.manuallyRedelivered).length}건</Text>
+              {recoveryMetrics.map(([metric, label]) => <Text key={metric} style={s.text}>{label} {recoveryMetric(recoveryEvents, metric)}</Text>)}
               <Text style={s.muted}>귀속 미확인 {recoveryEvents.filter(event => !event.closed && unconfirmedRecovery.has(event.reason)).length}건 · 평균 수신 시간 {averageRecovery ? `${averageRecovery} (${receivedEvents.length}건)` : "미측정"}</Text>
-              <Text style={s.muted}>중복 실행과 수동 재전달은 수신과 출처를 확인한 사건만 집계합니다.</Text>
             </>
           )}
         </View>
