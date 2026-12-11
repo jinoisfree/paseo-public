@@ -379,6 +379,10 @@ function deliveryRecoveryWait(w: { id: string; plan: { id: string } | null; deta
 function inertRecord(w: Workflow) {
   return retiredParallel(w) || deliveryRecoveryWait(w);
 }
+/** The executor's result wait that `deferResultWait` stopped at its limit; only a resume or the result ends it. */
+function resultWaitStopped(check: { reason: string; attempts: number } | null | undefined) {
+  return !!check?.reason.startsWith(RESULT_WAIT) && check.attempts > RESULT_WAIT_DEFERRALS;
+}
 const DELIVERY_RECOVERY_REFUSAL = "전달 복구 확인 필요: 구현 결과 전달 기록을 복구하지 못해 이 작업을 진행하지 않습니다. 기록은 보존됩니다.";
 
 function describeExecutionStart(w: Workflow) {
@@ -629,6 +633,13 @@ const REVIEW =
   "구현 결과를 검토하세요. 규칙 30-verification 3.2–7절에 따라 handoff·impl-report와 실제 변경 파일·시험을 직접 확인하고, 설계 적합성(4.2)을 따로 판정한 뒤 작업 문서 폴더에 verdict.md를 쓰세요. 완료 조건 충족 시 complete, 부분 완료·미완료면 원인을 분류해 구체적 수정 계획과 함께 plan을 반환하세요.";
 const REPAIR = "작업을 다시 하지 말고, 직전 응답의 결과를 그대로 반영한 상태 블록만 출력하세요.";
 const REVIEW_RECEIPT_WAIT = "계획 담당에게 보낸 결과의 전달 확인 대기";
+/** The executor's result has not been read yet; `deferResultWait` counts and limits these checks. */
+const RESULT_WAIT = "구현 결과 확인 대기";
+/**
+ * Deferrals of the executor's unread result: the whole interval ladder (1, 3, 10, 30 and 60 minutes). The check after
+ * the last one stops the flow and stores one more than this count.
+ */
+const RESULT_WAIT_DEFERRALS = 5;
 const REVIEW_IN_PROGRESS = "계획 담당이 구현 결과를 검토하고 있습니다.";
 const INITIAL_REQUEST_READ = { attempts: 5, intervalMs: 300 } as const;
 
@@ -3884,6 +3895,7 @@ export class WorkflowEngine {
     if (!automatic && !w.asker && !w.held && !w.heldApproval && this.recovery.pendingDuplicate(w))
       throw new Error("중복 실행이 확인되어 인계를 보류합니다. 담당 대화에서 두 실행 결과를 확인하세요.");
     await this.checkResume(w, message);
+    const resultStop = !automatic && resultWaitStopped(w.recoveryCheck);
     const notice = await this.prepareResume(w, automatic, message);
     if (w.status !== "active") { await this.save(); return w.status; }
     const recovery = w.quotaPause ?? w.transientPause;
@@ -3898,6 +3910,12 @@ export class WorkflowEngine {
     if (message && !w.planIssue) this.redirect(w, message);
     this.touch(w, notice ? `자동 작업을 재개합니다. ${notice}` : "자동 작업을 재개합니다.");
     await this.save();
+    // A result wait stopped at its limit is read once right away, counting from zero; the instruction is not sent again.
+    const delivery = resultStop ? this.resultDeliveries.get(w.id) : undefined;
+    if (delivery && (delivery.phase === "awaiting" || delivery.continuation)) {
+      await this.readPendingResult(w, delivery);
+      await this.save();
+    }
     if (automatic && recovery?.followUp) await this.planReviewGate.followUpStep(w, true);
     await this.advance(w);
     if (automates(w)) await this.keepMoving(w);
@@ -4314,6 +4332,27 @@ export class WorkflowEngine {
     if (observed.kind === "waiting") this.deferFollowUpReview(w, observed.reason);
     return observed.kind === "retry" || (observed.kind === "none" && !protectedReview);
   }
+  /**
+   * The executor's result is still unread for a reason other than a running turn. A read before the next check time
+   * (a lifecycle event) changes neither the count nor that time. Once five deferrals are spent, the sixth unread check
+   * stops an active flow for the user without sending the instruction again; the pending delivery and its protection
+   * stay. A count stored by an earlier build at or above five is brought to exactly six.
+   */
+  private deferResultWait(w: Workflow, reason: string) {
+    const check = w.recoveryCheck;
+    if (check && check.nextCheckAt > this.now()) return;
+    const detail = `${RESULT_WAIT} (${reason})`;
+    if ((check?.attempts ?? 0) < RESULT_WAIT_DEFERRALS) {
+      this.deferObservation(w, detail);
+      return;
+    }
+    w.recoveryCheck = { ...check!, attempts: RESULT_WAIT_DEFERRALS + 1, lastCheckedAt: this.now(), reason: detail };
+    // A flow the user already stopped keeps its state and gets no notice.
+    if (w.status !== "active") return;
+    w.status = "needs_input";
+    w.asker = null;
+    this.touch(w, `${detail}. 구현 담당 대화의 마지막 응답을 확인한 뒤 재개하세요.`);
+  }
   private deferObservation(w: Workflow, reason: string) {
     const attempts = (w.recoveryCheck?.attempts ?? 0) + 1;
     w.recoveryCheck = { attempts, reason, lastCheckedAt: this.now(), nextCheckAt: this.now() + transientDelay(attempts - 1) };
@@ -4328,7 +4367,7 @@ export class WorkflowEngine {
       await this.advance(w);
       this.tickFailures.delete(w.id);
       if (w.recoveryCheck && w.recoveryCheck.nextCheckAt <= this.now() &&
-          !w.recoveryCheck.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
+          !w.recoveryCheck.reason.startsWith("후속 검토 원본 확인 대기") && !resultWaitStopped(w.recoveryCheck)) w.recoveryCheck = null;
     } catch (error) {
       // A single failed daemon read is retried; a failure that persists stops the flow.
       const failures = (this.tickFailures.get(w.id) ?? 0) + 1;
@@ -4501,13 +4540,13 @@ export class WorkflowEngine {
       if (diagnosed) this.recovery.observe(w, eventKey, "delivery-recovery", "wait", observed.reason,
         { unattended: false, duplicate: duplicate || undefined });
       if (observed.reason === "running") {
-        if (w.recoveryCheck?.reason.startsWith("구현 결과 확인 대기")) {
+        if (w.recoveryCheck?.reason.startsWith(RESULT_WAIT)) {
           w.recoveryCheck = null;
           this.touch(w, "실행 담당이 계획을 실행하고 있습니다.");
         }
       } else {
         if (w.status === "active") w.asker = null;
-        this.deferObservation(w, `구현 결과 확인 대기 (${observed.reason})`);
+        this.deferResultWait(w, observed.reason);
       }
       return;
     }
@@ -4518,6 +4557,11 @@ export class WorkflowEngine {
       outcome === "completed" ? "original-received" : `turn-${outcome}`, {
         closed: true, duplicate: duplicate || undefined, ...(outcome === "completed" ? { receivedAt: this.now() } : {}),
       });
+    // A stop made by the result wait's limit ends with the result it waited for; a pause or another wait stays.
+    if (w.status === "needs_input" && !w.asker && resultWaitStopped(w.recoveryCheck)) {
+      w.status = "active";
+      this.touch(w, "구현 결과를 확인했습니다.");
+    }
     w.recoveryCheck = null;
     pending.stage = "sent";
     if (continuation) delivery.continuation = null;
@@ -5125,7 +5169,7 @@ export class WorkflowEngine {
       } else if (primaryExecute) {
         try { await this.confirmDelivery(pending, member); }
         catch {
-          if (!w.recoveryCheck) this.deferObservation(w, "구현 결과 확인 대기 (receipt-missing)");
+          this.deferResultWait(w, "receipt-missing");
         }
       } else await this.confirmDelivery(pending, member);
       return;
@@ -5215,7 +5259,8 @@ export class WorkflowEngine {
     try { await this.port.send(member.id, delivery, pending.id); }
     catch (error) {
       if (!guarded) throw error;
-      this.deferObservation(w, `${primaryReview ? REVIEW_RECEIPT_WAIT : "구현 결과 확인 대기"} (read-failed)`);
+      if (primaryReview) this.deferObservation(w, `${REVIEW_RECEIPT_WAIT} (read-failed)`);
+      else this.deferResultWait(w, "read-failed");
       await this.save();
       return;
     }
