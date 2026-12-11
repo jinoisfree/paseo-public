@@ -626,6 +626,8 @@ const CONTINUE = "중단된 지점부터 이어서 진행하세요. 이미 끝�
 /** The planner's re-request after the user releases a preserved plan response that can no longer be correlated. */
 const REPLAN = "직전 계획 응답은 전달 연관성을 확인하지 못해 적용하지 않았습니다. 현재 계획을 다시 내 주세요(plan 상태 블록).";
 const PLAN_ISSUE_DROPPED = "보존했던 계획 응답을 버렸습니다. 진행 중인 요청이 끝나면 계획 담당에게 계획을 다시 요청하세요.";
+/** The way out of a kept plan response that the screen shows while the task waits. */
+const PLAN_ISSUE_ESCAPE = "메시지를 붙여 재개하면 보존한 계획 응답을 버리고 계획을 다시 요청합니다.";
 const HELD = " (전달 전인 실행 지시는 보류했습니다. 답변에 따라 계획 담당이 진행하거나 바꿉니다.)";
 
 /** Messages this plugin delivers start with the flow id; anything else is the user's own text. */
@@ -3824,7 +3826,7 @@ export class WorkflowEngine {
     if (!automatic && !w.asker && !w.held && !w.heldApproval && this.recovery.pendingDuplicate(w))
       throw new Error("중복 실행이 확인되어 인계를 보류합니다. 담당 대화에서 두 실행 결과를 확인하세요.");
     await this.checkResume(w, message);
-    const notice = await this.prepareResume(w, automatic);
+    const notice = await this.prepareResume(w, automatic, message);
     if (w.status !== "active") { await this.save(); return w.status; }
     const recovery = w.quotaPause ?? w.transientPause;
     if (automatic && recovery && !recovery.followUp) w.recoveryCheck = null;
@@ -3855,7 +3857,7 @@ export class WorkflowEngine {
     this.queue(w, "execute", subagentReturn(stopped.issue.split("\n")), "execute", true);
   }
   /** Returns a notice the resume must show, when it discarded something the user should know about. */
-  private async prepareResume(w: Workflow, automatic: boolean): Promise<string | null> {
+  private async prepareResume(w: Workflow, automatic: boolean, message = ""): Promise<string | null> {
     if (!automatic) {
       w.recoveryCheck = null;
       this.recovery.stopQuota(w);
@@ -3882,12 +3884,12 @@ export class WorkflowEngine {
           await this.received(w, issue.response, issue.pendingId)) {
         w.inbox = { ...issue.response, answers: true };
         w.planIssue = null;
-      } else if (!automatic && (notice = await this.releasePlanIssue(w, issue)) !== null) {
+      } else if (!automatic && (notice = await this.releasePlanIssue(w, issue, message)) !== null) {
         // Released: the flow continues with what is outstanding or with a fresh plan request.
       } else {
         // The response may still be matched later, so the delivery it answers stays outstanding as well.
         w.status = "needs_input";
-        this.touch(w, issue.reason);
+        this.touch(w, automatic ? issue.reason : `${issue.reason} ${PLAN_ISSUE_ESCAPE}`);
         return null;
       }
     }
@@ -3899,10 +3901,12 @@ export class WorkflowEngine {
    * is that response (or cannot be read), so a later resume may still match it. Otherwise the response is discarded for
    * good. An arrived reply or another outstanding request stands as it is (`queue` would replace it); only when nothing
    * else is outstanding, or the outstanding delivery can no longer be answered, is the planner asked for the plan again.
+   * A user message is the explicit way out of the keep case: the same-id pending is replaced by the re-request, and
+   * `resume` then adds the message to that queued request.
    */
-  private async releasePlanIssue(w: Workflow, issue: NonNullable<Workflow["planIssue"]>): Promise<string | null> {
+  private async releasePlanIssue(w: Workflow, issue: NonNullable<Workflow["planIssue"]>, message: string): Promise<string | null> {
     const samePending = w.pending?.id === issue.pendingId;
-    if (!w.inbox && samePending && !(await this.plannerMovedOn(w, issue))) return null;
+    if (!w.inbox && samePending && !message && !(await this.plannerMovedOn(w, issue))) return null;
     w.planIssue = null;
     this.seen(w, issue.response.key);
     if (w.inbox || (w.pending && !samePending)) return PLAN_ISSUE_DROPPED;

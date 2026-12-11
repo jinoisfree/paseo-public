@@ -280,3 +280,97 @@ test('REQ-01.AC-05-T1: a second plan while the first is preserved replaces the p
   await f.engine.control(f.id, 'resume');
   assert.equal((await f.state()).lastInstruction, '두 번째 계획');
 });
+
+// REQ-69E0-14: in the keep state (④: same-id pending, no inbox, the planner's latest turn is the preserved response) a
+// resume with a message is the explicit way out; without one the task keeps waiting and says how to get out.
+const ESCAPE = '메시지를 붙여 재개하면 보존한 계획 응답을 버리고 계획을 다시 요청합니다';
+const NOTE = '사용자의 추가 지시/답변:';
+/** The keep state: the planner's latest turn is the preserved response, but its page does not prove the delivery. */
+async function keepState(f, phase = 'review') {
+  const issued = await f.issue(phase);
+  f.histories.set('A', { key: issued.key, text: 'older text', failed: null, messageIds: [issued.pending.id] });
+  return issued;
+}
+
+for (const unreadable of [false, true])
+  test(`REQ-14.AC-01-T${unreadable ? 2 : 1}: a message releases the kept plan and replaces the pending with one re-request${unreadable ? ' (history unreadable)' : ''}`, async t => {
+    const f = await fixture(t);
+    const { pending, key } = await keepState(f);
+    const executor = (await f.state()).execute.id;
+    if (unreadable) f.port.history = async () => null;
+    const before = f.sent.length;
+    await f.engine.control(f.id, 'resume', '계획 다시 내줘');
+    const w = await f.state();
+    assert.equal(w.planIssue, null);
+    assert.equal(w.status, 'active');
+    const planner = toPlanner(f, before);
+    assert.equal(planner.length, 1);
+    assert.equal(replan(planner[0]), true);
+    assert.match(planner[0].prompt, /계획 다시 내줘/);
+    assert.notEqual(w.pending.id, pending.id, 'the old pending and the re-request never both remain');
+    assert.equal(w.pending.role, 'plan');
+    assert.equal(planner[0].messageId, w.pending.id);
+    assert.equal(toExecutor(f, before, executor).length, 0);
+    assert.equal(f.sent.slice(before).some(row => row.prompt.includes(NEW)), false);
+    assert.equal(w.processed.includes(key), true, 'the preserved response is marked handled');
+  });
+
+test('REQ-14.AC-02-T1: without a message the kept plan stays, and the detail names the way out', async t => {
+  const f = await fixture(t);
+  const { pending, key } = await keepState(f);
+  const before = f.sent.length;
+  await f.engine.control(f.id, 'resume');
+  const w = await f.state();
+  assert.equal(w.status, 'needs_input');
+  assert.equal(w.pending?.id, pending.id);
+  assert.equal(w.planIssue?.response.key, key);
+  assert.ok(w.detail.includes(ESCAPE), w.detail);
+  assert.equal(f.sent.length, before);
+});
+
+test('REQ-14.AC-03-T1: a matching history with a message keeps the base behaviour (note to the planner, no re-request)', async t => {
+  const f = await fixture(t);
+  const { pending, key, text } = await f.issue();
+  f.histories.set('A', { key, text, failed: null, messageIds: [pending.id] });
+  const before = f.sent.length;
+  await f.engine.control(f.id, 'resume', '범위를 줄여줘');
+  const w = await f.state();
+  const executor = w.execute?.id;
+  assert.equal(f.sent.slice(before).filter(row => row.prompt.includes(NEW)).length, 0);
+  if (executor) assert.equal(toExecutor(f, before, executor).length, 0);
+  const planner = toPlanner(f, before);
+  assert.equal(planner.length, 1);
+  assert.ok(planner[0].prompt.includes(NOTE));
+  assert.ok(planner[0].prompt.includes('범위를 줄여줘'));
+  assert.equal(f.sent.slice(before).filter(replan).length, 0);
+  assert.equal(w.planIssue, null);
+  assert.equal(w.processed.filter(item => item === key).length, 1);
+});
+
+test('REQ-14.AC-04-T1: automatic recovery does not release the kept plan', async t => {
+  const f = await fixture(t);
+  const { pending, key } = await keepState(f, 'plan');
+  await f.engine.configure({ ...await f.engine.settings(), autoResumeTransient: true });
+  await f.rewrite(w => {
+    w.status = 'paused';
+    w.transientPause = { role: 'plan', failure: 'temporary', attempts: 0, checksFailed: 0,
+      lastCheckedAt: 0, nextCheckAt: 0, firstAt: 0, kind: 'turn', prompt: 'CONTINUE', instruction: false, phase: 'plan' };
+  });
+  const before = f.sent.length;
+  await f.engine.tick();
+  const w = await f.state();
+  assert.equal(w.planIssue?.response.key, key);
+  assert.equal(w.pending?.id, pending.id);
+  assert.equal(toPlanner(f, before).filter(replan).length, 0);
+});
+
+test('REQ-14.AC-05-T1: resuming again after the release keeps the one re-request', async t => {
+  const f = await fixture(t);
+  await keepState(f);
+  const before = f.sent.length;
+  await f.engine.control(f.id, 'resume', '계획 다시 내줘');
+  const first = (await f.state()).pending.id;
+  await f.engine.control(f.id, 'resume');
+  assert.equal((await f.state()).pending.id, first);
+  assert.equal(toPlanner(f, before).length, 1);
+});
