@@ -69,6 +69,69 @@ function reviews(f) {
   return f.sent.filter(row => row.id === "A");
 }
 
+for (const source of ["tick", "hook", "deferred failure"]) {
+  test(`a successful review send stays protected until ${source} observes its receipt after restart`, async t => {
+    const { f, executor, deliveryId, observations, later } = await start(t);
+    const send = f.port.send;
+    const history = f.port.history;
+    let failRead = false;
+    f.port.send = async (...args) => {
+      await send(...args);
+      if (args[0] === "A") f.histories.delete("A");
+    };
+    f.port.history = async (...args) => {
+      if (args[0] === "A" && failRead) throw new Error("timeline unavailable");
+      return history(...args);
+    };
+    observations.set(deliveryId, matched(deliveryId));
+    f.agents.get(executor).status = "idle";
+    await f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
+    assert.equal(reviews(f).length, 1);
+    const { messageId, prompt } = reviews(f)[0];
+    const sentWithoutReceipt = (await generation(f)).value;
+    assert.equal(sentWithoutReceipt.phase, "forwarding");
+    assert.equal(sentWithoutReceipt.reviewDeliveryId, messageId);
+    assert.equal(sentWithoutReceipt.workflow.pending.stage, "sending");
+    assert.match(sentWithoutReceipt.workflow.detail, /전달 확인 대기.*receipt-missing/);
+
+    if (source === "deferred failure") await f.engine.deferredFailure("A", "review-failed", "정확한 검토 오류");
+    await f.restart();
+    failRead = true;
+    later();
+    await f.engine.tick();
+    failRead = false;
+    assert.equal((await generation(f)).value.workflow.pending.stage, "sending");
+    assert.equal(reviews(f).length, 1);
+
+    if (source === "tick") {
+      f.histories.set("A", { text: "", key: "", failed: null, messageIds: [messageId] });
+      later();
+      await f.engine.tick();
+    } else if (source === "deferred failure") {
+      f.histories.set("A", { text: "", key: "failed-review-response", failed: "정확한 검토 오류", messageIds: [messageId],
+        turnId: "review-failed", messageTurns: { [messageId]: "review-failed" } });
+      later();
+      await f.engine.tick();
+      assert.equal((await f.live()).status, "paused");
+      assert.match((await f.live()).detail, /정확한 검토 오류/);
+    } else {
+      const readBack = { text: block("input"), key: "review-turn", failed: null, messageIds: ["rehydrated-id"],
+        maintenanceId: "rehydrated-id", request: prompt };
+      f.histories.set("A", { ...readBack, request: `${prompt}\nchanged` });
+      f.agents.get("A").status = "idle";
+      await f.engine.ended("A", readBack.key, readBack.text, null, "", false, readBack.request, false, readBack.messageIds);
+      assert.equal((await generation(f)).value.workflow.pending.stage, "sending");
+      f.histories.set("A", readBack);
+      await f.engine.ended("A", readBack.key, readBack.text, null, "", false, readBack.request, false, readBack.messageIds);
+    }
+    assert.equal(marker.test((await f.state()).detail), false);
+    await f.restart();
+    await f.engine.tick();
+    assert.equal(reviews(f).length, 1);
+    assert.match((await f.live()).lastResult, /원래 결과/);
+  });
+}
+
 test("the exact delivery stays active on each unproven read and forwards the original result once", async t => {
   const { f, executor, deliveryId, observations, insideSend, later } = await start(t);
   f.agents.get(executor).status = "idle";

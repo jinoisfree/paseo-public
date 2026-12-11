@@ -595,6 +595,8 @@ export interface NotificationEvent {
 const REVIEW =
   "구현 결과를 검토하세요. 규칙 30-verification 3.2–7절에 따라 handoff·impl-report와 실제 변경 파일·시험을 직접 확인하고, 설계 적합성(4.2)을 따로 판정한 뒤 작업 문서 폴더에 verdict.md를 쓰세요. 완료 조건 충족 시 complete, 부분 완료·미완료면 원인을 분류해 구체적 수정 계획과 함께 plan을 반환하세요.";
 const REPAIR = "작업을 다시 하지 말고, 직전 응답의 결과를 그대로 반영한 상태 블록만 출력하세요.";
+const REVIEW_RECEIPT_WAIT = "계획 담당에게 보낸 결과의 전달 확인 대기";
+const REVIEW_IN_PROGRESS = "계획 담당이 구현 결과를 검토하고 있습니다.";
 const INITIAL_REQUEST_READ = { attempts: 5, intervalMs: 300 } as const;
 
 const CONTINUE = "중단된 지점부터 이어서 진행하세요. 이미 끝낸 작업은 반복하지 마세요.";
@@ -2209,10 +2211,8 @@ export class WorkflowEngine {
         const pending = w.pending;
         if (!pending || pending.id !== forwarding.reviewDeliveryId || pending.stage === "queued") return;
         if (pending.stage === "sending") {
-          try { await this.confirmDelivery(pending, w.plan); }
-          catch { return; }
-        }
-        await this.releaseResultDelivery(w, forwarding);
+          if (!(await this.confirmDelivery(pending, w.plan, { workflow: w, delivery: forwarding }))) return;
+        } else await this.releaseResultDelivery(w, forwarding);
       }
       if (failed === null && w.plan?.id === agentId && !w.processed.includes(key)) {
         const coordination = this.sideDecision(w, "plan", text)?.coordination;
@@ -4475,6 +4475,14 @@ export class WorkflowEngine {
     if (this.stopped || w.status !== "active" || w.generalTransition || retiredParallel(w)) return;
     const reviewingKey = w.planConflict?.stage === "review" ? w.planConflict.key : undefined;
     try {
+      const forwarding = this.resultDeliveries.get(w.id);
+      const pending = w.pending;
+      if (forwarding?.phase === "forwarding" && pending?.id === forwarding.reviewDeliveryId &&
+          w.plan && w.inbox?.agentId === w.plan.id && w.inbox.failureTurnId !== undefined) {
+        if (pending.stage === "sending") {
+          if (!(await this.confirmDelivery(pending, w.plan, { workflow: w, delivery: forwarding }))) return;
+        } else await this.releaseResultDelivery(w, forwarding);
+      }
       if (w.inbox) await this.consumeInbox(w);
       const delivery = this.resultDeliveries.get(w.id);
       if (delivery) await this.releaseResultDelivery(w, delivery);
@@ -4615,17 +4623,15 @@ export class WorkflowEngine {
     if (pending.role === "reviewer" && snapshot.config?.modeId && snapshot.config.modeId !== member.config.modeId)
       throw new Error("검증 대화의 실제 읽기 전용 모드가 바뀌었습니다.");
     if (pending.stage === "sending") {
-      if (primaryExecute || primaryReview) {
+      if (primaryReview) {
+        await this.confirmDelivery(pending, member, { workflow: w, delivery: resultDelivery });
+      } else if (primaryExecute) {
         try { await this.confirmDelivery(pending, member); }
         catch {
-          const label = primaryReview ? "계획 담당에게 보낸 결과의 전달 확인 대기" : "구현 결과 확인 대기";
-          if (!w.recoveryCheck) this.deferObservation(w, `${label} (receipt-missing)`);
-          return;
+          if (!w.recoveryCheck) this.deferObservation(w, "구현 결과 확인 대기 (receipt-missing)");
         }
-        if (primaryReview) await this.releaseResultDelivery(w, resultDelivery);
-        return;
-      }
-      return this.confirmDelivery(pending, member);
+      } else await this.confirmDelivery(pending, member);
+      return;
     }
     const recovery = w.quotaPause ?? w.transientPause;
     const retryingFailure = !!pending.retry && recovery?.role === pending.role &&
@@ -4698,8 +4704,12 @@ export class WorkflowEngine {
     try { await this.port.send(member.id, delivery, pending.id); }
     catch (error) {
       if (!guarded) throw error;
-      this.deferObservation(w, primaryReview ? "계획 담당에게 보낸 결과의 전달 확인 대기 (read-failed)" : "구현 결과 확인 대기 (read-failed)");
+      this.deferObservation(w, `${primaryReview ? REVIEW_RECEIPT_WAIT : "구현 결과 확인 대기"} (read-failed)`);
       await this.save();
+      return;
+    }
+    if (primaryReview) {
+      await this.confirmDelivery(pending, member, { workflow: w, delivery: resultDelivery });
       return;
     }
     pending.stage = "sent";
@@ -4707,7 +4717,7 @@ export class WorkflowEngine {
     const descriptions = {
       plan: "계획 담당이 계획을 작성하고 있습니다.",
       execute: "실행 담당이 계획을 실행하고 있습니다.",
-      review: "계획 담당이 구현 결과를 검토하고 있습니다.",
+      review: REVIEW_IN_PROGRESS,
     };
     // A note to the planner during the executor's phase is not the executor working.
     const answering = pending.role === "plan" && pending.phase === "execute";
@@ -4721,7 +4731,6 @@ export class WorkflowEngine {
         pending.role === "reviewer" ? `${w.planReview.error ? w.planReview.error + "\n" : ""}계획 검증 중 (${w.planReview.round}/${w.planReview.maxRounds})` : answering ? "계획 담당이 답변을 처리하고 있습니다." : descriptions[pending.phase],
     );
     await this.save();
-    if (primaryReview) await this.releaseResultDelivery(w, resultDelivery);
   }
   /**
    * The user's explicit retry after a failed send. Only a quiet conversation whose history
@@ -4760,15 +4769,36 @@ export class WorkflowEngine {
     return null;
   }
   /** A send that may or may not have arrived is settled from the conversation, never resent. */
-  private async confirmDelivery(pending: Pending, member: Member) {
-    const history = await this.port.history(member.id, pending.id);
-    if (!this.deliveryReceipt(pending, history))
-      throw new Error(
+  private async confirmDelivery(pending: Pending, member: Member, review?: { workflow: Workflow; delivery: ResultDelivery }) {
+    let unconfirmed: "receipt-missing" | "read-failed" | null = null;
+    try {
+      const history = await this.port.history(member.id, pending.id);
+      if (!this.deliveryReceipt(pending, history)) unconfirmed = "receipt-missing";
+    } catch (error) {
+      if (!review) throw error;
+      unconfirmed = "read-failed";
+    }
+    if (unconfirmed) {
+      if (!review) throw new Error(
         "이전 메시지의 전달 여부를 확인할 수 없습니다. 중복 실행을 막기 위해 정지했습니다. 대화에서 전달 내역을 확인하세요.",
       );
+      const w = review.workflow;
+      const reason = `${REVIEW_RECEIPT_WAIT} (${unconfirmed})`;
+      if (w.recoveryCheck?.reason !== reason || w.recoveryCheck.nextCheckAt <= this.now()) {
+        this.deferObservation(w, reason);
+        await this.save();
+      }
+      return false;
+    }
     pending.stage = "sent";
     member.rememberedThrough = pending.rememberedThrough ?? member.rememberedThrough;
+    if (review) {
+      review.workflow.recoveryCheck = null;
+      if (review.workflow.status === "active") this.touch(review.workflow, REVIEW_IN_PROGRESS);
+    }
     await this.save();
+    if (review) await this.releaseResultDelivery(review.workflow, review.delivery);
+    return true;
   }
   /** Whether the conversation can take a message now; throws when it needs the user first. */
   private receptive(snapshot: Snapshot, retryingFailure = false): boolean {

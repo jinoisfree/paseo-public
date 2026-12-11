@@ -1012,7 +1012,8 @@ try {
       for (const [agent, expected] of [[executor, record.prompt], [codexAfter.execute.id, codexInstruction]]) {
         const entries = (await api.agents.ref(agent).timeline.refetch({direction:"tail",limit:200})).entries;
         assert(entries.filter(e => e.item.type === "user_message" &&
-          e.item.text.includes("사용 한도 복구:") && e.item.text.endsWith(expected)).length === 1,
+          e.item.text.includes("사용 한도 복구:") && e.item.text.includes(`\n이번 지시:\n${expected}\n`) &&
+          /\n전달 ID: [^\s]+$/.test(e.item.text)).length === 1,
         "federated recovery was not sent exactly once");
       }
       const generalRecovered = await Promise.all(standalone.map(async ({agent, stopped, provider}) => {
