@@ -4,7 +4,7 @@ import { gitTestEnvironment } from "../plugin/role-workflow/tests/git-test-envir
 // Manual end-to-end check: an isolated Paseo daemon (temporary PASEO_HOME, random port) loads this
 // checkout's role-workflow and talks to a fake Claude model, so no real account or quota is used.
 // The harness shape follows babo-jeonguk/paseo-usage-auto-resume (MIT).
-// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--keep]
+// usage: node e2e/run.mjs [--paseo <cli>] [--parallel-only] [--coordination-only] [--coordination-tools] [--keep]
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -17,6 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 import { createPaseoApi } from "@getpaseo/client";
 import { followUpReview } from "./follow-up.mjs";
+import { withOfficialUpdate } from "./official-update.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const pluginDir = resolve(here, "../plugin/role-workflow");
@@ -95,7 +96,9 @@ writeFileSync(
   join(home, "config.json"),
   JSON.stringify({
     version: 1,
-    daemon: { listen: target, relay: { enabled: false }, mcp: { enabled: false } },
+    daemon: { listen: target, relay: { enabled: false }, mcp: {
+      enabled: argv.includes("--coordination-tools"), injectIntoAgents: argv.includes("--coordination-tools"),
+    } },
     pluginsEnabled: true,
     features: { webUi: { enabled: false }, dictation: { enabled: false }, voiceMode: { enabled: false } },
     agents: {
@@ -108,6 +111,7 @@ writeFileSync(
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
             DISABLE_TELEMETRY: "1",
             DISABLE_AUTOUPDATER: "1",
+            ...(argv.includes("--coordination-tools") ? { ENABLE_TOOL_SEARCH: "false" } : {}),
             DISABLE_ERROR_REPORTING: "1",
           },
         },
@@ -146,10 +150,20 @@ const startDaemon = async (extraPath) => {
 };
 const readyCount = async () =>
   ((await cli("plugin", "logs", "role-workflow")).stdout.match(/Plugin ready/g) ?? []).length;
+const rawState = () => JSON.parse(readFileSync(join(home, "role-workflow", "state.json"), "utf8"));
+const resultGeneration = w => {
+  const marker = /\[result-delivery:v1:([1-9][0-9]*):([a-f0-9]{64})\]$/.exec(w.detail);
+  if (!marker) return null;
+  const bytes = readFileSync(join(home, "role-workflow", "result-delivery", w.id, `${marker[1]}.json`));
+  if (createHash("sha256").update(bytes).digest("hex") !== marker[2]) throw new Error("test read a mismatched delivery generation");
+  return JSON.parse(bytes);
+};
 const state = () => {
-  const db = JSON.parse(readFileSync(join(home, "role-workflow", "state.json"), "utf8"));
-  // Read the contract7 runtime snapshot rather than the legacy rollback projection.
-  db.workflows = db.workflows.map(w => ({...w,...w.planReviewRuntime}));
+  const db = rawState();
+  db.workflows = db.workflows.map(row => {
+    const w = resultGeneration(row)?.workflow ?? row;
+    return { ...w, ...w.planReviewRuntime };
+  });
   return db;
 };
 const agentFile = (id) => {
@@ -194,6 +208,7 @@ async function step(name, fn) {
   if (!followUpOnly && /follow-up review/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|C10 parallel development|the plugin logged/.test(name)) return;
+  if (argv.includes("--coordination-only") && !/plugin installs|COORDINATION:|the plugin logged/.test(name)) return;
   const started = Date.now();
   try {
     await fn();
@@ -461,7 +476,7 @@ try {
         client = null;
         await stop(daemon);
         // Only the stopped temporary daemon's fixture is edited; never the user's state.
-        const db = state();
+        const db = rawState();
         const old = db.workflows.find(w => w.id === flow.id);
         old.repositories = [work];
         old.reservedPlacement = "worktree";
@@ -1090,6 +1105,120 @@ try {
       writeFileSync(join(root, "subagent-parallel-evidence.json"), JSON.stringify({ workflowId: flow.id, subagents: flow.subagents, assigned: assigned.length, returned: returned.length }, null, 2));
       await rpc("workflow.control", { id: flow.id, action: "pause" });
     } finally { writeFileSync(control, JSON.stringify({ mode: "text", text: "2" })); }
+  });
+
+  if (argv.includes("--coordination-deploy")) await step("COORDINATION: official updater installs the checker before the first protected instruction", async () => {
+    const git = await run("/usr/bin/which", ["git"]);
+    assert(git.code === 0, git.stderr);
+    const checker = async operating => {
+      const result = await run("python3", ["-c", "import public_runtime; assert callable(public_runtime.protected_result_delivery); print(public_runtime.__file__)"],
+        { env: { ...env, PYTHONPATH: join(operating, "scripts"), PYTHONDONTWRITEBYTECODE: "1" } });
+      assert(result.code === 0 && result.stdout.trim() === join(operating, "scripts", "public_runtime.py"), "new update checker is not on the installed path");
+      assert(!rawState().workflows.some(w => /\[result-delivery:/.test(w.detail)), "an instruction used protection before the checker was verified");
+    };
+    const evidence = await withOfficialUpdate({
+      root, home, pluginDir, paseo, publicConfig, run, env, cli, detached, waitFor, assert,
+      gitPath: git.stdout.trim(), previous: "d2d597994b0f58059dd89c1974ddfe8d5220d78f", tag: "coordination-deploy",
+      restart: async extraPath => { await client?.close(); client = null; await stop(daemon); await startDaemon(extraPath); },
+      during: ({ operating }) => checker(operating),
+      whileRolledBack: ({ operating }) => {
+        assert(!readFileSync(join(operating, "scripts", "public_runtime.py"), "utf8").includes("def protected_result_delivery"), "the previous updater unexpectedly contained the new checker");
+      },
+      afterUpgrade: ({ operating }) => checker(operating),
+    });
+    writeFileSync(join(root, "coordination-deploy-evidence.json"), JSON.stringify(evidence, null, 2));
+  });
+
+  for (const provider of ["claude", "codex"]) await step(`COORDINATION: ${provider} question, restart, answer, and review receipt`, async () => {
+    const repository = join(root, `coordination-${provider}`);
+    const cloned = await run("git", ["clone", work, repository]);
+    assert(cloned.code === 0, cloned.stderr);
+    const models = (await rpc("workflow.models", { provider })).models;
+    const model = models.find(row => row.isDefault) ?? models[0];
+    assert(model, `no ${provider} model for isolated fixture`);
+    const thinking = model.thinkingOptions.find(row => row.isDefault)?.id ?? model.thinkingOptions[0]?.id ?? "";
+    const branches = ["A", "B"].map(id => ({ id, title: id, files: [id.toLowerCase()], dependsOn: [], difficulty: "보통" }));
+    const status = body => `<paseo-workflow>${JSON.stringify({ summary: body.status, next: "", handoff: "coordination fixture", checks: [], ...body })}</paseo-workflow>`;
+    const question = { itemId: "format", targets: ["A"], payload: { kind: "question", text: "내보내기 형식을 선택하세요", options: [
+      { id: "csv", label: "CSV", impact: "스프레드시트로 읽기" },
+      { id: "json", label: "JSON", impact: "구조화 데이터 유지" },
+    ] } };
+    const original = `원래 구현 결과 확인-${provider}`;
+    const nativeTool = argv.includes("--coordination-tools");
+    const independent = provider === "claude" && !nativeTool;
+    writeFileSync(control, JSON.stringify({ mode: "role", scenario: `coordination-${provider}`, coordinationLog: true, followUpLog: true,
+      ...(nativeTool ? { coordinationSubmit: question } : {}),
+      plan: [workflowBlock("note", ""), status({ status: "plan", next: `coordination-start-${provider}`, branches }), workflowBlock("input", "검토 수신")],
+      execute: [
+        status({ status: "input", coordination: nativeTool ? { kind: "checkpoint" } : { kind: "register", submit: question, continueIndependent: independent } }),
+        ...(independent ? [status({ status: "input", summary: "독립 작업 처리", coordination: { kind: "checkpoint" } })] : []),
+        status({ status: "input", coordination: { kind: "ack", ack: { itemId: question.itemId, deliveryId: "__COORDINATION_DELIVERY__", applied: true } } }),
+        status({ status: "result", summary: original, subagentRuns: branches.map(({id}) => ({ branch: id, provider, model: model.id, effort: thinking, files: [] })) }),
+      ] }));
+    let flow;
+    try {
+      const planner = await runAgent("병렬개발", "claude", repository);
+      await waitFor("coordination task enrolled", async () => state().workflows.find(w => w.plan?.id === planner && w.subagents?.enabled));
+      const planSent = await cli("send", planner, "갈래 계획을 확정해줘.");
+      assert(planSent.code === 0, planSent.stderr);
+      flow = await waitFor("coordination plan held", async () => state().workflows.find(w => w.plan?.id === planner && w.heldApproval));
+      const started = await rpc("workflow.select-executor", { id: flow.id, holdId: flow.heldApproval.id, provider, model: model.id, thinking,
+        review: { enabled: false }, start: true, placement: "worktree" });
+      assert(started.ok, started.detail);
+      const getView = async () => (await rpc("workflow.status", {})).workflows.find(w => w.id === flow.id);
+      const item = await waitFor("authenticated fallback question saved", async () => (await getView())?.coordination.find(row => row.itemId === question.itemId && row.stage === "open"), 60000);
+      const { workflowId, approvalId, instructionId, itemId } = item;
+      if (independent) await waitFor("independent work checkpoint before user choice", async () => {
+        const generation = resultGeneration(rawState().workflows.find(w => w.id === flow.id));
+        return generation?.coordinationBoundary && !generation.continuation && generation.workflow.processed.length >= 3;
+      });
+      const before = await waitFor("exactly one protected user card", async () => {
+        const page = await createPaseoApi(client).agents.ref(planner).timeline.refetch({ direction: "tail", limit: 200 });
+        const cards = page.entries.filter(({item}) => item.type === "plugin" && item.kind === "executor-coordination" && item.data?.itemId === question.itemId);
+        return cards.length ? cards : null;
+      });
+      assert(before.length === 1, "question was posted more than once");
+      const raw = rawState().workflows.find(w => w.id === flow.id);
+      assert(raw.plan?.id === `rollback-guard:${flow.id}:plan` && resultGeneration(raw)?.workflow?.id === flow.id, "question was published before its protected state");
+      const busy = await run("python3", ["-c", "import json,public_runtime; print(json.dumps(public_runtime.busy_workflows(None)))"],
+        { env: { ...env, PYTHONPATH: resolve(here, "../scripts"), PYTHONDONTWRITEBYTECODE: "1" } });
+      assert(busy.code === 0 && JSON.parse(busy.stdout).filter(number => number === flow.number).length === 1, "updater did not block on the real pending question");
+      await client?.close();
+      client = null;
+      await stop(daemon);
+      await startDaemon();
+      await waitFor("coordination plugin ready after restart", async () => (await readyCount()) >= 1);
+      const restored = (await getView()).coordination.find(row => row.itemId === itemId);
+      assert(JSON.stringify(restored) === JSON.stringify(item), "restart changed the open question");
+      const answer = { workflowId, approvalId, instructionId, itemId, replyId: "click-once", value: { optionId: "json" } };
+      const accepted = await rpc("workflow.answer-coordination", answer);
+      assert(accepted.ok, accepted.detail);
+      await rpc("workflow.answer-coordination", answer);
+      const done = await waitFor("the original result after answer application reaches the planner", async () =>
+        state().workflows.find(w => w.id === flow.id && w.lastResult.includes(original) && w.status === "needs_input"), 90000);
+      const after = (await getView()).coordination.find(row => row.itemId === itemId);
+      assert(after?.stage === "applied" && after.answer.replyId === answer.replyId, "answer was not received and applied");
+      const rows = readFileSync(modelLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      const startedRow = rows.find(row => row.role === "execute" && row.request?.includes(`coordination-start-${provider}`));
+      const tools = (startedRow?.coordinationTools ?? startedRow?.tools ?? []).filter(name => /coordination/.test(name));
+      const providerRows = rows.filter(row => row.role === "execute" && (row.api === "responses") === (provider === "codex"));
+      const calls = providerRows.filter(row => row.coordinationCall).map(row => row.coordinationCall);
+      if (nativeTool) {
+        assert(calls.length === 1 && /coordination_submit$/.test(calls[0]), `${provider} did not invoke exactly one registered question tool`);
+        assert(providerRows.some(row => row.toolResult && /"ok":true/.test(JSON.parse(row.toolResult))), `${provider} did not receive the successful tool result`);
+      }
+      const executionPage = await createPaseoApi(client).agents.ref(done.execute.id).timeline.refetch({ direction: "tail", limit: 200 });
+      const answerDeliveries = executionPage.entries.filter(({ item }) => item.type === "user_message" &&
+        [item.clientMessageId, item.messageId].includes(after.deliveryId));
+      assert(answerDeliveries.length === 1, "the recorded user answer did not reach exactly one executor message");
+      console.log(`observation ${JSON.stringify({ provider, tools, calls, deliveryId: after.deliveryId, receiptId: after.receiptId, reviewed: 1 })}`);
+      assert(rows.filter(row => row.role === "plan" && row.last?.includes(original)).length === 1, "planner did not receive the original result exactly once");
+      assert(!resultGeneration(rawState().workflows.find(w => w.id === done.id)), "released coordination still blocks an update");
+      writeFileSync(join(root, `coordination-${provider}-evidence.json`), JSON.stringify({ provider, tools, original, sent: after.deliveryId, receipt: after.receiptId, stage: after.stage, busy: JSON.parse(busy.stdout) }, null, 2));
+    } finally {
+      if (flow) await rpc("workflow.control", { id: flow.id, action: "pause" }).catch(() => {});
+      writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
+    }
   });
 
   await step("the plugin logged no errors", async () => {

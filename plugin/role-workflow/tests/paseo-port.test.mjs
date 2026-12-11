@@ -872,8 +872,139 @@ function historicalPort(pages) {
     calls,
     read: (messageId = "push-request") => port.historicalPush("agent", messageId),
     audit: () => port.pushAuditHistory("agent"),
+    delivery: (query = {}) => port.readDeliveryTurn({ agentId: "agent", deliveryId: "push-request", ...query }),
   };
 }
+
+test("delivery history restores the exact turn from an empty completion hook, past a later failed turn", async () => {
+  const { items, rows } = historicalFixture();
+  rows.push({ item: { type: "error", message: "later error" }, turnId: "turn-2" });
+  const source = rows.findIndex(({ item }) => item.messageId === "push-request");
+  const fixture = historicalPort(historicalPages(rows, [rows.length - source, source]));
+  const ended = { turnId: "turn-1", outcome: "completed" };
+  const result = await fixture.delivery({ ended });
+  assert.deepEqual(result, {
+    kind: "settled", receiptId: "push-request", ...ended,
+    history: readTurn(items, "/repo", items.map(() => ended.turnId)),
+  });
+  assert.equal(fixture.calls.length, 2);
+  assert.equal(result.history.failed, null);
+  assert.equal(result.history.evidence.pushes[0].callId, "actual-push");
+});
+
+test("delivery history requires the target turn's hook or recorded final-response footer", async () => {
+  const { rows } = historicalFixture();
+  const turnFooter = rows.findLast((row) => row.turnId === "turn-1");
+  rows.at(-1).turnMetrics = [{ label: "Model", value: "later model" }];
+  const read = (query) => historicalPort(historicalPages(rows)).delivery(query);
+  assert.deepEqual(await read(), { kind: "waiting", reason: "completion-unproven" });
+  assert.deepEqual(
+    await read({ ended: { turnId: "turn-2", outcome: "completed" } }),
+    { kind: "waiting", reason: "turn-ambiguous" },
+  );
+  turnFooter.turnMetrics = [{ label: "Model", value: "original model" }];
+  const recovered = await read();
+  assert.equal(recovered.kind, "settled");
+  assert.equal(recovered.outcome, "completed");
+  assert.equal(recovered.turnId, "turn-1");
+  assert.match(recovered.history.text, /작업상태: 푸시/);
+  assert.doesNotMatch(recovered.history.text, /받은 설치 파일/);
+  rows.splice(rows.indexOf(turnFooter) + 1, 0, {
+    item: { type: "assistant_message", text: "후속 중간 응답" },
+    turnId: "turn-1",
+  });
+  assert.deepEqual(await read(), { kind: "waiting", reason: "completion-unproven" });
+});
+
+test("delivery history uses the exact transmitted hash for rehydrated IDs", async () => {
+  const prompt = "작업 지시\n전달 ID: original";
+  const deliveryHash = createHash("sha256").update(prompt).digest("hex");
+  const rows = [
+    { item: { type: "user_message", text: prompt, messageId: "restored" }, turnId: "turn-1" },
+    { item: { type: "assistant_message", text: "원래 구현 보고" }, turnId: "turn-1" },
+  ];
+  const ended = { turnId: "turn-1", outcome: "completed" };
+  const read = (query) => historicalPort(historicalPages(rows)).delivery({ deliveryId: "original", ended, ...query });
+  assert.deepEqual(await read(), { kind: "waiting", reason: "receipt-missing" });
+  const recovered = await read({ deliveryHash });
+  assert.equal(recovered.kind, "settled");
+  assert.equal(recovered.receiptId, "restored");
+  rows[0].item.text += "\n";
+  assert.deepEqual(await read({ deliveryHash }), { kind: "waiting", reason: "receipt-missing" });
+});
+
+test("delivery history reports waiting when receipt, active turn, or page evidence is uncertain", async () => {
+  const { rows } = historicalFixture();
+  const ended = { turnId: "turn-1", outcome: "completed" };
+  const pages = () => historicalPages(rows, [1, rows.length - 1]);
+  const cases = [
+    ["receipt-missing", () => {}, { deliveryId: "missing" }],
+    ["running", (p) => { p[0].agent.activeTurn = { turnId: ended.turnId }; }],
+    ["history-incomplete", (p) => { p[1].reset = true; }],
+    ["history-incomplete", (p) => { p[1].gap = true; }],
+    ["history-incomplete", (p) => { p[1].agent.id = "different agent"; }],
+    ["history-incomplete", (p) => { p[1].window.nextSeq++; }],
+    ["read-failed", (p) => { p[1].error = "daemon failed to query"; }],
+    ["read-failed", (p) => { p.pop(); }],
+    ["turn-ambiguous", (p) => { p[1].entries.find(({ item }) => item.messageId === "push-request").turnId = undefined; }],
+    ["turn-ambiguous", (p) => { p[0].entries[0].turnId = ended.turnId; }],
+  ];
+  for (const [reason, transform, query] of cases) {
+    const changed = pages();
+    transform(changed);
+    assert.deepEqual(await historicalPort(changed).delivery({ ended, ...query }), { kind: "waiting", reason });
+  }
+  const long = [...rows, ...Array.from({ length: 25 }, (_, index) => ({
+    item: { type: "assistant_message", text: "later reply" }, turnId: "later-" + index,
+  }))];
+  const limited = historicalPort(historicalPages(long, Array(25).fill(1)));
+  assert.deepEqual(await limited.delivery({ ended }), { kind: "waiting", reason: "history-incomplete" });
+  assert.equal(limited.calls.length, 25);
+});
+
+test("delivery history binds failure and cancellation without borrowing unbound daemon display text", async () => {
+  const rows = [
+    { item: { type: "user_message", text: "work", clientMessageId: "push-request" }, turnId: "turn" },
+    { item: { type: "assistant_message", text: "[System Error] offline" } },
+    { item: { type: "user_message", text: "later", clientMessageId: "other" }, turnId: "later" },
+    { item: { type: "assistant_message", text: "later answer" }, turnId: "later" },
+  ];
+  for (const outcome of ["failed", "canceled"]) {
+    const result = await historicalPort(historicalPages(rows)).delivery({ ended: { turnId: "turn", outcome } });
+    assert.equal(result.kind, "settled");
+    assert.equal(result.outcome, outcome);
+    assert.equal(result.history.text, "");
+    assert.equal(result.history.failed, null);
+  }
+  const uncertain = await historicalPort(historicalPages(rows)).delivery();
+  assert.deepEqual(uncertain, { kind: "waiting", reason: "turn-ambiguous" });
+});
+
+test("unbound rehydrated history cannot block a subsequently identified delivery", async () => {
+  const rows = [
+    { item: { type: "user_message", text: "old request", messageId: "old" } },
+    { item: { type: "assistant_message", text: "old result" }, turnMetrics: [{ label: "Model", value: "model" }] },
+    { item: { type: "user_message", text: "work", clientMessageId: "push-request" }, turnId: "turn" },
+    { item: { type: "assistant_message", text: "new result" }, turnId: "turn", turnMetrics: [{ label: "Model", value: "model" }] },
+  ];
+  const read = (query) => historicalPort(historicalPages(rows)).delivery(query);
+  assert.deepEqual(await read({ deliveryId: "old" }), { kind: "waiting", reason: "completion-unproven" });
+  const recovered = await read();
+  assert.equal(recovered.kind, "settled");
+  assert.equal(recovered.history.text, "new result");
+});
+
+test("coordination remains at its checkpoint when direct steering can replace a turn", async () => {
+  for (const provider of ["codex", "claude"]) {
+    const port = createPort(() => ({
+      agents: { ref: () => ({
+        async refresh() { return { agent: { id: "agent", provider, status: "running", activeTurn: { turnId: "turn" } } }; },
+        async send() { assert.fail("the daemon can replace the active turn after a rejected steer"); },
+      }) },
+    }));
+    assert.equal(await port.steer("agent", "supplement", "delivery"), "unsupported");
+  }
+});
 
 test("historical push selects the named provider turn and preserves its async answer evidence", async () => {
   const sample = historicalFixture();

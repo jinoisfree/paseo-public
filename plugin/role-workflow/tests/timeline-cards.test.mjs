@@ -8,6 +8,7 @@ const cases = [
   ["executor-picker", { workflowId: "w" }, ["workflowId"]],
   ["placement-picker", { workflowId: "w", number: 2, title: "other" }, ["number", "title", "workflowId"]],
   ["general-agent", { choice: { provider: "codex", model: "m", thinking: "high" }, message: "selected", planner: { provider: "claude", model: "p", thinking: "" } }, ["choice", "message", "planner"]],
+  ["executor-coordination", { workflowId: "w", approvalId: "approval", instructionId: "instruction", itemId: "question" }, ["approvalId", "instructionId", "itemId", "workflowId"]],
 ];
 for (const [kind, data, keys] of cases)
 test(`AC-204: ${kind} appends only its strict shared data keys; unknown keys append zero times`, async () => {
@@ -29,7 +30,7 @@ test("AC-204: the actual placement port rejects an oversized blocker before time
   const port = createPort(() => ({ agents: { ref: () => ({ timeline: { append: async item => calls.push(structuredClone(item)) } }) } }));
   await assert.rejects(port.placementPicker("P", "w", { number: 2, title: "other", env: "private" }));
   assert.deepEqual(calls, []);
-  assert.deepEqual(Object.keys(timelineCardSchemas).sort(), ["executor-picker", "general-agent", "mode-picker", "placement-picker"]);
+  assert.deepEqual(Object.keys(timelineCardSchemas).sort(), ["executor-coordination", "executor-picker", "general-agent", "mode-picker", "placement-picker"]);
 });
 
 
@@ -40,10 +41,12 @@ test("AC-204: actual mode, executor, placement and general ports append the same
   await port.executorPicker("P", "w");
   await port.placementPicker("P", "w", { number: 2, title: "other" });
   await port.generalNotice("P", cases[3][1].choice, "selected", "notice", cases[3][1].planner);
-  for (let i = 0; i < cases.length; i++) {
-    assert.equal(calls[i].kind, cases[i][0]);
-    assert.deepEqual(Object.keys(calls[i].data).sort(), cases[i][2]);
-    assert.deepEqual(calls[i].data, cases[i][1]);
+  const expected = cases.filter(([kind]) => kind !== "executor-coordination");
+  assert.equal(calls.length, expected.length);
+  for (let i = 0; i < expected.length; i++) {
+    assert.equal(calls[i].kind, expected[i][0]);
+    assert.deepEqual(Object.keys(calls[i].data).sort(), expected[i][2]);
+    assert.deepEqual(calls[i].data, expected[i][1]);
   }
 });
 

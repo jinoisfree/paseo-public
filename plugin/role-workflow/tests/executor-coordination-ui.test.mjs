@@ -1,0 +1,232 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { chromium } from "playwright";
+
+test("coordination renderer and dashboard read the same question and submit a scoped reply", { timeout: 60_000 }, async t => {
+  const root = fileURLToPath(new URL("../", import.meta.url));
+  const bundle = await build({
+    stdin: {
+      resolveDir: root,
+      loader: "tsx",
+      contents: `
+import React, { useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import contribute from './index.client';
+import { settingsSchema, status, workflowViewSchema } from './shared/contracts';
+
+const key = { workflowId: 'job', approvalId: 'approval-2', instructionId: 'instruction-2', itemId: 'format' };
+const current = {
+  ...key, sourceRole: 'execute', sourceAgentId: 'executor', targets: ['EXPORT'], stage: 'open',
+  answer: null, deliveryId: null, receiptId: null,
+  payload: { kind: 'question', text: '내보내기 형식을 선택하세요.', options: [
+    { id: 'csv', label: 'CSV', impact: '스프레드시트에서 열 수 있습니다.' },
+    { id: 'json', label: 'JSON', impact: '데이터의 중첩 구조가 유지됩니다.' },
+  ] },
+};
+const old = { ...current, approvalId: 'approval-1', instructionId: 'instruction-1', stage: 'cancelled',
+  payload: { ...current.payload, text: '이전 승인 질문' } };
+const supplement = { ...current, itemId: 'keep-order', stage: 'ready', sourceRole: 'plan', sourceAgentId: 'planner',
+  payload: { kind: 'supplement', text: '열 순서를 유지하세요.' }, deliveryId: 'supplement-delivery' };
+const workflow = workflowViewSchema.parse({ id: 'job', number: 50, title: '내보내기', cwd: '/example/repo', mode: 'federated',
+  status: 'active', phase: 'execute', cycles: 0, turns: 0, detail: '독립 작업 진행 중', updatedAt: '2026-12-11',
+  planAgentId: 'planner', executeAgentId: 'executor', planGeneration: 1, executeGeneration: 1,
+  planCompactions: 0, executeCompactions: 0, planUsage: null, executeUsage: null,
+});
+const state = { settings: settingsSchema.parse({}), settingsRevision: 0, federation: { available: true, reason: null },
+  workflows: [workflow, { ...workflow, id: 'other', title: '다른 작업', executeAgentId: 'other-executor' }], error: null,
+  devices: 0, runtimeCopy: { state: 'ok', root: null, branch: null, dirty: 0, ahead: 0, worktrees: 1, reasons: [] },
+};
+const unmatched = [{ ...key, workflowId: 'other' }, { ...key, approvalId: 'other-approval' },
+  { ...key, instructionId: 'other-instruction' }, { ...key, itemId: 'other-item' }];
+window.calls = [];
+window.publication = 'pending';
+window.rpc = {
+  'workflow.status': async () => status.output.parse({ ...state, error: window.readError || null,
+    workflows: [{ ...workflow, coordination: [old, current, supplement],
+      coordinationCardPending: [...unmatched, ...(window.publication ? [key] : [])],
+      coordinationCardFailed: [...unmatched, ...(window.publication === 'failed' ? [key] : [])],
+    }, state.workflows[1]],
+  }),
+  'workflow.answer-coordination': async input => {
+    window.calls.push(structuredClone(input));
+    if (window.replyMode === 'rejected') return { ok: false, detail: '현재 승인 회차를 확인하세요.' };
+    if (window.replyMode === 'uncertain') throw new Error('연결 끊김');
+    if (window.replyMode === 'delayed') await new Promise(resolve => { window.release = resolve; });
+    current.answer = { replyId: input.replyId, value: input.value };
+    current.stage = 'ready';
+    current.deliveryId = 'delivery';
+    return { ok: true, detail: '답변을 기록했습니다.' };
+  },
+};
+window.setStage = stage => { current.stage = stage; };
+window.resetQuestion = () => { current.stage = 'open'; current.answer = null; current.deliveryId = null; };
+
+const theme = { colors: { foreground: '#111', foregroundMuted: '#555', border: '#aaa', surface0: '#fff',
+  surface1: '#eee', surface2: '#ddd', statusDanger: '#b00', statusSuccess: '#070' } };
+const host = { id: 'test', label: 'test' };
+const layout = { compact: window.innerWidth < 600, platform: 'web' };
+const timeline = new Map(), commands = new Map(), screens = new Map();
+const register = (map, id) => item => { map.set(item[id], item); return () => map.delete(item[id]); };
+const noop = () => () => {};
+const rpc = (contract, input) => window.rpc[contract.name](input);
+const openScreen = ({ params }) => window.show({ params });
+contribute({ rpc, openScreen, addTimelineTransformer: noop, addTimelineRenderer: register(timeline, 'kind'),
+  addSlashCommand: noop, addScreen: register(screens, 'id'), addSidebarHeaderItem: noop,
+  addCommandCenterItem: register(commands, 'id'),
+  paseo: { agents: { list: async () => ({ subscription: { subscribe: noop } }) } },
+});
+const renderer = timeline.get('executor-coordination');
+const Card = renderer.Component;
+const Dashboard = screens.get('workflow').Component;
+window.showCurrent = () => window.show({ key });
+window.showOld = () => window.show({ key: { ...key, approvalId: old.approvalId, instructionId: old.instructionId } });
+window.showMissing = () => window.show({ key: { ...key, instructionId: 'missing' } });
+window.openDashboard = () => openScreen({ params: {} });
+window.openExecutor = () => commands.get('executor-coordination').onSelect({ agent: { id: 'executor' }, openScreen });
+function App() {
+  const [surface, setSurface] = useState({ key });
+  window.show = setSurface;
+  return surface.key
+    ? <Card item={{ type: 'plugin', kind: renderer.kind, version: renderer.version, data: renderer.schema.parse(surface.key) }}
+        agentId='planner' theme={theme} host={host} layout={layout} timestamp={new Date()} />
+    : <Dashboard params={surface.params} theme={theme} host={host} layout={layout} />;
+}
+createRoot(document.getElementById('root')).render(<App />);
+`,
+    },
+    bundle: true,
+    write: false,
+    platform: "browser",
+    format: "iife",
+    jsx: "automatic",
+    alias: { "react-native": "react-native-web" },
+    plugins: [{ name: "fake-plugin-sdk", setup(builder) {
+      builder.onResolve({ filter: /^@getpaseo\/plugin(?:\/client(?:\/react-native|\/ui)?)?$/ },
+        ({ path }) => ({ path, namespace: "sdk" }));
+      builder.onLoad({ filter: /.*/, namespace: "sdk" }, ({ path }) => ({
+        resolveDir: root,
+        contents: {
+          "@getpaseo/plugin": "export const defineRpc = contract => contract;",
+          "@getpaseo/plugin/client": "export const useRpc = contract => window.rpc[contract.name];",
+          "@getpaseo/plugin/client/react-native": 'export { ScrollView, TextInput } from "react-native-web";',
+          "@getpaseo/plugin/client/ui": "export const SidebarRow = () => null;",
+        }[path],
+      }));
+    } }],
+  });
+  const server = createServer((request, response) => {
+    const script = request.url === "/bundle.js";
+    response.setHeader("Content-Type", script ? "application/javascript" : "text/html");
+    response.end(script ? bundle.outputFiles[0].text : '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="/bundle.js"></script>');
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
+  page.setDefaultTimeout(10_000);
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(`http://127.0.0.1:${server.address().port}`);
+
+  const stage = page.getByTestId("executor-coordination-stage");
+  const publication = page.getByTestId("executor-coordination-publication");
+  const option = page.getByRole("button", { name: "CSV", exact: true });
+  const sendText = page.getByRole("button", { name: "직접 입력 답변 보내기" });
+  const recorded = page.getByText("기록된 답변 · CSV", { exact: true });
+  const calls = () => page.evaluate(() => window.calls);
+  await page.getByText("사용자 답변 대기", { exact: true }).waitFor();
+  assert.equal(await publication.textContent(), "질문 카드 표시 대기");
+  assert.equal(await stage.count(), 1);
+  assert.ok(await page.getByText("스프레드시트에서 열 수 있습니다.").isVisible());
+  assert.ok(await page.getByText("데이터의 중첩 구조가 유지됩니다.").isVisible());
+
+  const dashboard = page.getByTestId("workflow-job");
+  await page.evaluate(() => { window.publication = "failed"; window.openDashboard(); });
+  await dashboard.getByText("질문 카드 게시 실패 · 재시도 대기", { exact: true }).waitFor();
+  assert.equal(await dashboard.getByTestId("executor-coordination-publication").count(), 1);
+  assert.ok(await dashboard.getByText("사용자 답변 대기", { exact: true }).isVisible());
+  assert.ok(await option.isEnabled());
+  await page.evaluate(() => window.showCurrent());
+  await dashboard.waitFor({ state: "detached" });
+  await publication.waitFor();
+  assert.equal(await publication.textContent(), "질문 카드 게시 실패 · 재시도 대기");
+
+  // Uncertain transport retries keep the exact identity and value. In-flight clicks cannot submit twice.
+  await page.evaluate(() => { window.replyMode = "uncertain"; });
+  await option.click();
+  await page.getByRole("alert").filter({ hasText: "답변 저장을 확인하지 못했습니다" }).waitFor();
+  assert.equal(await stage.textContent(), "사용자 답변 대기");
+  assert.equal(await option.isEnabled(), false);
+  const retry = page.getByRole("button", { name: "같은 답변 다시 보내기" });
+  await page.evaluate(() => { window.replyMode = "delayed"; });
+  await retry.click();
+  await page.getByText("답변 저장 중…").waitFor();
+  assert.equal(await retry.isEnabled(), false);
+  const [first, second] = await calls();
+  assert.deepEqual(first, { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "format", replyId: first.replyId, value: { optionId: "csv" } });
+  assert.ok(first.replyId);
+  assert.deepEqual(second, first);
+  await page.evaluate(() => window.release());
+  await recorded.waitFor();
+  assert.equal((await calls()).length, 2);
+  assert.equal(await option.count(), 0);
+  assert.equal(await stage.textContent(), "전달 대기");
+  assert.equal(await publication.textContent(), "질문 카드 게시 실패 · 재시도 대기");
+  await page.evaluate(() => { window.publication = null; });
+  await publication.waitFor({ state: "detached" });
+
+  // The same timeline record reflects changes made by the host after the reply RPC.
+  for (const [value, label] of [["ready", "전달 대기"], ["sent", "전송됨"], ["received", "담당 수신"], ["applied", "반영됨"]]) {
+    await page.evaluate(value => window.setStage(value), value);
+    await page.getByText(label, { exact: true }).waitFor();
+  }
+  await page.evaluate(() => window.showOld());
+  await page.getByText("이전 승인 질문", { exact: true }).waitFor();
+  assert.equal(await stage.textContent(), "취소됨");
+  assert.equal(await option.count(), 0);
+  await page.evaluate(() => window.showMissing());
+  await page.getByText("이 조율 항목을 찾을 수 없습니다.").waitFor();
+  assert.equal(await stage.count(), 0);
+
+  // Status load errors expose an explicit recovery action without exposing a stale question's controls.
+  await page.evaluate(() => { window.readError = "상태 조회 실패"; window.showCurrent(); });
+  await page.getByText("조율 상태를 불러오지 못했습니다. 상태 조회 실패").waitFor();
+  await page.evaluate(() => { window.readError = null; });
+  await page.getByRole("button", { name: "조율 상태 다시 확인" }).click();
+  await recorded.waitFor();
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.evaluate(() => window.openDashboard());
+  await dashboard.getByText("기록된 답변 · CSV", { exact: true }).waitFor();
+  assert.equal(await dashboard.getByTestId("executor-coordination-card").count(), 3);
+  assert.ok(await dashboard.getByText("계획 담당 보완 지시", { exact: true }).isVisible());
+  assert.ok(await page.getByTestId("workflow-other").isVisible());
+  await page.evaluate(() => window.openExecutor());
+  await page.getByTestId("workflow-other").waitFor({ state: "detached" });
+  assert.ok(await recorded.isVisible());
+
+  // Direct input is validated by the same schema and backend rejections leave the question open.
+  await page.evaluate(() => { window.resetQuestion(); window.showCurrent(); });
+  const input = page.getByRole("textbox", { name: "직접 입력 답변" });
+  await input.fill("   ");
+  await sendText.click();
+  await page.getByText("직접 입력 답변을 1~4,000자로 작성하세요.").waitFor();
+  await input.fill("x".repeat(4001));
+  await sendText.click();
+  assert.equal((await calls()).length, 2);
+  await input.fill("  TSV  ");
+  await page.evaluate(() => { window.replyMode = "rejected"; });
+  await sendText.click();
+  await page.getByText("현재 승인 회차를 확인하세요.").waitFor();
+  assert.equal(await stage.textContent(), "사용자 답변 대기");
+  assert.equal(await input.inputValue(), "  TSV  ");
+  await page.evaluate(() => { window.replyMode = null; });
+  await sendText.click();
+  await page.getByText("기록된 답변 · TSV", { exact: true }).waitFor();
+  assert.deepEqual((await calls()).slice(2).map(call => call.value), [{ text: "TSV" }, { text: "TSV" }]);
+  assert.deepEqual(errors, []);
+});

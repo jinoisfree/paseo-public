@@ -83,6 +83,9 @@ import { ManagedPushes } from "./managed-pushes";
 import { GeneralMode } from "./general-mode";
 import { PushAudit } from "./push-audit";
 import { Archives } from "./archives";
+import { hasResultDeliveryMarker, resultDeliveryMarker, ResultDeliveryJournal, type ResultDelivery, type StagedResultDelivery } from "./result-delivery";
+import { coordinationAckSchema, coordinationAnswerSchema, coordinationSubmitSchema, type CoordinationSubmit, type Event as CoordinationEvent, type Item as CoordinationItem, type Key as CoordinationKey } from "../shared/executor-coordination";
+import { authorizeCoordinationEvent, completeCoordinationEffect, emptyCoordination, hasPendingCoordination, sameCoordinationKey, transitionCoordination, type CoordinationCaller } from "./executor-coordination";
 
 // Older engines strip evidence when saving. The marker blocks HEAD comparison
 // in older engines and distinguishes the lost baseline from a legacy task.
@@ -128,6 +131,8 @@ const inboxSchema = z.object({
   resumed: z.boolean().default(false),
   // The turn replies to the instruction this engine delivered, not to something the user typed.
   answers: z.boolean().default(false),
+  evidence: z.custom<TurnEvidence>().optional(),
+  artifactsCaptured: z.boolean().optional(),
 });
 type Inbox = z.infer<typeof inboxSchema>;
 type Role = "plan" | "execute" | "reviewer";
@@ -509,6 +514,17 @@ export interface History {
   failed: string | null;
   failureCode?: string;
 }
+export type DeliveryQuery = {
+  agentId: string;
+  deliveryId: string;
+  deliveryHash?: string;
+  ended?: { turnId: string; outcome: "completed" | "failed" | "canceled" };
+};
+export type DeliveryRead =
+  | { kind: "settled"; receiptId: string; turnId: string; outcome: "completed" | "failed" | "canceled"; history: History }
+  | { kind: "waiting"; reason: "running" | "receipt-missing" | "turn-ambiguous" | "completion-unproven" | "history-incomplete" | "read-failed" };
+export type ReadDeliveryTurn = (query: DeliveryQuery) => Promise<DeliveryRead>;
+type DeliveryFailure = { message: string; code?: string; observedAt?: number };
 export interface WorkflowPort {
   reviewerModes?(provider: "codex" | "claude", cwd: string): Promise<{ enabled: boolean; modes: string[] }>;
   federationAvailability?(cwd?: string): Promise<{ available: boolean; reason: string | null }>;
@@ -556,6 +572,9 @@ export interface WorkflowPort {
   modePicker?(agentId: string, workflowId: string): Promise<void>;
   placementPicker?(agentId: string, workflowId: string, blocker: { number: number; title: string }, generation?: number): Promise<void>;
   send(id: string, prompt: string, messageId: string): Promise<void>;
+  readDeliveryTurn?: ReadDeliveryTurn;
+  steer?(id: string, prompt: string, messageId: string): Promise<"unsupported" | "submitted" | "uncertain">;
+  showCoordinationCard?(agentId: string, key: CoordinationKey): Promise<void>;
   /** Reads the latest turn. `through` is a message id the search must reach back to. */
   history(id: string, through?: string): Promise<History>;
   /** Resolves only the named response and rejects missing boundaries or later tool activity. */
@@ -691,6 +710,9 @@ function outsideScope(w: Workflow, next: PushTarget[]) {
 
 export class WorkflowEngine {
   readonly store: JsonStore<Database>;
+  private readonly resultJournal: ResultDeliveryJournal;
+  private readonly resultDeliveries = new Map<string, ResultDelivery>();
+  private readonly coordinationHistory = new Map<string, CoordinationItem[]>();
   private federation = { available: true, reason: null as string | null };
   private frozenSettings: unknown = structuredClone(recommendedSettings);
   private policyState: Awaited<ReturnType<OwnerPolicyStore["load"]>> | null = null;
@@ -842,6 +864,7 @@ export class WorkflowEngine {
     bindWorkspaceLifecycle(this.lifecycle, { db: () => this.db(), cleanupReadiness: w => this.worktreeCleanup.verifyForArchive(w) });
     this.managedRunner =
       managedRunner ?? new ManagedPushRunner(path.join(path.dirname(file), "pushes"));
+    this.resultJournal = new ResultDeliveryJournal(path.join(path.dirname(file), "result-delivery"));
     this.store = new JsonStore<Database>(
       file,
       () => ({
@@ -868,6 +891,7 @@ export class WorkflowEngine {
     // A failed load (transient I/O, a bad file being repaired) is retried on the next call.
     this.loading ??= this.store
       .read()
+      .then(db => this.restoreResultDeliveries(db))
       .then(db => this.restoreFollowUps(db))
       .then(migrate)
       .catch((error: unknown) => {
@@ -878,6 +902,55 @@ export class WorkflowEngine {
     this.policyState = await this.policy.load(this.frozenSettings === undefined ? undefined
       : { settings: this.frozenSettings, source: this.store.file });
     db.settings = this.policyState.settings;
+    return db;
+  }
+  private resultDeliverySafeWait(w: Workflow, marker: string): Workflow {
+    return {
+      ...w, status: "needs_input", progress: "active", pending: null, inbox: null, held: null, asker: null,
+      plan: memberSchema.parse({ id: guardId(w.id, "plan"), workspaceId: null, generation: 0,
+        config: { provider: w.plan?.config.provider ?? "codex" }, usage: null }),
+      execute: null, reviewer: null, followUp: null, quotaPause: null, transientPause: null, recoveryCheck: null,
+      placement: null, implementationReserved: false, reservedPlacement: null, heldApproval: null, selectionPlan: "",
+      selectionDraft: null, reviewPlan: null, planIssue: null, planConflict: null,
+      startPin: null, pushReview: null, managedPush: null, managedRetry: null, pushRetry: null, pushAudit: null,
+      pushTargets: [], pushCheck: null, pushUnverified: false, pushApprovalPending: false, pushReceipt: null,
+      worktreeCleanup: null, worktree: null, worktreeHistory: [], writerWait: null, history: [],
+      generalState: generalStateSchema.parse({}), generalTransition: false, generalDelivery: null, transitionTurns: [],
+      detail: `구현 결과 전달 보호 중입니다. 새 버전에서 이어집니다. ${marker}`,
+    };
+  }
+  private async restoreResultDeliveries(db: Database) {
+    for (let i = 0; i < db.workflows.length; i++) {
+      const w = db.workflows[i];
+      if (!hasResultDeliveryMarker(w.detail)) {
+        if (!retiredParallel(w)) {
+          const history = await this.resultJournal.history(w.id);
+          this.coordinationHistory.set(w.id, history.flatMap(record => record.coordination.items));
+        }
+        continue;
+      }
+      try {
+        const { delivery, workflow, staged } = await this.resultJournal.read(w.id, w.detail);
+        const restored = workflowSchema.parse(workflow);
+        const pending = restored.pending;
+        if (restored.id !== w.id || retiredParallel(restored) || !restored.plan || restored.execute?.id !== delivery.agentId ||
+          w.plan?.id !== guardId(w.id, "plan") || w.plan.workspaceId !== null || w.plan.config.provider !== restored.plan.config.provider ||
+          w.execute || w.reviewer || w.pending || w.inbox || w.held || w.status !== "needs_input" ||
+          (delivery.phase === "awaiting" && (pending?.id !== delivery.deliveryId || pending.role !== "execute" || delivery.turnKey || delivery.reviewDeliveryId)) ||
+          (delivery.phase !== "awaiting" && (!delivery.turnKey || !delivery.receiptId || !delivery.turnId || !delivery.outcome || !delivery.resultMessageId ||
+            (restored.inbox?.key !== delivery.turnKey && !restored.processed.includes(delivery.turnKey)))) ||
+          (delivery.phase === "forwarding" && (pending?.id !== delivery.reviewDeliveryId || pending?.role !== "plan")))
+          throw new Error("저장된 작업·담당·전달 연결 불일치");
+        const history = await this.resultJournal.history(w.id);
+        this.coordinationHistory.set(w.id, history.filter(record => record.generation < staged.pointer.generation).flatMap(record => record.coordination.items));
+        this.resultJournal.commit(staged);
+        this.resultDeliveries.set(w.id, delivery);
+        db.workflows[i] = restored;
+      } catch (error) {
+        db.workflows[i] = this.resultDeliverySafeWait(w, w.detail.slice(w.detail.indexOf("[result-delivery:")));
+        db.workflows[i].detail = `전달 복구 확인 필요 (${error instanceof Error ? error.message.slice(0, 120) : "기록 읽기 실패"}). ${w.detail.slice(w.detail.indexOf("[result-delivery:"))}`;
+      }
+    }
     return db;
   }
   private followUpVault() {
@@ -1128,10 +1201,17 @@ export class WorkflowEngine {
     );
     for (const w of pickers) w.pickerPosted = true;
     const authorities: Record<string, FollowUpAuthority> = {};
+    const stagedDeliveries: StagedResultDelivery[] = [];
     const roots = db.workflows.filter(w => !w.parentId);
-    const persisted = { ...db, settings: this.frozenSettings, workflows: roots.map(w => {
+    const persisted = { ...db, settings: this.frozenSettings, workflows: (await Promise.all(roots.map(async w => {
       // A retired parallel task is written back exactly as it was read; its runtime files are never touched.
       if (retiredParallel(w)) return w;
+      const delivery = this.resultDeliveries.get(w.id);
+      if (delivery) {
+        const staged = await this.resultJournal.stage(delivery, delivery.ended ? { id: w.id } : withoutEmptyOptionals(w));
+        stagedDeliveries.push(staged);
+        if (!delivery.ended) return this.resultDeliverySafeWait(w, resultDeliveryMarker(staged.pointer));
+      }
       if (this.followUpRuntime(w)) {
         authorities[w.id] = this.followUpAuthority(w);
         return this.followUpSafeWait(w);
@@ -1145,7 +1225,7 @@ export class WorkflowEngine {
         asker: "plan", quotaPause: null, transientPause: null, selectionPlan: "",
         planReviewRuntime: { status: w.status, pending: w.pending, inbox: w.inbox, held: w.held,
           asker: w.asker, quotaPause: w.quotaPause, transientPause: w.transientPause, selectionPlan: w.selectionPlan } };
-    }) };
+    }))) };
     persisted.workflows = persisted.workflows.map(withoutEmptyOptionals);
     const serialized = JSON.stringify([persisted, authorities]);
     if (serialized !== this.savedDatabase) {
@@ -1155,6 +1235,14 @@ export class WorkflowEngine {
           this.savedAuthorityIds.add(id);
         }
         await this.store.write(persisted as Database);
+        for (const staged of stagedDeliveries) {
+          this.resultJournal.commit(staged);
+          if (!staged.ended) continue;
+          const delivery = this.resultDeliveries.get(staged.workflowId)!;
+          this.resultDeliveries.delete(staged.workflowId);
+          this.coordinationHistory.set(staged.workflowId, [...(this.coordinationHistory.get(staged.workflowId) ?? []), ...delivery.coordination.items]);
+          await this.resultJournal.prune(staged.workflowId).catch(error => console.error("role-workflow: result-delivery cleanup:", error));
+        }
         for (const id of this.savedAuthorityIds) {
           if (!db.workflows.some(w => w.id === id)) {
             await rm(this.authorityStore(id).file, { force: true });
@@ -1842,6 +1930,9 @@ export class WorkflowEngine {
         contract: w.contract,
         selection: this.firstPlan(w) ? w.selectionDraft ?? w.selection : w.selection,
         retired: retiredParallel(w),
+        coordination: this.coordinationItems(w.id),
+        coordinationCardPending: this.coordinationCardKeys(w.id),
+        coordinationCardFailed: this.coordinationCardKeys(w.id, true),
         subagents: w.subagents ? { plan: w.subagents.plan, choices: w.subagents.choices, runs: subagentRuns(w.subagents), issue: w.subagents.issue } : null,
         startWait: this.startWait(w),
         brainstorm: w.brainstorm,
@@ -1876,7 +1967,7 @@ export class WorkflowEngine {
         automatic: automates(w),
         verdict: verdictView(w),
         generalTransition: w.generalTransition,
-        deliveryUnconfirmed: w.pending?.stage === "sending" && w.status !== "active",
+        deliveryUnconfirmed: w.pending?.stage === "sending" && (w.status !== "active" || this.resultDeliveries.has(w.id)),
         quotaWaiting: !!w.quotaPause && (w.status === "paused" || w.status === "error"),
         updatedAt: w.updatedAt,
         progress: w.progress,
@@ -2056,6 +2147,7 @@ export class WorkflowEngine {
       const w = (await this.db()).workflows.find(candidate => memberRole(candidate, agentId) !== null);
       if (!w || w.status !== "active" || w.inbox) return;
       const role = memberRole(w, agentId)!;
+      if (role === "execute" && (this.pendingResultDelivery(w) || this.resultDeliveries.has(w.id))) return;
       if (w.pending) {
         if (w.pending.stage === "queued" || w.pending.role !== role) return;
       } else if (!turnId || !(automates(w) || capabilities(w).standalone) || this.floor(w) !== role ||
@@ -2067,6 +2159,28 @@ export class WorkflowEngine {
       this.touch(w, "실패 이벤트의 전달 내역을 확인하고 있습니다. 확인 전에는 자동 실행하지 않습니다.");
       await this.save();
     });
+  }
+  /** Accepts only identity from the lifecycle event; the port supplies its exact body and evidence. */
+  deliveryEnded(agentId: string, ended?: DeliveryQuery["ended"], failure?: DeliveryFailure) {
+    return this.serial(async () => {
+      if (this.stopped || !this.port.readDeliveryTurn) return false;
+      const w = (await this.db()).workflows.find(row => row.execute?.id === agentId);
+      if (!w || retiredParallel(w)) return false;
+      return this.handleDeliveryEnded(w, ended, failure);
+    });
+  }
+  private async handleDeliveryEnded(w: Workflow, ended?: DeliveryQuery["ended"], failure?: DeliveryFailure) {
+    const delivery = this.resultDeliveries.get(w.id) ?? await this.protectPendingResult(w);
+    if (!delivery) return w.mode === "federated" && w.phase === "review" && !!w.lastResult;
+    if (ended && !delivery.endings.some(observed => observed.turnId === ended.turnId && observed.outcome === ended.outcome)) {
+      delivery.endings = [...delivery.endings, { ...ended, failure }].slice(-8);
+      await this.save();
+    }
+    await this.readPendingResult(w, delivery, ended);
+    await this.save();
+    await this.publishCoordination(w, delivery, "ended");
+    await this.advance(w);
+    return true;
   }
   ended(
     agentId: string,
@@ -2088,6 +2202,29 @@ export class WorkflowEngine {
         (candidate) => memberRole(candidate, agentId) !== null,
       );
       if (!w || retiredParallel(w)) return;
+      // Internal callers without a provider lifecycle identity still require the exact port read.
+      if (this.port.readDeliveryTurn && w.execute?.id === agentId && await this.handleDeliveryEnded(w)) return;
+      const forwarding = this.resultDeliveries.get(w.id);
+      if (forwarding?.phase === "forwarding" && w.plan?.id === agentId) {
+        const pending = w.pending;
+        if (!pending || pending.id !== forwarding.reviewDeliveryId || pending.stage === "queued") return;
+        if (pending.stage === "sending") {
+          try { await this.confirmDelivery(pending, w.plan); }
+          catch { return; }
+        }
+        await this.releaseResultDelivery(w, forwarding);
+      }
+      if (failed === null && w.plan?.id === agentId && !w.processed.includes(key)) {
+        const coordination = this.sideDecision(w, "plan", text)?.coordination;
+        if (coordination?.kind === "register" && coordination.submit.payload.kind !== "question") {
+          const result = this.registerCoordination(w, agentId, coordination.submit);
+          this.seen(w, key);
+          if (!result.ok) this.touch(w, result.detail);
+          await this.save();
+          if (result.ok) this.scheduleCoordination(w);
+          return;
+        }
+      }
       const followUpViolation = evidence?.changed || evidence?.pushes.length ? "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다." : "";
       if (this.planReviewGate.followUpActive(w) &&
           await this.planReviewGate.followUpEnded(w, { agentId, key, text, failed, ...(failureCode ? { failureCode } : {}), failureObservedAt, turnId,
@@ -3636,6 +3773,8 @@ export class WorkflowEngine {
       if (!snapshot || snapshot.archived)
         throw new Error("연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.");
     }
+    if (message && this.resultDeliveries.has(w.id))
+      throw new Error("기존 구현 지시의 결과를 확인하고 있습니다. 미결 선택 질문에는 질문 카드에서 답변하세요.");
     if (message && w.pending?.stage === "sending")
       throw new Error("전달 중인 요청이 있습니다. 답변 없이 재개하여 전달 상태를 먼저 확인하세요.");
     // A parallel task stopped after its last sub-agent return (an earlier build recorded it as the planner's question) resumes plainly.
@@ -3647,6 +3786,7 @@ export class WorkflowEngine {
   }
   /** Clears what a resume must not trip over again. */
   private async clearSettled(w: Workflow) {
+    if (this.resultDeliveries.has(w.id) || this.pendingResultDelivery(w)) return;
     // A failure the user has now seen must not pause the flow a second time.
     const failure = w.inbox?.failed === null ? null : w.inbox;
     if (failure) {
@@ -3684,7 +3824,7 @@ export class WorkflowEngine {
   }
   /** A resume must leave something queued, running or asked, or the flow looks alive and idles. */
   private async keepMoving(w: Workflow) {
-    if (retiredParallel(w) || w.status !== "active" || w.pending || w.inbox || !w.processed.length || this.planReviewGate.followUpActive(w)) return;
+    if (retiredParallel(w) || this.resultDeliveries.has(w.id) || w.status !== "active" || w.pending || w.inbox || !w.processed.length || this.planReviewGate.followUpActive(w)) return;
     if (w.asker) this.keepWaiting(w);
     else this.queue(w, this.floor(w), CONTINUE, w.phase);
     await this.save();
@@ -3848,6 +3988,13 @@ export class WorkflowEngine {
     }
   }
   private async recover(w: Workflow) {
+    const delivery = this.resultDeliveries.get(w.id) ?? await this.protectPendingResult(w);
+    if (delivery) {
+      if (delivery.phase === "awaiting" || delivery.continuation) await this.readPendingResult(w, delivery);
+      await this.publishCoordination(w, delivery, "observe");
+      await this.releaseResultDelivery(w, delivery);
+      return;
+    }
     if (w.inbox || w.pending?.stage !== "sent") return;
     const turn = await this.lastTurn(w, w.pending);
     if (!turn) return;
@@ -3887,6 +4034,342 @@ export class WorkflowEngine {
     } else return;
     await this.save();
   }
+  private pendingResultDelivery(w: Workflow) {
+    return this.port.readDeliveryTurn && w.mode === "federated" && w.plan && w.execute && w.pending?.role === "execute" && w.pending.phase === "execute"
+      ? w.pending : null;
+  }
+  private startResultDelivery(w: Workflow, pending: Pending) {
+    const delivery: ResultDelivery = {
+      format: 1, workflowId: w.id, agentId: w.execute!.id, deliveryId: pending.id, deliveryHash: pending.deliveryHash,
+      resultMessageId: null, receiptId: null, turnId: null, turnKey: null, outcome: null, phase: "awaiting", reviewDeliveryId: null,
+      coordination: emptyCoordination(), coordinationAttempts: {}, failedCards: [], coordinationBoundary: false, continuation: null, endings: [],
+    };
+    this.resultDeliveries.set(w.id, delivery);
+    return delivery;
+  }
+  private async protectPendingResult(w: Workflow) {
+    const pending = this.pendingResultDelivery(w);
+    if (!pending || pending.stage === "queued") return undefined;
+    const delivery = this.startResultDelivery(w, pending);
+    await this.save();
+    return delivery;
+  }
+  private async readPendingResult(w: Workflow, delivery: ResultDelivery, ended?: DeliveryQuery["ended"]) {
+    const pending = w.pending;
+    if (delivery.phase === "forwarding" || pending?.id !== delivery.deliveryId || pending.stage === "queued") return;
+    const continuation = delivery.continuation;
+    if (continuation?.stage === "queued" || (!continuation && (delivery.phase !== "awaiting" || delivery.coordinationBoundary))) return;
+    if (w.inbox && w.inbox.agentId !== delivery.agentId) return;
+    const query = { agentId: delivery.agentId, deliveryId: continuation?.id ?? delivery.deliveryId,
+      deliveryHash: continuation?.hash ?? delivery.deliveryHash };
+    const read = this.port.readDeliveryTurn!;
+    const attempt = async (observation?: DeliveryQuery["ended"]): Promise<DeliveryRead> => {
+      try { return await read({ ...query, ended: observation && { turnId: observation.turnId, outcome: observation.outcome } }); }
+      catch { return { kind: "waiting", reason: "read-failed" }; }
+    };
+    let observed = await attempt(ended ?? delivery.endings.at(-1));
+    // Old lifecycle events may arrive after newer or unrelated turns. Only the port can bind an event to this receipt.
+    if (observed.kind === "waiting" && !ended && (observed.reason === "completion-unproven" || observed.reason === "turn-ambiguous")) {
+      for (const earlier of delivery.endings.slice(0, -1).reverse()) {
+        const candidate = await attempt(earlier);
+        if (candidate.kind === "settled") { observed = candidate; break; }
+      }
+      if (observed.kind === "waiting" && delivery.endings.length) observed = await attempt();
+    }
+    if (observed.kind === "waiting") {
+      if (observed.reason === "running") {
+        if (w.recoveryCheck?.reason.startsWith("구현 결과 확인 대기")) {
+          w.recoveryCheck = null;
+          this.touch(w, "실행 담당이 계획을 실행하고 있습니다.");
+        }
+      } else {
+        if (w.status === "active") w.asker = null;
+        this.deferObservation(w, `구현 결과 확인 대기 (${observed.reason})`);
+      }
+      return;
+    }
+    const { history, outcome } = observed;
+    const failure = delivery.endings.find(event => event.turnId === observed.turnId && event.outcome === outcome)?.failure;
+    if (history.maintenance || !history.key) return;
+    w.recoveryCheck = null;
+    pending.stage = "sent";
+    if (continuation) delivery.continuation = null;
+    if (w.processed.includes(history.key)) return;
+    if (outcome === "completed" && await this.coordinationTurn(w, delivery, history)) return;
+    // The original report was already captured. A coordination-only turn cannot replace its evidence.
+    if (delivery.phase === "captured") { await this.save(); return; }
+    delivery.resultMessageId = query.deliveryId;
+    delivery.receiptId = observed.receiptId;
+    delivery.turnId = observed.turnId;
+    delivery.turnKey = history.key;
+    delivery.outcome = outcome;
+    delivery.phase = "captured";
+    w.inbox = {
+      agentId: delivery.agentId, key: history.key, turnId: observed.turnId, text: history.text,
+      failed: outcome === "completed" ? null : history.failed ?? failure?.message ?? (outcome === "canceled" ? "응답 중단" : "응답 실패"),
+      failureCode: outcome === "failed" ? history.failureCode ?? failure?.code : undefined,
+      failureObservedAt: outcome === "failed" ? failure?.observedAt ?? this.now() : undefined,
+      compacted: history.compacted ?? false, canceled: outcome === "canceled", reviewerViolation: "", resumed: false, answers: true,
+      evidence: history.evidence,
+    };
+    if (hasPendingCoordination(delivery.coordination))
+      this.touch(w, "구현 결과를 보존했습니다. 미결 조정 항목의 수신과 반영을 기다립니다.");
+    await this.save();
+  }
+  private async releaseResultDelivery(w: Workflow, delivery: ResultDelivery) {
+    if (!delivery.turnKey || !w.processed.includes(delivery.turnKey) || w.inbox?.key === delivery.turnKey ||
+      hasPendingCoordination(delivery.coordination) || delivery.continuation) return;
+    if (delivery.phase === "forwarding" && (w.pending?.id !== delivery.reviewDeliveryId || w.pending?.stage !== "sent")) return;
+    // A phase with a planner delivery must be durable in its own right before clearing the rollback guard.
+    await this.save();
+    delivery.ended = true;
+    await this.save();
+  }
+  async coordinationRole(agentId: string): Promise<"plan" | "execute" | null> {
+    const w = (await this.db()).workflows.find(row => memberRole(row, agentId) !== null && row.contract >= 4 && !retiredParallel(row));
+    const role = w && memberRole(w, agentId);
+    return role === "plan" || role === "execute" ? role : null;
+  }
+  private coordinationItems(id: string) {
+    return [...(this.coordinationHistory.get(id) ?? []), ...(this.resultDeliveries.get(id)?.coordination.items ?? [])];
+  }
+  private coordinationCardKeys(id: string, failed = false): CoordinationKey[] {
+    const delivery = this.resultDeliveries.get(id);
+    return delivery?.coordination.outbox.flatMap(({ workflowId, approvalId, instructionId, itemId, kind, id }) =>
+      kind === "show_card" && (!failed || delivery.failedCards.includes(id)) ? [{ workflowId, approvalId, instructionId, itemId }] : []) ?? [];
+  }
+  private coordinationScope(w: Workflow, instructionId: string) {
+    const ownership = w.subagents?.plan;
+    const targets = ownership ? [...ownership.branches.map(branch => branch.id), "main"] : ["main"];
+    return {
+      workflowId: w.id, instructionId, approvalId: w.subagents?.evidence?.approvalId ?? (w.approvedHold ? `hold-${w.approvedHold}` : instructionId),
+      planAgentId: w.plan!.id, executeAgentId: w.execute!.id, targets,
+      repositories: w.repositories.length ? w.repositories : [workFolder(w)],
+      filesByTarget: ownership ? Object.fromEntries([...ownership.branches.map(branch => [branch.id, branch.files]), ["main", ownership.sharedFiles]]) : undefined,
+    };
+  }
+  private canCoordinate(w: Workflow) {
+    return !retiredParallel(w) && w.contract >= 4 && w.mode === "federated" && !!w.plan && !!w.execute &&
+      w.status !== "completed" && this.resultDeliveries.get(w.id)?.phase !== "forwarding";
+  }
+  private coordinationEvent(w: Workflow, delivery: ResultDelivery, caller: CoordinationCaller, event: CoordinationEvent, request?: CoordinationSubmit) {
+    if (!authorizeCoordinationEvent(this.coordinationScope(w, delivery.deliveryId), caller, event, request)) return false;
+    const next = transitionCoordination(delivery.coordination, event);
+    if (next === delivery.coordination) return false;
+    delivery.coordination = next;
+    if (event.kind === "register" || event.kind === "answer") {
+      const item = next.items.find(candidate => sameCoordinationKey(candidate, event));
+      if (item?.deliveryId) delivery.coordinationAttempts[item.deliveryId] = "ready";
+    }
+    return true;
+  }
+  private registerCoordination(w: Workflow, agentId: string, input: CoordinationSubmit) {
+    if (!this.canCoordinate(w)) return { ok: false as const, detail: "현재 구현 지시가 없습니다." };
+    let delivery = this.resultDeliveries.get(w.id);
+    const pending = this.pendingResultDelivery(w);
+    if (!delivery && !pending) return { ok: false as const, detail: "현재 구현 지시가 없습니다." };
+    const scope = this.coordinationScope(w, delivery?.deliveryId ?? pending!.id);
+    const key = { workflowId: w.id, approvalId: scope.approvalId, instructionId: scope.instructionId, itemId: input.itemId };
+    const role = input.payload.kind === "question" ? "execute" : "plan";
+    const item: CoordinationItem = { ...key, sourceRole: role, sourceAgentId: agentId, targets: input.targets, payload: input.payload,
+      stage: role === "execute" ? "open" : "ready", answer: null, deliveryId: null, receiptId: null };
+    const event = { ...key, eventId: `register:${input.itemId}`, kind: "register" as const, item };
+    const caller = { kind: "agent" as const, agentId };
+    if (!authorizeCoordinationEvent(scope, caller, event, input))
+      return { ok: false as const, detail: "현재 담당 역할과 승인된 대상·저장소·파일에 해당하는 요청만 등록할 수 있습니다." };
+    const existing = this.coordinationItems(w.id).find(current => sameCoordinationKey(current, item));
+    if (existing) {
+      const same = existing.sourceAgentId === agentId && JSON.stringify([existing.targets, existing.payload]) === JSON.stringify([item.targets, item.payload]);
+      return same ? { ok: true as const, itemId: item.itemId, detail: "등록된 항목입니다." }
+        : { ok: false as const, detail: "이 항목 ID는 이미 다른 요청에 사용됐습니다." };
+    }
+    delivery ??= this.startResultDelivery(w, pending!);
+    if (!this.coordinationEvent(w, delivery, caller, event, input)) return { ok: false as const, detail: "항목을 등록하지 못했습니다." };
+    return { ok: true as const, itemId: item.itemId, detail: "항목을 등록했습니다." };
+  }
+  private scheduleCoordination(w: Workflow) {
+    void this.serial(async () => {
+      const delivery = this.resultDeliveries.get(w.id);
+      if (this.stopped || !delivery) return;
+      await this.publishCoordination(w, delivery, "event");
+      await this.advance(w);
+    }).catch(error => console.error("role-workflow: coordination delivery:", error));
+  }
+  coordinationSubmit(agentId: string, input: unknown) {
+    return this.serial(async () => {
+      const parsed = coordinationSubmitSchema.safeParse(input);
+      const w = (await this.db()).workflows.find(row => memberRole(row, agentId) !== null);
+      if (!w || !parsed.success) return { ok: false, detail: "질문 또는 보완 항목의 담당과 입력을 확인하세요." };
+      const result = this.registerCoordination(w, agentId, parsed.data);
+      if (result.ok) { await this.save(); this.scheduleCoordination(w); }
+      return result;
+    });
+  }
+  coordinationCheckpoint(agentId: string) {
+    return this.serial(async () => {
+      const w = (await this.db()).workflows.find(row => row.execute?.id === agentId);
+      if (!w || !this.canCoordinate(w)) return { ok: false, detail: "현재 구현 담당만 작업 경계에서 확인할 수 있습니다.", items: [] };
+      const items = this.resultDeliveries.get(w.id)?.coordination.items ?? [];
+      return { ok: true, items: items.filter(item => item.stage !== "open" && item.stage !== "applied" && item.stage !== "cancelled") };
+    });
+  }
+  private acknowledgeCoordination(w: Workflow, delivery: ResultDelivery, agentId: string, input: z.output<typeof coordinationAckSchema>) {
+    const item = delivery.coordination.items.find(row => row.itemId === input.itemId && row.deliveryId === input.deliveryId);
+    if (!item) return false;
+    const kind = input.applied ? "applied" : "received";
+    if (item.stage === "applied" || (!input.applied && item.stage === "received")) return true;
+    const { workflowId, approvalId, instructionId, itemId } = item;
+    const key = { workflowId, approvalId, instructionId, itemId };
+    if (!this.coordinationEvent(w, delivery, { kind: "agent", agentId }, { ...key, kind,
+      eventId: `${kind}:${input.deliveryId}`, deliveryId: input.deliveryId, receiptId: input.deliveryId })) return false;
+    delete delivery.coordinationAttempts[input.deliveryId];
+    return true;
+  }
+  coordinationAck(agentId: string, input: unknown) {
+    return this.serial(async () => {
+      const parsed = coordinationAckSchema.safeParse(input);
+      const w = (await this.db()).workflows.find(row => row.execute?.id === agentId);
+      const delivery = w && this.resultDeliveries.get(w.id);
+      if (!w || !delivery || !parsed.success || !this.canCoordinate(w) || !this.acknowledgeCoordination(w, delivery, agentId, parsed.data))
+        return { ok: false, detail: "현재 구현 지시의 실제 전달 ID와 수신·반영 순서를 확인하세요." };
+      await this.save(); this.scheduleCoordination(w);
+      return { ok: true, detail: parsed.data.applied ? "반영을 기록했습니다." : "수신을 기록했습니다." };
+    });
+  }
+  coordinationAnswer(workflowId: string, input: unknown) {
+    return this.serial(async () => {
+      const parsed = coordinationAnswerSchema.safeParse(input);
+      const w = (await this.db()).workflows.find(row => row.id === workflowId);
+      const delivery = w && this.resultDeliveries.get(w.id);
+      if (!w || !delivery || !parsed.success || !this.canCoordinate(w)) return { ok: false, detail: "현재 지시에서 답할 수 있는 질문이 없습니다." };
+      const { approvalId, instructionId, itemId, replyId, value } = parsed.data;
+      const key = { workflowId, approvalId, instructionId, itemId };
+      const previous = this.coordinationItems(w.id).find(item => item.answer?.replyId === replyId);
+      if (previous) {
+        const same = sameCoordinationKey(previous, key) && JSON.stringify(previous.answer?.value) === JSON.stringify(value);
+        return { ok: same, detail: same ? "이미 같은 답변을 기록했습니다." : "이미 사용한 회신 ID입니다." };
+      }
+      if (!this.coordinationEvent(w, delivery, { kind: "user" }, { ...key, eventId: `answer:${replyId}`, kind: "answer", answer: { replyId, value } }))
+        return { ok: false, detail: "현재 승인 회차·질문과 선택지를 확인하세요." };
+      await this.save(); this.scheduleCoordination(w);
+      return { ok: true, detail: "답변을 기록했습니다." };
+    });
+  }
+  private async coordinationTurn(w: Workflow, delivery: ResultDelivery, history: History) {
+    if (!this.canCoordinate(w)) return false;
+    let decision: Decision;
+    try { decision = parseDecision(history.text); } catch { return false; }
+    const event = decision.coordination;
+    const choiceAsked = /(?:선택|결정)(?:해\s*주|해\s*달|이\s*필요|을\s*부탁)|어느[^\n]*[?？]|골라\s*(?:주|달)|\b(?:please choose|please decide|which option)\b/i.test(`${decision.next}\n${decision.summary}`);
+    const coordinationPending = hasPendingCoordination(delivery.coordination);
+    if (!event && (decision.status !== "input" || (!choiceAsked && !coordinationPending) || pushPending(history.text))) return false;
+    const resultTurn = decision.status === "result";
+    if (!resultTurn) {
+      this.seen(w, history.key);
+      if (delivery.phase === "awaiting" && w.inbox?.agentId === delivery.agentId) w.inbox = null;
+    }
+    const alreadyAtBoundary = delivery.coordinationBoundary;
+    delivery.coordinationBoundary = true;
+    if (event?.kind === "register") {
+      const result = this.registerCoordination(w, delivery.agentId, event.submit);
+      this.touch(w, result.ok ? "구현 담당 질문을 등록했습니다. 답에 의존하지 않는 작업은 계속할 수 있습니다." : result.detail);
+      if (!resultTurn && (event.continueIndependent || !result.ok) && !alreadyAtBoundary)
+        this.queueCoordinationContinuation(delivery, history.key, result.ok ? "답에 의존하지 않는 작업을 계속하세요." : result.detail);
+    } else if (event?.kind === "ack") {
+      const received = this.acknowledgeCoordination(w, delivery, delivery.agentId, { ...event.ack, applied: false });
+      const applied = received && (!event.ack.applied || this.acknowledgeCoordination(w, delivery, delivery.agentId, event.ack));
+      if (!resultTurn && delivery.phase !== "captured") this.queueCoordinationContinuation(delivery, history.key,
+        applied ? "현재 지시의 나머지 작업을 마치면 구현 결과를 제출하세요." : "현재 지시의 조정 항목과 실제 전달 ID를 다시 확인하세요.");
+    } else if (!event && !alreadyAtBoundary && !coordinationPending) {
+      this.queueCoordinationContinuation(delivery, history.key,
+        "사용자 결정이 필요하면 조정 질문의 대상 작업, 질문, 선택지별 ID·표시 이름·영향을 구조화해서 등록하세요.");
+    } else {
+      this.touch(w, "구현 담당이 작업 경계에서 미결 항목을 기다리고 있습니다.");
+    }
+    if (!resultTurn) await this.save();
+    return !resultTurn;
+  }
+  private queueCoordinationContinuation(delivery: ResultDelivery, key: string, instruction: string) {
+    const id = `coordination-${createHash("sha256").update(JSON.stringify([delivery.deliveryId, key])).digest("hex")}`;
+    const prompt = `${instruction}\n기존 승인 범위를 지키고 끝낸 작업을 반복하지 마세요.\n전달 ID: ${id}`;
+    delivery.continuation = { id, prompt, hash: createHash("sha256").update(prompt).digest("hex"), stage: "queued" };
+  }
+  private async publishCoordination(w: Workflow, delivery: ResultDelivery, origin: "event" | "ended" | "observe") {
+    for (const effect of delivery.coordination.outbox) {
+      if (effect.kind !== "show_card" || !this.port.showCoordinationCard || !w.plan) continue;
+      const { workflowId, approvalId, instructionId, itemId } = effect;
+      try { await this.port.showCoordinationCard(w.plan.id, { workflowId, approvalId, instructionId, itemId }); }
+      catch {
+        if (!delivery.failedCards.includes(effect.id)) {
+          delivery.failedCards.push(effect.id);
+          await this.save();
+        }
+        continue;
+      }
+      delivery.failedCards = delivery.failedCards.filter(id => id !== effect.id);
+      delivery.coordination = completeCoordinationEffect(delivery.coordination, effect.id);
+      await this.save();
+    }
+    const continuation = delivery.continuation;
+    if (w.status !== "active" || w.pending?.stage !== "sent") return;
+    const ready = delivery.coordination.items.find(item => item.stage === "ready" && item.deliveryId &&
+      delivery.coordinationAttempts[item.deliveryId] !== "sent");
+    if (!ready && continuation?.stage !== "queued") return;
+    const snapshot = await this.port.inspect(delivery.agentId).catch(() => null);
+    if (!snapshot || snapshot.archived || snapshot.permission) return;
+    const idle = this.quiet(snapshot) && snapshot.status !== "error";
+    if (continuation?.stage === "queued" && idle) {
+      continuation.stage = "sending";
+      await this.save();
+      try { await this.port.send(delivery.agentId, continuation.prompt, continuation.id); }
+      catch { this.touch(w, "구현 담당 계속 요청의 전달 확인을 기다립니다."); await this.save(); return; }
+      continuation.stage = "sent";
+      await this.save();
+      return;
+    }
+    if (!ready || continuation) return;
+    const id = ready.deliveryId!;
+    const { workflowId, approvalId, instructionId, itemId } = ready;
+    let submitted = false;
+    if (delivery.coordinationAttempts[id] === "sending") {
+      const history = await this.port.history(delivery.agentId, id).catch(() => null);
+      submitted = !!history && !!this.deliveryReceipt({ id }, history);
+      if (!submitted) return;
+    } else {
+      const wake = idle && (delivery.coordinationBoundary || delivery.phase === "captured");
+      const attempt = delivery.coordinationAttempts[id];
+      if (origin === "observe" && (!wake || attempt !== "ready" && attempt !== "unsupported")) return;
+      if (idle && !wake || !idle && (!this.port.steer || delivery.coordinationAttempts[id] === "unsupported")) return;
+      const answer = ready.answer?.value;
+      const option = answer && "optionId" in answer && ready.payload.kind === "question"
+        ? ready.payload.options.find(choice => choice.id === answer.optionId) : undefined;
+      const answerText = answer ? ("text" in answer ? answer.text : option?.label ?? answer.optionId) : "";
+      const prompt = `승인 범위 안의 조정 항목을 확인하세요. 현재 승인·파일·권한·푸시 범위는 그대로 적용합니다.\n대상 작업: ${ready.targets.join(", ")}\n조정 항목 ID: ${itemId}\n${ready.payload.text}` +
+        (answerText ? `\n사용자 답변: ${answerText}` : "") +
+        `\ncoordination_ack로 수신을 기록하고, 실제 반영 후 applied=true를 기록하세요.\n전달 ID: ${id}`;
+      delivery.coordinationAttempts[id] = "sending";
+      if (wake) delivery.continuation = { id, prompt, hash: createHash("sha256").update(prompt).digest("hex"), stage: "sending" };
+      await this.save();
+      try {
+        if (wake) { await this.port.send(delivery.agentId, prompt, id); submitted = true; }
+        else {
+          const result = await this.port.steer!(delivery.agentId, prompt, id);
+          if (result === "unsupported") {
+            delivery.coordinationAttempts[id] = "unsupported";
+            await this.save();
+            return;
+          }
+          submitted = result === "submitted";
+        }
+      } catch { /* A stored attempt can only be resolved with receipt evidence or an explicit acknowledgment. */ }
+      if (!submitted) { this.touch(w, "조정 항목 전달 확인을 기다립니다."); await this.save(); return; }
+    }
+    if (delivery.continuation?.id === id) delivery.continuation.stage = "sent";
+    delivery.coordinationAttempts[id] = "sent";
+    this.coordinationEvent(w, delivery, { kind: "host" }, { workflowId, approvalId, instructionId, itemId,
+      kind: "sent", eventId: `sent:${id}`, deliveryId: id, receiptId: id });
+    await this.save();
+  }
   /** The addressee's latest turn, once it is idle and the instruction is known to have arrived. */
   private async lastTurn(w: Workflow, pending: Pending) {
     const member = w[pending.role];
@@ -3921,6 +4404,7 @@ export class WorkflowEngine {
    * it produced was already seen. Flows stored by earlier versions can be left this way.
    */
   private async over(w: Workflow): Promise<boolean> {
+    if (this.resultDeliveries.has(w.id) || this.pendingResultDelivery(w)) return false;
     if (w.pending?.stage !== "sent" || w.inbox?.answers) return false;
     try {
       const turn = await this.lastTurn(w, w.pending);
@@ -3992,6 +4476,8 @@ export class WorkflowEngine {
     const reviewingKey = w.planConflict?.stage === "review" ? w.planConflict.key : undefined;
     try {
       if (w.inbox) await this.consumeInbox(w);
+      const delivery = this.resultDeliveries.get(w.id);
+      if (delivery) await this.releaseResultDelivery(w, delivery);
       if (w.status !== "active") {
         await this.save();
         return;
@@ -4113,6 +4599,9 @@ export class WorkflowEngine {
     if ([w.plan, w.execute, w.reviewer].some(m => m?.compaction)) return;
     const pending = (channel ? channel.pending : w.pending) as Pending | null;
     if (!pending || pending.stage === "sent" || w.status !== "active") return;
+    const primaryExecute = !channel && this.pendingResultDelivery(w) === pending;
+    const resultDelivery = !channel && this.resultDeliveries.get(w.id);
+    const primaryReview = !!resultDelivery && resultDelivery.phase === "forwarding" && resultDelivery.reviewDeliveryId === pending.id;
     if (pending.role === "reviewer" && !channel) {
       if (w.planReview.stage === "done" || !w.reviewSelection.enabled) return;
       const mode = await this.planReviewGate.validate(w, w.reviewSelection);
@@ -4125,7 +4614,19 @@ export class WorkflowEngine {
     if (!snapshot || snapshot.archived) throw new Error("다음 담당 대화를 사용할 수 없습니다.");
     if (pending.role === "reviewer" && snapshot.config?.modeId && snapshot.config.modeId !== member.config.modeId)
       throw new Error("검증 대화의 실제 읽기 전용 모드가 바뀌었습니다.");
-    if (pending.stage === "sending") return this.confirmDelivery(pending, member);
+    if (pending.stage === "sending") {
+      if (primaryExecute || primaryReview) {
+        try { await this.confirmDelivery(pending, member); }
+        catch {
+          const label = primaryReview ? "계획 담당에게 보낸 결과의 전달 확인 대기" : "구현 결과 확인 대기";
+          if (!w.recoveryCheck) this.deferObservation(w, `${label} (receipt-missing)`);
+          return;
+        }
+        if (primaryReview) await this.releaseResultDelivery(w, resultDelivery);
+        return;
+      }
+      return this.confirmDelivery(pending, member);
+    }
     const recovery = w.quotaPause ?? w.transientPause;
     const retryingFailure = !!pending.retry && recovery?.role === pending.role &&
       recovery.sourcePendingId === (pending.sourcePendingId ?? null);
@@ -4177,18 +4678,30 @@ export class WorkflowEngine {
     const parallelEvidence = pending.role === "execute" ? w.subagents?.evidence : undefined;
     if (parallelEvidence && parallelEvidence.baseline === undefined)
       parallelEvidence.baseline = await this.probe?.captureSubagentBaseline?.(workFolder(w)).catch(() => null) ?? null;
-    const tracked = !!channel;
+    const guarded = primaryExecute || primaryReview;
+    const tracked = !!channel || guarded;
     if (!tracked) await this.save();
     const continuation = "현재 대화의 상태와 이미 끝낸 작업을 확인하고 사용 한도에 막힌 지점부터 이어가세요. 완료한 명령·변경·푸시를 반복하지 말고, 새 질문이나 승인이 필요하면 기다리세요.";
     const prompt = standalone ? continuation : (await this.context(w, member)) +
       (quotaRetry ? "\n사용 한도 복구: " + continuation : "") + "\n이번 지시:\n" + pending.prompt +
-      (pending.role === "execute" && w.subagents?.plan ? "\n\n" + subagentAssignment(w.subagents.plan, w.subagents.choices, this.executorProvider(w)) : "");
+      (pending.role === "execute" && w.subagents?.plan ? "\n\n" + subagentAssignment(w.subagents.plan, w.subagents.choices, this.executorProvider(w)) : "") +
+      (primaryExecute && w.contract >= 4 ? `\n조정 대상 작업 ID: ${this.coordinationScope(w, pending.id).targets.join(", ")}. 사용자 제품 결정은 coordination_submit으로 질문을 등록하고, 독립 작업을 계속하세요. 작업 경계에서 coordination_checkpoint를 확인하고 실제 수신과 반영을 coordination_ack로 각각 기록하세요.` : "");
     const delivery = tracked ? prompt + "\n전달 ID: " + pending.id : prompt;
     if (tracked) {
       pending.deliveryHash = createHash("sha256").update(delivery).digest("hex");
+      if (primaryExecute) {
+        const protection = resultDelivery || this.startResultDelivery(w, pending);
+        protection.deliveryHash = pending.deliveryHash;
+      }
       await this.save();
     }
-    await this.port.send(member.id, delivery, pending.id);
+    try { await this.port.send(member.id, delivery, pending.id); }
+    catch (error) {
+      if (!guarded) throw error;
+      this.deferObservation(w, primaryReview ? "계획 담당에게 보낸 결과의 전달 확인 대기 (read-failed)" : "구현 결과 확인 대기 (read-failed)");
+      await this.save();
+      return;
+    }
     pending.stage = "sent";
     member.rememberedThrough = pending.rememberedThrough;
     const descriptions = {
@@ -4208,6 +4721,7 @@ export class WorkflowEngine {
         pending.role === "reviewer" ? `${w.planReview.error ? w.planReview.error + "\n" : ""}계획 검증 중 (${w.planReview.round}/${w.planReview.maxRounds})` : answering ? "계획 담당이 답변을 처리하고 있습니다." : descriptions[pending.phase],
     );
     await this.save();
+    if (primaryReview) await this.releaseResultDelivery(w, resultDelivery);
   }
   /**
    * The user's explicit retry after a failed send. Only a quiet conversation whose history
@@ -4215,6 +4729,8 @@ export class WorkflowEngine {
    */
   private async resend(w: Workflow) {
     const pending = w.pending;
+    if (this.resultDeliveries.has(w.id) || this.pendingResultDelivery(w))
+      throw new Error("보호 중인 전달은 수신 이력을 확인할 때까지 다시 보내지 않습니다.");
     if (!pending || pending.stage !== "sending" || w.status === "active")
       throw new Error("다시 보낼 미확인 전달이 없습니다.");
     const member = w[pending.role];
@@ -4518,6 +5034,18 @@ export class WorkflowEngine {
     const inbox = w.inbox!;
     const role = memberRole(w, inbox.agentId);
     if (!role) { w.inbox = null; return; }
+    if (role === "execute" && this.port.readDeliveryTurn) {
+      const delivery = this.resultDeliveries.get(w.id);
+      if (delivery?.phase === "captured" && delivery.turnKey === inbox.key) {
+        if (hasPendingCoordination(delivery.coordination) || delivery.continuation) return;
+        if (inbox.evidence !== undefined || inbox.failed === null && !inbox.artifactsCaptured) {
+          const evidence = inbox.evidence;
+          inbox.evidence = undefined;
+          inbox.artifactsCaptured = true;
+          await this.recordTurnEvidence(w, inbox.text, inbox.failed, evidence, inbox.agentId, inbox.key);
+        }
+      } else if (this.pendingResultDelivery(w)) return;
+    }
     if (inbox.failureTurnId !== undefined) {
       const pending = w.pending;
       const history = await this.port.history(inbox.agentId, pending?.id);
@@ -4716,6 +5244,10 @@ export class WorkflowEngine {
     const queued = pending.stage === "queued";
     // Repeating the plan that is already out is not a new plan.
     const revised = d.status === "plan" && !this.sameInstruction(w, d);
+    if (this.resultDeliveries.has(w.id) && (d.status === "complete" || queued && (revised || d.status === "input"))) {
+      this.touch(w, "현재 구현 지시의 결과와 미결 항목을 먼저 처리해야 합니다.");
+      return false;
+    }
     if (d.status === "complete") {
       w.pending = null;
       await this.complete(w, d, "plan");
@@ -5002,6 +5534,11 @@ export class WorkflowEngine {
       parallel = `\n\n병렬개발 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
     }
     this.queue(w, "plan", instruction + parallel + (await this.evidence(w)) + conflict, "review");
+    const delivery = this.resultDeliveries.get(w.id);
+    if (delivery?.phase === "captured" && delivery.turnKey && w.processed.includes(delivery.turnKey)) {
+      delivery.phase = "forwarding";
+      delivery.reviewDeliveryId = w.pending!.id;
+    }
   }
   private async complete(w: Workflow, d: Decision, role: Role) {
     if (automates(w) && w.contract >= 2 && role === "plan") {

@@ -1,3 +1,4 @@
+from hashlib import sha256
 import json
 from pathlib import Path
 import tempfile
@@ -7,7 +8,73 @@ from unittest import mock
 import public_runtime
 
 
+def protected_fixture(directory, generation=1, phase='awaiting'):
+    owner = 'protected'
+    executor = {'id':'executor'}
+    record = {'format':1,'workflowId':owner,'generation':generation,'agentId':executor['id'],
+              'deliveryId':'instruction','phase':phase,'workflow':{'id':owner,'execute':executor}}
+    raw = json.dumps(record).encode()
+    path = directory/'result-delivery'/owner/f'{generation}.json'
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_bytes(raw)
+    row = {'id':owner,'number':45,'status':'needs_input','plan':{'id':f'rollback-guard:{owner}:plan'},
+           'detail':f'보호 상태 [result-delivery:v1:{generation}:{sha256(raw).hexdigest()}]'}
+    return row, path
+
+
 class BusyWorkflowsTests(unittest.TestCase):
+    def test_result_delivery_is_classified_in_the_existing_locker(self):
+        preset = public_runtime.ROOT/'plugin/role-workflow/shared/presets/ownership.json'
+        ownership = json.loads(preset.read_text())
+        self.assertEqual(ownership['paseoHome']['role-workflow']['children']['result-delivery'], 'lockers')
+        self.assertEqual(ownership['locations']['$PASEO_HOME/role-workflow/result-delivery/'], 'lockers')
+        self.assertIn('사물함을 보존', (public_runtime.ROOT/'docs/ARCHITECTURE.md').read_text())
+
+    def test_result_delivery_uses_referenced_generation_before_retired_guard(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            retired = {'id':'retired','number':43,'plan':{'id':'rollback-guard:retired:plan'}}
+            sending = {'id':'sending','number':44,'status':'active','pending':{'stage':'sending'}}
+            follow = {'id':'follow','number':46,'status':'needs_input','detail':'[후속검토:1]'}
+            (directory/'follow-up').mkdir(parents=True)
+            (directory/'follow-up/follow.json').write_text(json.dumps({'id':'follow','runtime':{'pending':{'stage':'sending'}}}))
+            protected_fixture(directory, 99)[1].write_text('orphan')
+            for generation, phase in enumerate(('awaiting','captured','forwarding'),1):
+                row, path = protected_fixture(directory, generation, phase)
+                previous = state.read_bytes() if state.exists() else None
+                if previous:
+                    self.assertEqual(public_runtime.busy_workflows(temporary),[45,44,46])
+                state.write_text(json.dumps({'workflows':[row,retired,sending,follow]}))
+                self.assertEqual(public_runtime.busy_workflows(temporary),[45,44,46])
+                self.assertEqual(json.loads(path.read_bytes())['phase'],phase)
+            state.write_text(json.dumps({'workflows':[retired,sending,follow]}))
+            self.assertEqual(public_runtime.busy_workflows(temporary),[44,46])
+
+    def test_result_delivery_corruption_refuses_update(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):
+            directory = Path(temporary)/'role-workflow'
+            state = directory/'state.json'
+            def check(row, reason):
+                state.write_text(json.dumps({'workflows':[row]}))
+                with self.assertRaisesRegex(ValueError, reason):
+                    public_runtime.busy_workflows(temporary)
+
+            row, path = protected_fixture(directory)
+            check({**row,'detail':row['detail']+' trailing'}, 'Invalid result-delivery pointer')
+            check({**row,'id':'../protected'}, 'Invalid result-delivery pointer')
+            check({**row,'plan':None}, 'Invalid result-delivery guard')
+            raw = path.read_bytes()
+            path.write_bytes(raw+b' ')
+            check(row, 'fingerprint mismatch')
+            path.unlink()
+            check(row, 'Cannot read result-delivery generation')
+            changed = json.loads(raw)
+            changed['generation'] = 2
+            raw = json.dumps(changed).encode()
+            path.write_bytes(raw)
+            check({**row,'detail':f'[result-delivery:v1:1:{sha256(raw).hexdigest()}]'}, 'Invalid result-delivery generation')
+
     def test_retired_parallel_family_never_blocks_or_refuses_an_update(self):
         """A contract 8·9 parallel task is kept read-only; whatever its files hold, it neither blocks nor fails an update."""
         with tempfile.TemporaryDirectory() as temporary, mock.patch.dict('os.environ', {'PASEO_HOME': temporary}):

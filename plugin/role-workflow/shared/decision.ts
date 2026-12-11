@@ -1,6 +1,7 @@
 import { planReviewVerdictSchema } from "./plan-review";
 import { followUpRequestSchema } from "./follow-up";
 import { z } from "zod";
+import { coordinationAckSchema, coordinationSubmitSchema } from "./executor-coordination";
 import {
   repositoryPathsSchema,
   pushTargetsSchema,
@@ -36,6 +37,12 @@ export const decisionSchema = z
     sharedFiles: z.array(z.json()).max(30).optional(),
     /** Contract 10 parallel result: what each sub-agent ran; compared by shared/subagent-plan.ts. */
     subagentRuns: z.array(z.json()).max(60).optional(),
+    /** Tool fallback for interactive coordination, authorized by the current host turn. */
+    coordination: z.discriminatedUnion("kind", [
+      z.object({ kind: z.literal("register"), submit: coordinationSubmitSchema, continueIndependent: z.boolean().optional() }).strict(),
+      z.object({ kind: z.literal("checkpoint") }).strict(),
+      z.object({ kind: z.literal("ack"), ack: coordinationAckSchema }).strict(),
+    ]).optional(),
     constraints: z
       .array(z.object({ id: z.string().min(1).max(120), text: z.string().max(1000) }))
       .max(10)

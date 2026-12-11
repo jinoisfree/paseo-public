@@ -1,0 +1,203 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { useRpc, type PluginHostProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { TextInput } from "@getpaseo/plugin/client/react-native";
+import { answerCoordination, status } from "../shared/contracts";
+import { coordinationAnswerValueSchema, type Item, type Key } from "../shared/executor-coordination";
+
+export function coordinationIdentity({ workflowId, approvalId, instructionId, itemId }: Key) {
+  return JSON.stringify([workflowId, approvalId, instructionId, itemId]);
+}
+
+type Publication = "pending" | "failed";
+export function coordinationPublication(workflow: {
+  coordinationCardPending?: readonly Key[];
+  coordinationCardFailed?: readonly Key[];
+} | undefined, identity: string): Publication | undefined {
+  if (!workflow?.coordinationCardPending?.some(key => coordinationIdentity(key) === identity)) return;
+  return workflow.coordinationCardFailed?.some(key => coordinationIdentity(key) === identity) ? "failed" : "pending";
+}
+
+const stages: Record<Item["stage"], string> = {
+  open: "사용자 답변 대기",
+  ready: "전달 대기",
+  sent: "전송됨",
+  received: "담당 수신",
+  applied: "반영됨",
+  cancelled: "취소됨",
+};
+const titles: Record<Item["payload"]["kind"], string> = {
+  question: "구현 담당 질문",
+  supplement: "계획 담당 보완 지시",
+  report_request: "계획 담당 보고 요청",
+};
+
+type Reply = NonNullable<Item["answer"]>;
+type CardProps = {
+  item: Item;
+  theme: PluginHostProps["theme"];
+  refresh: () => Promise<void>;
+  publication?: Publication;
+  canAnswer?: boolean;
+};
+
+function errorMessage(error: unknown) {
+  return error instanceof Error && error.message ? error.message : String(error);
+}
+
+export function ExecutorCoordinationCard({ item, theme, refresh, publication, canAnswer = true }: CardProps) {
+  const answer = useRpc(answerCoordination);
+  const inFlight = useRef(false);
+  const [busy, setBusy] = useState(false);
+  const [accepted, setAccepted] = useState(false);
+  const [retry, setRetry] = useState<Reply | null>(null);
+  const [draft, setDraft] = useState("");
+  const [message, setMessage] = useState("");
+  const { workflowId, approvalId, instructionId, itemId, payload } = item;
+  const open = payload.kind === "question" && item.stage === "open";
+  const actionable = canAnswer && open && !accepted;
+  const recorded = item.answer?.value;
+  const recordedLabel = recorded && ("text" in recorded ? recorded.text :
+    (payload.kind === "question" && payload.options.find(option => option.id === recorded.optionId)?.label) || recorded.optionId);
+  const { foreground, foregroundMuted, border, statusDanger, surface2 } = theme.colors;
+  const text = { color: foreground };
+  const muted = { color: foregroundMuted };
+  const button = { borderColor: border, borderWidth: 1, borderRadius: 6, padding: 10, backgroundColor: surface2 };
+
+  async function submit(reply: Reply) {
+    if (!actionable || inFlight.current) return;
+    inFlight.current = true;
+    setBusy(true);
+    setMessage("");
+    try {
+      const result = await answer({ workflowId, approvalId, instructionId, itemId, ...reply });
+      setRetry(null);
+      if (result.ok) setAccepted(true);
+      else setMessage(result.detail || "답변을 저장하지 못했습니다.");
+    } catch (error) {
+      setRetry(reply);
+      setMessage(`답변 저장을 확인하지 못했습니다. ${errorMessage(error)}`);
+    } finally {
+      inFlight.current = false;
+      setBusy(false);
+      void refresh();
+    }
+  }
+
+  function choose(value: Reply["value"]) {
+    const valid = coordinationAnswerValueSchema.safeParse(value);
+    if (!valid.success) {
+      setMessage("직접 입력 답변을 1~4,000자로 작성하세요.");
+      return;
+    }
+    const replyId = globalThis.crypto?.randomUUID?.() ??
+      `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    void submit({ replyId, value: valid.data });
+  }
+
+  return (
+    <View testID="executor-coordination-card" style={{ gap: 8, borderWidth: 1, borderColor: border, borderRadius: 8, padding: 12 }}>
+      <Text style={[text, { fontWeight: "600" }]}>{titles[payload.kind]}</Text>
+      <Text selectable style={text}>{payload.text}</Text>
+      <Text selectable style={muted}>{`항목 ${itemId} · 대상 ${item.targets.join(", ")}`}</Text>
+      <Text accessibilityLiveRegion="polite" testID="executor-coordination-stage" style={muted}>{stages[item.stage]}</Text>
+      {publication && (
+        <Text accessibilityLiveRegion="polite" testID="executor-coordination-publication"
+          style={publication === "failed" ? { color: statusDanger } : muted}>
+          {publication === "failed" ? "질문 카드 게시 실패 · 재시도 대기" : "질문 카드 표시 대기"}
+        </Text>
+      )}
+      {recordedLabel && <Text selectable style={text}>{`기록된 답변 · ${recordedLabel}`}</Text>}
+      {open && accepted && <Text accessibilityLiveRegion="polite" style={muted}>기록된 답변을 확인하는 중…</Text>}
+      {actionable && payload.kind === "question" && (
+        <>
+          {payload.options.map(option => (
+            <Pressable key={option.id} accessibilityRole="button" accessibilityLabel={option.label}
+              accessibilityHint={option.impact} disabled={busy || retry !== null}
+              onPress={() => choose({ optionId: option.id })} style={button}>
+              <Text style={[text, { fontWeight: "600" }]}>{option.label}</Text>
+              <Text style={muted}>{option.impact}</Text>
+            </Pressable>
+          ))}
+          <TextInput accessibilityLabel="직접 입력 답변" placeholder="직접 입력 답변" placeholderTextColor={foregroundMuted}
+            multiline editable={!busy && retry === null} value={draft} onChangeText={setDraft}
+            style={[text, { borderColor: border, borderWidth: 1, borderRadius: 6, padding: 10 }]} />
+          <Pressable accessibilityRole="button" disabled={busy || retry !== null}
+            onPress={() => choose({ text: draft })} style={button}>
+            <Text style={text}>직접 입력 답변 보내기</Text>
+          </Pressable>
+          {retry && (
+            <Pressable accessibilityRole="button" disabled={busy} onPress={() => void submit(retry)} style={button}>
+              <Text style={text}>같은 답변 다시 보내기</Text>
+            </Pressable>
+          )}
+        </>
+      )}
+      {open && busy && <Text accessibilityLiveRegion="polite" style={muted}>답변 저장 중…</Text>}
+      {open && !!message && <Text accessibilityRole="alert" selectable style={{ color: statusDanger }}>{message}</Text>}
+    </View>
+  );
+}
+
+export function ExecutorCoordinationTimelineCard({ item, theme }: PluginTimelineItemProps<Key>) {
+  const identity = coordinationIdentity(item.data);
+  return <TimelineCoordination key={identity} identity={identity} workflowId={item.data.workflowId} theme={theme} />;
+}
+
+function TimelineCoordination({ identity, workflowId, theme }: {
+  identity: string;
+  workflowId: string;
+  theme: CardProps["theme"];
+}) {
+  const read = useRpc(status);
+  const requests = useRef({ started: 0, applied: 0 });
+  const [entry, setEntry] = useState<{ item: Item; publication?: Publication } | null>();
+  const [error, setError] = useState("");
+  const settled = !entry?.publication && (entry?.item.stage === "applied" || entry?.item.stage === "cancelled");
+  const refresh = useCallback(async () => {
+    const sequence = ++requests.current.started;
+    try {
+      const data = await read({});
+      if (sequence < requests.current.applied) return;
+      requests.current.applied = sequence;
+      if (data.error) {
+        setError(data.error);
+        return;
+      }
+      const workflow = data.workflows.find(row => row.id === workflowId);
+      const item = workflow?.coordination.find(record => coordinationIdentity(record) === identity);
+      setEntry(item ? { item, publication: coordinationPublication(workflow, identity) } : null);
+      setError("");
+    } catch (error) {
+      if (sequence < requests.current.applied) return;
+      requests.current.applied = sequence;
+      setError(errorMessage(error));
+    }
+  }, [identity, workflowId, read]);
+  useEffect(() => {
+    if (settled) return;
+    void refresh();
+    const timer = setInterval(() => void refresh(), 3000);
+    return () => {
+      clearInterval(timer);
+      requests.current.applied = ++requests.current.started;
+    };
+  }, [refresh, settled]);
+
+  const notice = error ? `조율 상태를 불러오지 못했습니다. ${error}` :
+    entry === null ? "이 조율 항목을 찾을 수 없습니다." : "조율 상태를 불러오는 중…";
+  const color = theme.colors.foreground;
+  return (
+    <View style={{ gap: 8 }}>
+      {entry && <ExecutorCoordinationCard {...entry} theme={theme} refresh={refresh} canAnswer={!error} />}
+      {(!entry || error) && (
+        <Text accessibilityLiveRegion="polite" selectable style={{ color }}>{notice}</Text>
+      )}
+      {(entry === null || error) && (
+        <Pressable accessibilityRole="button" onPress={() => void refresh()} style={{ paddingVertical: 8 }}>
+          <Text style={{ color }}>조율 상태 다시 확인</Text>
+        </Pressable>
+      )}
+    </View>
+  );
+}

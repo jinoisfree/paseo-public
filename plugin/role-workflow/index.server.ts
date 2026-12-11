@@ -1,6 +1,8 @@
-import { eventItems, type OperationalApi } from "./server/timeline-cards";
+import { appendTimelineCard, eventItems, type OperationalApi } from "./server/timeline-cards";
 import { SCREEN_SELECTION_PROMPT } from "./server/executor-selection";
-import type { PluginServerContext } from "@getpaseo/plugin/server";
+import { defineAgentTool, type PluginServerContext } from "@getpaseo/plugin/server";
+import { z } from "zod";
+import { coordinationAckSchema, coordinationSubmitSchema } from "./shared/executor-coordination";
 import type { PaseoApi, PaseoAgentConfig } from "@getpaseo/client";
 import { randomUUID } from "node:crypto";
 import { paseoHome, ownerPolicyPath, legacyPublicConfigs } from "./server/paths";
@@ -42,6 +44,7 @@ import {
   adoptReviewPins,
   setRepositories,
   archiveFinished,
+  answerCoordination,
 } from "./shared/contracts";
 
 import { createNotifier } from "./server/notify";
@@ -56,7 +59,14 @@ export default function contribute(server: PluginServerContext) {
   let settingsReadError: string | null = null;
   const home = paseoHome();
   const access = createWorkspaceAccess(home);
-  const port = withCallBudgets(createPort(access.api));
+  const port = withCallBudgets({
+    ...createPort(access.api),
+    showCoordinationCard: async (agentId, { workflowId, approvalId, instructionId, itemId }) => {
+      const key = { workflowId, approvalId, instructionId, itemId };
+      const id = JSON.stringify(["executor-coordination", workflowId, approvalId, instructionId, itemId]);
+      await appendTimelineCard(access.api(), agentId, id, "executor-coordination", key);
+    },
+  });
   const directory =
     process.env.PASEO_ROLE_WORKFLOW_STATE_DIR ??
     path.join(home, "role-workflow");
@@ -106,6 +116,32 @@ export default function contribute(server: PluginServerContext) {
     fatal = error instanceof Error ? error.message : String(error);
     console.error("role-workflow:", fatal);
   };
+  async function coordinationTool(run: () => Promise<unknown>) {
+    try {
+      const result = await run();
+      return { text: JSON.stringify(result), structuredContent: result };
+    } catch (error) {
+      return { text: error instanceof Error ? error.message : String(error), isError: true };
+    }
+  }
+  const coordinationSubmitTool = defineAgentTool({
+    name: "coordination_submit",
+    description: "승인 범위 안 보완·결과 요청 또는 사용자 선택 질문을 등록합니다. 항목을 저장하면 바로 반환합니다.",
+    input: coordinationSubmitSchema,
+    execute: (input, context) => coordinationTool(() => engine.coordinationSubmit(context.agent.id, input)),
+  });
+  const coordinationCheckpointTool = defineAgentTool({
+    name: "coordination_checkpoint",
+    description: "진행 중인 작업의 경계에서 도착한 지시와 선택 답변을 확인합니다.",
+    input: z.object({}).strict(),
+    execute: (_input, context) => coordinationTool(() => engine.coordinationCheckpoint(context.agent.id)),
+  });
+  const coordinationAckTool = defineAgentTool({
+    name: "coordination_ack",
+    description: "받은 항목의 수신을 확인합니다. 실제 반영 뒤에는 applied=true로 그 결과를 기록합니다.",
+    input: coordinationAckSchema,
+    execute: (input, context) => coordinationTool(() => engine.coordinationAck(context.agent.id, input)),
+  });
   const removers = [
     server.addHook("agent.create.before", async ({ request }, context) => {
       attach(context.paseo);
@@ -191,6 +227,14 @@ export default function contribute(server: PluginServerContext) {
         if (createdSeeds.size > 200) createdSeeds.delete(createdSeeds.keys().next().value!);
       }
       if (request.provider !== "claude" && request.provider !== "codex") return request;
+      const role = request.purpose === "interactive"
+        ? await engine.coordinationRole(request.agentId).catch(() => null) ?? (seed && request.reason === "create" && seed.mode !== "general" ? "plan" : null)
+        : null;
+      const candidates = role === "execute"
+        ? [coordinationSubmitTool, coordinationCheckpointTool, coordinationAckTool]
+        : role === "plan" ? [coordinationSubmitTool] : [];
+      const existingTools = request.tools ?? [];
+      const additions = candidates.filter(tool => !existingTools.some(current => current.name === tool.name));
       // Re-applied on every open, so resumed and reloaded sessions keep the guard too.
       const guarded = await engine
         .settings()
@@ -206,7 +250,7 @@ export default function contribute(server: PluginServerContext) {
           report(error);
           return null;
         });
-      return guarded ? { ...request, env: guarded } : request;
+      return { ...request, ...(additions.length ? { tools: [...existingTools, ...additions] } : {}), ...(guarded ? { env: guarded } : {}) };
     }),
     server.addHook("agent.create.after", async ({ agent }, context) => {
       attach(context.paseo);
@@ -229,6 +273,12 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.turn.after", async (event, context) => {
       const failureObservedAt = event.outcome.kind === "failed" ? Date.now() : undefined;
       attach(context.paseo);
+      const failure = event.outcome.kind === "failed"
+        ? { message: event.outcome.error.message, code: event.outcome.error.code, observedAt: failureObservedAt }
+        : event.outcome.kind === "canceled" && event.outcome.reason ? { message: event.outcome.reason } : undefined;
+      const claimed = await engine.deliveryEnded(event.agent.id, event.turnId ? { turnId: event.turnId, outcome: event.outcome.kind } : undefined, failure)
+        .catch((error: unknown) => { report(error); return true; });
+      if (claimed) return;
       const turn = await readCompletedTurn(eventItems(event), event.agent.cwd, () =>
         port.history(event.agent.id),
         event.outcome.kind === "failed" ? event.turnId : undefined,
@@ -245,9 +295,6 @@ export default function contribute(server: PluginServerContext) {
         await engine.maintenanceEnded(event.agent.id, turn.key, !!turn.compacted, turn.maintenanceId).catch(report);
         return;
       }
-      let failure: string | null = null;
-      if (event.outcome.kind === "failed") failure = event.outcome.error.message;
-      if (event.outcome.kind === "canceled") failure = event.outcome.reason;
       if (event.outcome.kind === "completed")
         await engine.generalTimeline(event.agent.id, eventItems(event), turn.generalAnswers, turn.selectionAnswers, turn.modeAnswer, turn.goal, turn.brainstormAnswer, turn.normalizedModeAnswer);
       await engine
@@ -255,7 +302,7 @@ export default function contribute(server: PluginServerContext) {
           event.agent.id,
           turn.key,
           turn.text,
-          failure,
+          failure?.message ?? null,
           turn.goal,
           turn.compacted,
           turn.request,
@@ -431,6 +478,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(reviewOptions, async (input, context) => { attach(context.paseo); return engine.reviewOptions(input.id); });
   server.handle(selectPlanReview, async (input, context) => { attach(context.paseo); return engine.selectPlanReview(input.id, input); });
   server.handle(followUpAction, async (input, context) => { attach(context.paseo); return engine.followUpAction(input); });
+  server.handle(answerCoordination, async ({ workflowId, ...input }, context) => {
+    attach(context.paseo);
+    return engine.coordinationAnswer(workflowId, input);
+  });
   server.handle(selectExecutor, async (input, context) => {
     attach(context.paseo);
     return engine.selectExecutor(input.id, input);

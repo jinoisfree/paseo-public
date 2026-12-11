@@ -319,6 +319,33 @@ class AutoUpdateTests(unittest.TestCase):
         self.assertEqual((result,state['result']),(0,'updated'))
         sleep.assert_called_once_with(600)
 
+    def test_result_delivery_blocks_updater_until_the_daemon_releases_the_pointer(self):
+        from test_busy_workflows import protected_fixture
+        protected, _ = protected_fixture(self.workflow.parent, phase='forwarding')
+        self.workflow.write_text(json.dumps({'workflows':[protected]}))
+        self.workflow_before=self.workflow.read_bytes()
+        with mock.patch.object(auto,'sleep') as sleep:
+            result,state=self.execute()
+        self.assertEqual((result,state['reason'],state['busyWorkflows']),(0,'busy',[45]))
+        self.assertEqual(self.calls(),[])
+        self.assertEqual(sleep.call_count,3)
+        self.workflow.write_text(json.dumps({'workflows':[{**protected,'detail':'인계 확인','plan':None}]}))
+        self.workflow_before=self.workflow.read_bytes()
+        result,state=self.execute()
+        self.assertEqual((result,state['result']),(0,'updated'))
+        self.assertEqual([call['command'] for call in self.calls()],['setup','reload','ls'])
+
+    def test_result_delivery_corruption_stops_the_actual_updater(self):
+        from test_busy_workflows import protected_fixture
+        protected, record = protected_fixture(self.workflow.parent)
+        self.workflow.write_text(json.dumps({'workflows':[protected]}))
+        self.workflow_before=self.workflow.read_bytes()
+        record.write_text('{}')
+        result,state=self.execute()
+        self.assertEqual((result,state['result']),(1,'failed'))
+        self.assertEqual(self.calls(),[])
+        self.assertEqual(self.git(self.root,'rev-parse','HEAD'),self.previous)
+
     def test_AC10_checkout_change_during_wait_is_not_overwritten(self):
         self.workflow.write_text(json.dumps({'workflows':[{'status':'active','number':17,'plan':{'compaction':'busy'}}]}))
         def changed(_):

@@ -28,6 +28,9 @@ const textOf = (content) =>
   typeof content === "string"
     ? content
     : (content ?? []).map((block) => block.text ?? "").filter(Boolean).join(" ");
+const replacePlaceholders = (text, request) => text
+  .replaceAll("__PLAN_HASH__", /planHash: ([a-f0-9]{64})/.exec(request)?.[1] ?? "")
+  .replaceAll("__COORDINATION_DELIVERY__", /전달 ID: ([^\s]+)/.exec(request)?.[1] ?? "");
 
 // OpenAI Responses API, as Codex calls it through a custom model provider.
 async function responses(parsed, res) {
@@ -36,22 +39,32 @@ async function responses(parsed, res) {
   let command = settings.command ?? "";
   let { text = "Done." } = settings;
   const input = Array.isArray(parsed.input) ? parsed.input : [];
-  const toolOutput = input.findLast?.((item) => item.type === "function_call_output" || item.type === "custom_tool_call_output");
   const lastUser = input.filter((item) => item.role === "user").at(-1);
+  const currentInput = input.slice(input.lastIndexOf(lastUser) + 1);
+  const toolOutput = (settings.coordinationSubmit ? currentInput : input).findLast((item) => item.type === "function_call_output" || item.type === "custom_tool_call_output");
+  const last = textOf(lastUser?.content?.map?.(part => ({ text: part.text ?? part.input_text })) ?? lastUser?.content);
   const instructions = `${parsed.instructions ?? ""}${JSON.stringify(input.filter((item) => item.role === "developer" || item.role === "system"))}`;
   const role = instructions.includes("당신은 계약7 첫 계획의") ? "reviewer" : instructions.includes("당신은 이 사용자의 구현 역할이다") ? "execute" : "plan";
   // Recent Codex sends its tools as an "additional_tools" input item, with shell access through a
   // JavaScript "exec" custom tool; older releases list function tools in `tools`.
   const offered = JSON.stringify([parsed.tools ?? [], input.filter((item) => item.type === "additional_tools")]);
   const tools = [...offered.matchAll(/"name":"([a-z_]+)"/g)].map((match) => match[1]);
+  const discovered = currentInput.findLast(item => item.type === "tool_search_output")?.tools ?? [];
+  const namespace = discovered.find(tool => tool.type === "namespace" && tool.tools?.some(leaf => leaf.name === "coordination_submit"));
+  const provided = tools.find(name => /(?:^|__)coordination_submit$/.test(name));
+  const initialCoordination = settings.coordinationSubmit && role === "execute" && turns.execute === 0 &&
+    (last.includes("coordination-start-") || discovered.length);
+  const submit = !toolOutput && initialCoordination && (namespace ? "coordination_submit" : provided);
+  const search = !toolOutput && initialCoordination && !submit && !discovered.length;
   const shell = ["exec", "shell", "exec_command", "shell_command"].find((name) => tools.includes(name));
   const callsTool = !toolOutput && !!shell && (mode === "tool" || (mode === "role" && role === "reviewer" && !!settings.reviewerCommand));
   if (mode === "role" && role === "reviewer") command = settings.reviewerCommand ?? "";
   if (mode === "role") {
     const list = settings[role] ?? [text];
-    text = list[Math.min(toolOutput ? Math.max(0, turns[role]-1) : turns[role]++, list.length - 1)];
+    const reply = search || submit ? turns[role] : toolOutput && !settings.coordinationSubmit ? Math.max(0, turns[role] - 1) : turns[role]++;
+    text = list[Math.min(reply, list.length - 1)];
   }
-  text = text.replaceAll("__PLAN_HASH__", /planHash: ([a-f0-9]{64})/.exec(textOf(lastUser?.content?.map?.(part => ({text:part.text ?? part.input_text})) ?? lastUser?.content))?.[1] ?? "");
+  text = replacePlaceholders(text, last);
   appendFileSync(
     logFile,
     JSON.stringify({
@@ -67,6 +80,7 @@ async function responses(parsed, res) {
       ...(settings.followUpLog && tools.length ? { request: textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content).slice(0, 40000) } : {}),
       toolResult: toolOutput ? JSON.stringify(toolOutput.output).slice(0, 4000) : undefined,
       callsTool,
+      ...(submit ? { coordinationCall: namespace ? `${namespace.name}__${submit}` : submit } : {}),
     }) + "\n",
   );
   // Same hold as the Messages API branch, for conversations served through Codex.
@@ -89,12 +103,14 @@ async function responses(parsed, res) {
     mid = `msg_${Date.now()}`;
   const usage = { input_tokens: 1, input_tokens_details: null, output_tokens: 1, output_tokens_details: null, total_tokens: 2 };
   let events;
-  if (callsTool) {
+  if (callsTool || search || submit) {
     const callId = `call_${Date.now()}`;
     const args =
       shell === "shell" ? { command: ["bash", "-lc", command] } : shell === "exec_command" ? { cmd: command } : { command };
     const item =
-      shell === "exec"
+      search ? { type: "tool_search_call", call_id: callId, execution: "client", arguments: { query: "coordination_submit", limit: 1 } }
+      : submit ? { type: "function_call", id: `fc_${Date.now()}`, call_id: callId, name: submit, ...(namespace ? { namespace: namespace.name } : {}), arguments: JSON.stringify(settings.coordinationSubmit) }
+      : shell === "exec"
         ? {
             type: "custom_tool_call",
             id: `ctc_${Date.now()}`,
@@ -105,7 +121,7 @@ async function responses(parsed, res) {
         : { type: "function_call", id: `fc_${Date.now()}`, call_id: callId, name: shell, arguments: JSON.stringify(args) };
     events = [
       ["response.created", { type: "response.created", response: { id: rid } }],
-      ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { ...item, ...(item.input ? { input: "" } : { arguments: "" }) } }],
+      ["response.output_item.added", { type: "response.output_item.added", output_index: 0, item: search ? item : { ...item, ...(item.input ? { input: "" } : { arguments: "" }) } }],
       ["response.output_item.done", { type: "response.output_item.done", output_index: 0, item }],
       ["response.completed", { type: "response.completed", response: { id: rid, usage } }],
     ];
@@ -149,16 +165,19 @@ createServer((req, res) => {
         await new Promise(resolve=>setTimeout(resolve,25));
       if(!existsSync(settings.planGate))return json(503,{error:"first plan gate was not released"});
     }
-    if (mode === "role" && (parsed.tools ?? []).length) {
-      const list = settings[role] ?? [text];
-      text = list[Math.min(turns[role]++, list.length - 1)];
-    }
     const lastUser = (parsed.messages ?? []).filter((m) => m.role === "user").at(-1);
     const last = textOf(lastUser?.content);
-    text = text.replaceAll("__PLAN_HASH__", /planHash: ([a-f0-9]{64})/.exec(last)?.[1] ?? "");
     const toolResult = Array.isArray(lastUser?.content)
       ? lastUser.content.find((block) => block.type === "tool_result")
       : undefined;
+    const submit = settings.coordinationSubmit && role === "execute" && last.includes("coordination-start-") && !toolResult
+      ? (parsed.tools ?? []).find(tool => /(?:^|__)coordination_submit$/.test(tool.name))?.name
+      : undefined;
+    if (mode === "role" && (parsed.tools ?? []).length) {
+      const list = settings[role] ?? [text];
+      text = list[Math.min(submit ? turns[role] : turns[role]++, list.length - 1)];
+    }
+    text = replacePlaceholders(text, last);
     const questionCall = mode === "question" && !toolResult && (parsed.tools ?? []).some(tool => tool.name === "AskUserQuestion");
     const callsTool = questionCall || (mode === "tool" && !toolResult && (parsed.tools ?? []).some((tool) => tool.name === "Bash"));
     appendFileSync(
@@ -173,6 +192,8 @@ createServer((req, res) => {
         ...(settings.followUpLog && (parsed.tools ?? []).length ? { request: last.slice(0, 40000) } : {}),
         toolResult: toolResult ? JSON.stringify(toolResult.content).slice(0, 4000) : undefined,
         callsTool,
+        ...(submit ? { coordinationCall: submit } : {}),
+        ...(settings.coordinationLog ? { coordinationTools: (parsed.tools ?? []).map(tool => tool.name).filter(name => /coordination/.test(name)) } : {}),
       }) + "\n",
     );
     // Hold one kind of follow-up request in flight until the scenario releases it by creating a file.
@@ -207,12 +228,12 @@ createServer((req, res) => {
     const id = `msg_fixture_${Date.now()}`;
     const model = parsed.model ?? "claude-fixture";
     const usage = { input_tokens: 10, output_tokens: 5, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
-    if (callsTool) {
-      const input = questionCall ? { questions: settings.questions } : { command, description: "fixture command" };
+    if (callsTool || submit) {
+      const input = submit ? settings.coordinationSubmit : questionCall ? { questions: settings.questions } : { command, description: "fixture command" };
       res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
       for (const [event, data] of [
         ["message_start", { type: "message_start", message: { id, type: "message", role: "assistant", model, content: [], stop_reason: null, stop_sequence: null, usage } }],
-        ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${Date.now()}`, name: questionCall ? "AskUserQuestion" : "Bash", input: {} } }],
+        ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `toolu_${Date.now()}`, name: submit || (questionCall ? "AskUserQuestion" : "Bash"), input: {} } }],
         ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } }],
         ["content_block_stop", { type: "content_block_stop", index: 0 }],
         ["message_delta", { type: "message_delta", delta: { stop_reason: "tool_use", stop_sequence: null }, usage: { output_tokens: 5 } }],

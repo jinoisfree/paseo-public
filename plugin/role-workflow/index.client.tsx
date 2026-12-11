@@ -13,7 +13,9 @@ import { workflowCardSchema } from "./shared/workflow-card";
 import { transformWorkflowReport } from "./client/workflow-report";
 import { WorkflowCard } from "./client/workflow-card";
 import { ExecutorPickerCard } from "./client/executor-picker";
+import { ExecutorCoordinationTimelineCard } from "./client/executor-coordination-card";
 import { executorPickerCardSchema } from "./shared/executor-picker";
+import { coordinationCardSchema } from "./shared/timeline-cards";
 import { focusManagedPush } from "./client/managed-push-panel";
 import { preparePush } from "./shared/managed-push";
 import { registerFolderOpen } from "./client/folder-open";
@@ -65,6 +67,12 @@ export default function contribute(client: PluginClientContext) {
       version: 1,
       schema: executorPickerCardSchema,
       Component: props => <ExecutorPickerCard {...props} openAgent={openAgent} />,
+    }),
+    client.addTimelineRenderer({
+      kind: "executor-coordination",
+      version: 1,
+      schema: coordinationCardSchema,
+      Component: ExecutorCoordinationTimelineCard,
     }),
     registerResumeButtons(client),
     client.addSlashCommand({
@@ -151,6 +159,13 @@ export default function contribute(client: PluginClientContext) {
       icon: "Workflow",
       context: "global",
       onSelect: () => client.openScreen({ screenId: "workflow" }),
+    }),
+    client.addCommandCenterItem({
+      id: "executor-coordination",
+      title: "이 구현 대화의 조율 기록",
+      icon: "Workflow",
+      context: "agent",
+      onSelect: ({ agent, openScreen }) => openScreen({ screenId: "workflow", params: { executorAgentId: agent.id } }),
     }),
   ];
   // Establish recovery context after app reconnect or plugin reload, without

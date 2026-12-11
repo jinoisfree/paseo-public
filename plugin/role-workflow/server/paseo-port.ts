@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import type { PaseoApi, PaseoAgentConfig, PaseoAgent } from "@getpaseo/client";
 import type { AgentTimelineItem } from "@getpaseo/protocol/agent-types";
 import { decorateTitle } from "./protocol";
-import type { WorkflowPort, History } from "./engine";
+import type { DeliveryQuery, DeliveryRead, WorkflowPort, History } from "./engine";
 import type { ArchiveInspection, ArchiveConversation } from "./archive";
 import { turnEvidence } from "./push-evidence";
 import { appendTimelineCard, pickerCardPresence, readTimelinePage, subscribeAgentEvents, type TimelinePage, type OperationalApi } from "./timeline-cards";
@@ -178,6 +178,7 @@ export async function readCompletedTurn(
 const TAB_NAMES: Record<string, string> = { claude: "Claude", codex: "GPT" };
 const HISTORY_PAGE = 200;
 const HISTORY_PAGES = 25;
+const DELIVERY_HISTORY_BUDGET_MS = 5000;
 
 type HistoricalPage = TimelinePage & {
   agent: NonNullable<TimelinePage["agent"]>;
@@ -255,6 +256,139 @@ function checkHistoricalEntries(
     );
     previous = entry.seqStart;
   }
+}
+
+type DeliveryEntry = TimelinePage["entries"][number];
+
+function findDeliveryReceipt(entry: DeliveryEntry, query: DeliveryQuery): string | undefined {
+  const item = entry.item;
+  if (item.type !== "user_message") return;
+  if (item.clientMessageId === query.deliveryId || item.messageId === query.deliveryId)
+    return query.deliveryId;
+  // Rehydration can replace the original client ID. The hash covers the complete
+  // delivered bytes, including the original delivery ID recorded by the engine.
+  const receiptId = item.clientMessageId || item.messageId;
+  if (receiptId && query.deliveryHash &&
+    createHash("sha256").update(item.text).digest("hex") === query.deliveryHash)
+    return receiptId;
+}
+
+function deliveryOutcome(
+  group: DeliveryEntry[],
+  turnId: string,
+  ended: DeliveryQuery["ended"],
+): NonNullable<DeliveryQuery["ended"]>["outcome"] | undefined {
+  if (ended?.turnId === turnId) return ended.outcome;
+  // Paseo 0.18.2 persists turn_completed metrics on the turn's last assistant
+  // row (or last tool when there is no assistant). SDK 0.15 omits the field
+  // from its type. A footer on a row without turn metadata is unbound.
+  const lastRequest = group.findLastIndex(({ item }) => item.type === "user_message");
+  const final = group.slice(lastRequest + 1).findLast(({ item }) => item.type === "assistant_message");
+  if (
+    final?.item.type === "assistant_message" &&
+    final.item.text.trim() &&
+    "turnMetrics" in final &&
+    Array.isArray(final.turnMetrics) &&
+    final.turnMetrics.some((metric) =>
+      typeof metric?.label === "string" && metric.label.trim() &&
+      typeof metric.value === "string" && metric.value.trim(),
+    )
+  ) return "completed";
+}
+
+function readDeliveryGroup(
+  entries: DeliveryEntry[],
+  source: number,
+  receiptId: string,
+  page: HistoricalPage,
+  query: DeliveryQuery,
+): DeliveryRead {
+  const turnId = entries[source].turnId;
+  if (!turnId?.trim())
+    return { kind: "waiting", reason: query.ended ? "turn-ambiguous" : "completion-unproven" };
+  if (entries.slice(0, source).some((entry) => entry.turnId === turnId))
+    return { kind: "waiting", reason: "turn-ambiguous" };
+  let end = source + 1;
+  while (end < entries.length && entries[end].turnId === turnId) end++;
+  // A missing turn ID at the first boundary might be an omitted row in the result,
+  // while discontinuous reuse can make a later turn look like part of the delivery.
+  // A failed/canceled hook can identify the outcome without borrowing unbound
+  // display text (Paseo's failure display row itself can have no turn ID).
+  const unsuccessfulHook = query.ended?.turnId === turnId && query.ended.outcome !== "completed";
+  if ((!unsuccessfulHook && end < entries.length && !entries[end].turnId?.trim()) ||
+      entries.slice(end).some((entry) => entry.turnId === turnId))
+    return { kind: "waiting", reason: "turn-ambiguous" };
+  if (page.agent.activeTurn?.turnId === turnId)
+    return { kind: "waiting", reason: "running" };
+  if (query.ended && query.ended.turnId !== turnId)
+    return { kind: "waiting", reason: "turn-ambiguous" };
+  const group = entries.slice(source, end);
+  const outcome = deliveryOutcome(group, turnId, query.ended);
+  if (!outcome) return { kind: "waiting", reason: "completion-unproven" };
+  if (outcome === "completed" && !turnItemsComplete(group))
+    return { kind: "waiting", reason: "history-incomplete" };
+  const history = readTurn(
+    group.map((entry) => entry.item),
+    page.agent.cwd,
+    group.map((entry) => entry.turnId),
+  );
+  if (outcome === "completed" && !history.text.trim())
+    return { kind: "waiting", reason: "history-incomplete" };
+  return { kind: "settled", receiptId, turnId, outcome, history };
+}
+
+async function readDeliveryTurn(api: OperationalApi, query: DeliveryQuery): Promise<DeliveryRead> {
+  const deadline = Date.now() + DELIVERY_HISTORY_BUDGET_MS;
+  const entries: DeliveryEntry[] = [];
+  let receipt: { index: number; id: string } | undefined;
+  let newest: HistoricalPage | undefined;
+  let before: TimelinePage["startCursor"] = null;
+  for (let count = 0; count < HISTORY_PAGES; count++) {
+    let page: TimelinePage;
+    try {
+      page = await withBudget("전달 이력", Math.max(1, deadline - Date.now()),
+        readTimelinePage(api, query.agentId, before
+          ? { direction: "before", cursor: before, limit: HISTORY_PAGE }
+          : { limit: HISTORY_PAGE },
+        ));
+    } catch {
+      return { kind: "waiting", reason: "read-failed" };
+    }
+    if (page.error) return { kind: "waiting", reason: "read-failed" };
+    if (
+      !newest && !page.reset && !page.staleCursor && !page.gap &&
+      page.direction === "tail" && page.projection === "projected" && page.epoch.trim() &&
+      page.agentId === query.agentId && page.agent?.id === query.agentId &&
+      !page.entries.length && !page.hasOlder && !page.hasNewer &&
+      !page.startCursor && !page.endCursor
+    ) return { kind: "waiting", reason: "receipt-missing" };
+    try {
+      checkHistoricalPage(page, query.agentId);
+      checkHistoricalWindow(page, newest, before);
+      newest ??= page;
+      checkHistoricalEntries(page, newest, false);
+      historicalCheck(page.entries.length <= HISTORY_PAGE);
+    } catch {
+      return { kind: "waiting", reason: "history-incomplete" };
+    }
+    // Cards are outside any model turn and cannot establish or interrupt its boundary.
+    const preceding = page.entries.filter(({ item }) => item.type !== "plugin");
+    if (receipt) receipt.index += preceding.length;
+    for (const [index, entry] of preceding.entries()) {
+      const id = findDeliveryReceipt(entry, query);
+      if (!id) continue;
+      if (receipt) return { kind: "waiting", reason: "turn-ambiguous" };
+      receipt = { index, id };
+    }
+    entries.unshift(...preceding);
+    if (receipt && (receipt.index > 0 || !page.hasOlder))
+      return readDeliveryGroup(entries, receipt.index, receipt.id, newest, query);
+    if (!page.hasOlder)
+      return { kind: "waiting", reason: "receipt-missing" };
+    before = page.startCursor;
+    if (Date.now() >= deadline) return { kind: "waiting", reason: "read-failed" };
+  }
+  return { kind: "waiting", reason: "history-incomplete" };
 }
 
 /** An explicit source request only: later turns must contain complete text-only replies. */
@@ -373,7 +507,7 @@ function latestAuditTurn(
   historicalCheck(start === 0 || previousTurn);
   const group = entries.slice(start);
   historicalCheck(group[0].item.type === "user_message");
-  historicalCheck(auditTurnFinished(group));
+  historicalCheck(turnItemsComplete(group));
   return readTurn(
     group.map((entry) => entry.item),
     cwd,
@@ -381,7 +515,7 @@ function latestAuditTurn(
   );
 }
 
-function auditTurnFinished(entries: TimelinePage["entries"]): boolean {
+function turnItemsComplete(entries: TimelinePage["entries"]): boolean {
   let compactions = 0;
   for (const { item } of entries) {
     if (
@@ -704,6 +838,15 @@ export function createPort(
     },
     async send(id, prompt, messageId) {
       await getApi().agents.ref(id).send(prompt, { messageId });
+    },
+    async steer() {
+      // Paseo 0.18.2 can replace an active turn after a provider refuses
+      // send({ activeTurnBehavior: "steer" }). The SDK exposes no steer-only
+      // contract for this call, so keep coordination at the checkpoint.
+      return "unsupported";
+    },
+    async readDeliveryTurn(query) {
+      return readDeliveryTurn(getApi(), query);
     },
     async historicalPush(agentId, messageId) {
       return readHistoricalPush(getApi(), agentId, messageId);

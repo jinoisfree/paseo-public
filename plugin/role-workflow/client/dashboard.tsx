@@ -2,6 +2,7 @@ import { reviewProgress } from "../shared/plan-review";
 import { selectionStageLabel } from "../shared/executor-selection";
 import { picksExecutor } from "../shared/executor-picker";
 import { ExecutorPicker } from "./executor-picker";
+import { ExecutorCoordinationCard, coordinationIdentity, coordinationPublication } from "./executor-coordination-card";
 import { FollowUpCard } from "./follow-up-card";
 import { generalAgentLabel } from "../shared/general-agent";
 import { capabilities } from "../shared/capabilities";
@@ -69,6 +70,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   const [filter, setFilter] = useState<WorkflowFilter>("all");
   const [focusedWorkflow, setFocusedWorkflow] = useState<string | undefined>(params?.workflowId);
   useEffect(() => setFocusedWorkflow(params?.workflowId), [params?.workflowId]);
+  const executorAgentId = params?.executorAgentId;
   const [executorProvider, setExecutorProvider] = useState<WorkflowProvider>("codex");
   const [catalogs, setCatalogs] = useState<Record<WorkflowProvider, RpcOutput<typeof models>>>({
     codex: { models: [], error: null },
@@ -93,7 +95,9 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   const [repositoryOpen, setRepositoryOpen] = useState<Record<string, boolean>>({});
   const workflows = data?.workflows ?? [];
   const pushFocus = useManagedPushFocus();
-  const visibleWorkflows = selectWorkflows(workflows, filter).filter(w => !focusedWorkflow || w.id === focusedWorkflow).sort(
+  const visibleWorkflows = selectWorkflows(workflows, executorAgentId ? "all" : filter).filter(
+    w => (!focusedWorkflow || w.id === focusedWorkflow) && (!executorAgentId || w.executeAgentId === executorAgentId),
+  ).sort(
     (left, right) => Number(right.id === pushFocus.id) - Number(left.id === pushFocus.id),
   );
   const c = theme.colors;
@@ -729,13 +733,13 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
         </Text>
       )}
       {!draft && !error && !loadError && <Text style={s.text}>상태를 불러오는 중…</Text>}
-      {focusedWorkflow ? button("전체 작업 보기", () => setFocusedWorkflow(undefined)) : <View style={s.row}>
+      {!executorAgentId && (focusedWorkflow ? button("전체 작업 보기", () => setFocusedWorkflow(undefined)) : <View style={s.row}>
         {modelChoice("전체", "all", filter === "all", () => setFilter("all"))}
         {modelChoice("일반개발", "general", filter === "general", () => setFilter("general"))}
         {modelChoice("연합개발", "federated", filter === "federated", () => setFilter("federated"))}
-      </View>}
+      </View>)}
       {data && visibleWorkflows.length === 0 && (
-        <Text style={s.text}>이 필터에 해당하는 작업이 없습니다.</Text>
+        <Text style={s.text}>{executorAgentId ? "이 대화에 연결된 구현 작업이 없습니다." : "이 필터에 해당하는 작업이 없습니다."}</Text>
       )}
       {visibleWorkflows.map((w) => (
         <View key={w.id} testID={`workflow-${w.id}`} style={s.card}>
@@ -745,6 +749,12 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>
           <Text style={s.text}>{w.detail}</Text>
+          {w.coordination?.map(item => {
+            const identity = coordinationIdentity(item);
+            return <ExecutorCoordinationCard key={identity} item={item} theme={theme} refresh={load}
+              publication={coordinationPublication(w, identity)}
+              canAnswer={!w.retired && w.status !== "completed" && !loadError && !data?.error} />;
+          })}
           {w.retired && <Text style={s.muted} testID={`retired-${w.id}`}>지원 종료(읽기 전용): 예전 병렬개발 작업입니다. 기록과 worktree·브랜치는 그대로 보존하며 이어서 진행할 수 없습니다.</Text>}
           {capabilities(w).standalone && <Text style={s.muted}>최초 대화에서 직접 구현 · 자체 점검</Text>}
           {w.selection && capabilities(w).executorSelection && (

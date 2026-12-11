@@ -50,6 +50,17 @@ test("tag names inside JSON strings do not hide the final block", () => {
   };
   assert.deepEqual(parseDecision(block(value)), { ...value, checks: [], remember: [] });
 });
+test("coordination fallback accepts a structured question and rejects a model-supplied user reply", () => {
+  const question = { kind: "register", submit: { itemId: "format", targets: ["A"], payload: {
+    kind: "question", text: "저장 형식을 선택하세요", options: [
+      { id: "csv", label: "CSV", impact: "스프레드시트에서 엽니다." },
+      { id: "json", label: "JSON", impact: "구조화 데이터를 유지합니다." },
+    ],
+  } } };
+  const input = { ...validDecision, status: "input", coordination: question };
+  assert.equal(parseDecision(block(input)).coordination.submit.payload.options[1].id, "json");
+  assert.throws(() => parseDecision(block({ ...input, coordination: { ...question, replyId: "model-reply" } })));
+});
 test("missing, trailing, malformed, invalid and empty-next blocks are rejected", () => {
   for (const text of [
     "no tag",

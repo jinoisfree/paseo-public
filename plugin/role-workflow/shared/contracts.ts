@@ -4,6 +4,7 @@ import { followUpViewSchema } from "./follow-up";
 import { executorSelectionSchema } from "./executor-selection";
 import { planConflictSchema } from "./plan-disposition";
 import { generalAgentSchema } from "./general-agent";
+import { coordinationAnswerSchema, coordinationItemSchema, coordinationKeySchema } from "./executor-coordination";
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 import {
@@ -93,6 +94,9 @@ export const archiveFinished = defineRpc({
   }),
 });
 export const workflowViewSchema = z.object({
+  coordination: z.array(coordinationItemSchema).default([]),
+  coordinationCardPending: z.array(coordinationKeySchema).default([]),
+  coordinationCardFailed: z.array(coordinationKeySchema).default([]),
   /** A contract 8·9 parallel task: kept as it was, never driven again, shown read-only. */
   retired: z.boolean().default(false),
   /** Contract 10 parallel development: the branches, the user's model per branch and the host's last comparison. */
@@ -254,6 +258,12 @@ export const control = defineRpc({
     status: workflowViewSchema.shape.status,
     detail: z.string(),
   }),
+});
+
+export const answerCoordination = defineRpc({
+  name: "workflow.answer-coordination",
+  input: coordinationAnswerSchema.extend({ workflowId: z.string().min(1) }),
+  output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 
 export const testNotification = defineRpc({

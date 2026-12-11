@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import {
+  coordinationAckSchema,
+  coordinationAnswerSchema,
+  coordinationEventSchema,
+  coordinationSchema,
+  coordinationSubmitSchema,
+} from "../shared/executor-coordination.ts";
+import {
+  authorizeCoordinationEvent,
+  completeCoordinationEffect,
+  emptyCoordination,
+  hasPendingCoordination,
+  transitionCoordination,
+} from "../server/executor-coordination.ts";
+
+const key = { workflowId: "workflow", approvalId: "approval-1", instructionId: "instruction-1", itemId: "q1" };
+const scope = {
+  ...key, planAgentId: "planner", executeAgentId: "executor", targets: ["A", "B", "C"],
+  repositories: ["/approved"], filesByTarget: { A: ["src/a"], B: ["src/b.ts"], C: [] },
+};
+const user = { kind: "user" };
+const host = { kind: "host" };
+const executor = { kind: "agent", agentId: "executor" };
+const planner = { kind: "agent", agentId: "planner" };
+
+const question = {
+  kind: "question", text: "내보내기 파일 형식을 선택하세요.",
+  options: [
+    { id: "csv", label: "CSV", impact: "스프레드시트로 엽니다." },
+    { id: "json", label: "JSON", impact: "구조를 보존합니다." },
+  ],
+};
+
+function register(payload = question, overrides = {}) {
+  const isQuestion = payload.kind === "question";
+  return {
+    ...key, ...overrides, kind: "register", eventId: "register-q1",
+    item: {
+      ...key, ...overrides, payload, targets: ["A", "C"],
+      sourceRole: isQuestion ? "execute" : "plan", sourceAgentId: isQuestion ? "executor" : "planner",
+      stage: isQuestion ? "open" : "ready", answer: null, deliveryId: null, receiptId: null,
+    },
+  };
+}
+
+function answer(value = { optionId: "csv" }, overrides = {}) {
+  return { ...key, kind: "answer", eventId: "answer-q1", answer: { replyId: "reply-1", value }, ...overrides };
+}
+
+function delivery(kind, deliveryId, receiptId = `receipt-${kind}`) {
+  return { ...key, kind, deliveryId, receiptId, eventId: `${kind}-q1` };
+}
+
+function append(state, event) {
+  return transitionCoordination(state, coordinationEventSchema.parse(event));
+}
+
+test("strict tool and RPC inputs carry choices and never accept a claimed role, approval, or permission", () => {
+  const submit = { itemId: "q1", targets: ["A", "C"], payload: question };
+  assert.equal(coordinationSubmitSchema.safeParse(submit).success, true);
+  for (const extra of [{ sourceRole: "plan" }, { approvalId: "approval-1" }, { allowPush: true }, { answer: {} }]) {
+    assert.equal(coordinationSubmitSchema.safeParse({ ...submit, ...extra }).success, false);
+  }
+  assert.equal(coordinationSubmitSchema.safeParse({ ...submit, files: ["src/a/../other.ts"] }).success, false);
+  assert.equal(coordinationSubmitSchema.safeParse({ ...submit, targets: ["A", "A"] }).success, false);
+  const options = [question.options[0], { ...question.options[1], id: "csv" }];
+  assert.equal(coordinationSubmitSchema.safeParse({ ...submit, payload: { ...question, options } }).success, false);
+  const rpc = { approvalId: "approval-1", instructionId: "instruction-1", itemId: "q1", replyId: "reply-1" };
+  assert.equal(coordinationAnswerSchema.safeParse({ ...rpc, value: { text: "사용자 지정" } }).success, true);
+  assert.equal(coordinationAnswerSchema.safeParse({ ...rpc, value: { text: "  " } }).success, false);
+  assert.equal(coordinationAnswerSchema.safeParse({ ...rpc, value: { text: "JSON", optionId: "json" } }).success, false);
+  assert.equal(coordinationAckSchema.safeParse({ itemId: "q1", deliveryId: "same-id", receiptId: "claimed" }).success, false);
+});
+
+test("the current approval, instruction, actor, targets, and owned files limit all caller mutations", () => {
+  const supplement = register({ kind: "supplement", text: "A의 CSV 헤더를 바로잡으세요." });
+  assert.equal(authorizeCoordinationEvent(scope, planner, supplement, { repository: "/approved", files: ["src/a/headers.ts"] }), true);
+  assert.equal(authorizeCoordinationEvent(scope, planner, supplement, { repository: "/another" }), false);
+  assert.equal(authorizeCoordinationEvent(scope, planner, supplement, { files: ["src/b.ts"] }), false);
+  assert.equal(authorizeCoordinationEvent(scope, planner, supplement, { files: ["src/abc/file.ts"] }), false);
+  assert.equal(authorizeCoordinationEvent(scope, planner, { ...supplement, item: { ...supplement.item, targets: ["D"] } }), false);
+  assert.equal(authorizeCoordinationEvent(scope, planner, { ...supplement, item: { ...supplement.item, sourceAgentId: "other" } }), false);
+  assert.equal(authorizeCoordinationEvent(scope, executor, supplement), false);
+  assert.equal(authorizeCoordinationEvent(scope, planner, register()), false);
+  assert.equal(authorizeCoordinationEvent(scope, { kind: "agent", agentId: "subagent" }, register()), false);
+  assert.equal(authorizeCoordinationEvent(scope, executor, register()), true);
+  for (const actor of [executor, planner, host]) {
+    assert.equal(authorizeCoordinationEvent(scope, actor, answer()), false);
+  }
+  assert.equal(authorizeCoordinationEvent(scope, user, answer()), true);
+  assert.equal(authorizeCoordinationEvent(scope, user, answer(undefined, { approvalId: "retired" })), false);
+  assert.equal(authorizeCoordinationEvent(scope, user, answer(undefined, { instructionId: "previous" })), false);
+  assert.equal(authorizeCoordinationEvent(scope, host, delivery("sent", "stable-id")), true);
+  assert.equal(authorizeCoordinationEvent(scope, executor, delivery("sent", "stable-id")), false);
+  assert.equal(authorizeCoordinationEvent(scope, planner, delivery("received", "stable-id")), false);
+  assert.equal(authorizeCoordinationEvent(scope, executor, delivery("received", "stable-id")), true);
+});
+
+test("a question persists its card and opens delivery only for one valid user answer", () => {
+  const initial = emptyCoordination();
+  const open = append(initial, register());
+  assert.deepEqual(initial, { version: 1, items: [], outbox: [], consumed: [] });
+  assert.equal(open.items[0].stage, "open");
+  assert.equal(open.items[0].deliveryId, null);
+  assert.deepEqual(open.outbox.map(effect => effect.kind), ["show_card"]);
+  assert.equal(hasPendingCoordination(open), true);
+  assert.equal(append(open, register()), open);
+  assert.equal(append(open, answer({ optionId: "unknown" })), open);
+
+  const displayed = completeCoordinationEffect(open, open.outbox[0].id);
+  assert.deepEqual(displayed.outbox, []);
+  assert.equal(hasPendingCoordination(displayed), true);
+  assert.equal(completeCoordinationEffect(displayed, open.outbox[0].id), displayed);
+  const restored = coordinationSchema.parse(JSON.parse(JSON.stringify(displayed)));
+  const answered = append(restored, answer());
+  assert.equal(answered.items[0].stage, "ready");
+  assert.deepEqual(answered.items[0].answer, { replyId: "reply-1", value: { optionId: "csv" } });
+  assert.deepEqual(answered.outbox.map(effect => [effect.kind, effect.id]), [["deliver", answered.items[0].deliveryId]]);
+  assert.equal(append(answered, answer()), answered);
+  assert.equal(append(answered, answer({ optionId: "json" }, { eventId: "different-click" })), answered);
+  assert.equal(completeCoordinationEffect(answered, answered.items[0].deliveryId), answered);
+});
+
+test("two independent questions retain their individual choices and reject a replayed reply ID", () => {
+  const first = append(emptyCoordination(), register());
+  const itemId = "q2";
+  const second = append(first, { ...register(question, { itemId }), eventId: "register-q2" });
+  assert.equal(second.items.length, 2);
+  const answered = append(second, answer());
+  assert.equal(append(answered, answer({ optionId: "json" }, { itemId, eventId: "answer-q2" })), answered);
+  const both = append(answered, answer({ text: "TSV" }, {
+    itemId, eventId: "answer-q2", answer: { replyId: "reply-2", value: { text: "TSV" } },
+  }));
+  assert.deepEqual(both.items.map(item => item.answer.value), [{ optionId: "csv" }, { text: "TSV" }]);
+  assert.notEqual(both.items[0].deliveryId, both.items[1].deliveryId);
+  assert.deepEqual(both.outbox.map(effect => effect.kind), ["deliver", "deliver"]);
+});
+
+test("send, receipt, and application advance independently and require the original delivery ID", () => {
+  const event = register({ kind: "report_request", text: "현재 결과를 보고하세요." });
+  const ready = append(emptyCoordination(), event);
+  const id = ready.items[0].deliveryId;
+  assert.equal(id, append(emptyCoordination(), event).items[0].deliveryId);
+  assert.equal(append(ready, delivery("sent", "unrelated")), ready);
+  assert.equal(append(ready, delivery("applied", id)), ready);
+
+  const sent = append(ready, delivery("sent", id));
+  assert.equal(sent.items[0].stage, "sent");
+  assert.equal(sent.items[0].receiptId, "receipt-sent");
+  assert.deepEqual(sent.outbox, []);
+  assert.equal(hasPendingCoordination(sent), true);
+  assert.equal(append(sent, delivery("applied", id)), sent);
+
+  const received = append(sent, delivery("received", id));
+  assert.equal(received.items[0].stage, "received");
+  assert.equal(received.items[0].receiptId, "receipt-received");
+  assert.equal(hasPendingCoordination(received), true);
+  assert.equal(append(received, delivery("applied", "another")), received);
+
+  const applied = append(received, delivery("applied", id));
+  assert.equal(applied.items[0].stage, "applied");
+  assert.equal(applied.items[0].receiptId, "receipt-applied");
+  assert.equal(hasPendingCoordination(applied), false);
+  assert.equal(append(applied, delivery("applied", id)), applied);
+});
+
+test("checkpoint acknowledgment can resolve an uncertain send without a second delivery", () => {
+  const ready = append(append(emptyCoordination(), register()), answer());
+  const replayed = coordinationSchema.parse(JSON.parse(JSON.stringify(ready)));
+  const id = ready.items[0].deliveryId;
+  assert.equal(replayed.outbox[0].id, id);
+  const received = append(replayed, delivery("received", id));
+  assert.equal(received.items[0].stage, "received");
+  assert.deepEqual(received.outbox, []);
+  assert.equal(append(received, delivery("sent", id)), received);
+});
+
+test("cancelled items ignore late answers and a new approved instruction gets its own IDs", () => {
+  const open = append(emptyCoordination(), register());
+  const cancelled = append(open, { ...key, kind: "cancel", eventId: "cancel-q1" });
+  assert.equal(cancelled.items[0].stage, "cancelled");
+  assert.equal(hasPendingCoordination(cancelled), false);
+  assert.equal(append(cancelled, answer()), cancelled);
+
+  const newScope = { approvalId: "approval-2", instructionId: "instruction-2" };
+  const renewed = append(cancelled, register(question, newScope));
+  assert.deepEqual(renewed.items.map(item => item.stage), ["cancelled", "open"]);
+  assert.notEqual(renewed.outbox[0].id, open.outbox[0].id);
+  assert.equal(authorizeCoordinationEvent({ ...scope, ...newScope }, user, answer()), false);
+});

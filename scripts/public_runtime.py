@@ -1,4 +1,5 @@
 """Portable paths for the public distribution; no state is created on import."""
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -73,8 +74,47 @@ def backup_root(config=None):
     return Path(config.get('backupDir', data_root(config)/'backups')).expanduser()
 
 
+def protected_result_delivery(directory, workflow):
+    """Read the current result-delivery generation selected by the workflow row."""
+    detail = workflow.get('detail')
+    prefix = '[result-delivery:'
+    if not isinstance(detail, str) or prefix not in detail:
+        return False
+    marker = re.search(r'\[result-delivery:v1:([1-9][0-9]*):([0-9a-f]{64})\]\Z', detail)
+    owner = workflow.get('id')
+    if (not marker or detail.index(prefix) != marker.start()
+            or not isinstance(owner, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', owner)
+            or len(marker[1]) > 16 or int(marker[1]) > (1 << 53) - 1):
+        raise ValueError('Invalid result-delivery pointer; update refused')
+    plan = workflow.get('plan')
+    if not isinstance(plan, dict) or plan.get('id') != f'rollback-guard:{owner}:plan':
+        raise ValueError('Invalid result-delivery guard; update refused')
+    record_path = directory/'result-delivery'/owner/f'{marker[1]}.json'
+    try:
+        raw = record_path.read_bytes()
+    except OSError as error:
+        raise ValueError(f'Cannot read result-delivery generation {marker[1]}; update refused') from error
+    if sha256(raw).hexdigest() != marker[2]:
+        raise ValueError('Result-delivery fingerprint mismatch; update refused')
+    try:
+        record = json.loads(raw.decode('utf-8'))
+    except (UnicodeError, ValueError) as error:
+        raise ValueError('Invalid result-delivery data; update refused') from error
+    if (not isinstance(record, dict) or type(record.get('format')) is not int or record['format'] != 1
+            or record.get('workflowId') != owner or type(record.get('generation')) is not int
+            or record['generation'] != int(marker[1])
+            or record.get('phase') not in ('awaiting', 'captured', 'forwarding') or record.get('ended')
+            or any(not isinstance(record.get(key), str) or not record[key] for key in ('agentId', 'deliveryId'))):
+        raise ValueError('Invalid result-delivery generation; update refused')
+    inner = record.get('workflow')
+    executor = inner.get('execute') if isinstance(inner, dict) and inner.get('id') == owner else None
+    if not isinstance(executor, dict) or executor.get('id') != record['agentId']:
+        raise ValueError('Invalid result-delivery workflow; update refused')
+    return True
+
+
 def busy_workflows(home):
-    """Numbers of active workflows that are sending an instruction or compacting."""
+    """Workflows holding a delivery, sending an instruction or compacting."""
     file = paseo_home(home)/'role-workflow/state.json'
     if not file.exists():
         return []
@@ -124,6 +164,10 @@ def busy_workflows(home):
         family_id = w.get('id')
         number = w.get('number', family_id or '번호 미확인')
         plan = w.get('plan')
+        if protected_result_delivery(file.parent, w):
+            if number not in blocked:
+                blocked.append(number)
+            continue
         # A contract 8·9 parallel task is retired: it is kept read-only, never driven, and never holds an update back.
         if isinstance(family_id, str) and isinstance(plan, dict) and plan.get('id') == f'rollback-guard:{family_id}:plan':
             continue
