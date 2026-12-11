@@ -71,6 +71,20 @@ export interface FollowUpHost {
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
 const fileFor = (w: Workflow, name: string) => name.replace(/[^\w.-]/g, "_") || `doc-${w.id}`;
 
+export function reviewerRecovery(w: Workflow) {
+  const pending = w.followUp?.pending;
+  if (pending?.role !== "reviewer" || pending.purpose !== "review") return undefined;
+  return [w.quotaPause, w.transientPause].find(record => record?.followUp && record.role === "reviewer" &&
+    (record.sourcePendingId === pending.id || record.sourcePendingId === (pending.sourcePendingId ?? pending.id)));
+}
+
+export function reviewCanProceed(w: Workflow, retry = false) {
+  if (w.held || w.heldApproval || w.planIssue || w.generalTransition || w.pushApprovalPending) return false;
+  if (w.status === "active") return !w.asker;
+  if (w.status === "needs_input") return !w.asker || w.asker === "reviewer";
+  return retry && !w.asker && (w.status === "error" || w.status === "paused" && !!reviewerRecovery(w));
+}
+
 /** What the reviewer and the executor receive for a document: the fixed copy, never the live file. */
 function documentSection(copyRoot: string, version: FollowUpVersion, contents: Map<string, string>): string {
   return version.documents.map(doc =>
@@ -357,18 +371,11 @@ export class FollowUpReview {
     return { f, pending, reviewer };
   }
 
-  private reviewCanProceed(w: Workflow, retry = false) {
-    if (w.held || w.heldApproval || w.planIssue || w.generalTransition || w.pushApprovalPending) return false;
-    if (w.status === "active") return !w.asker;
-    if (w.status === "needs_input") return !w.asker || w.asker === "reviewer";
-    return retry && (w.status === "paused" || w.status === "error") && !w.asker;
-  }
-
   /** The current receipt and its completed turn are the only authority for a recovered review. */
   async recoverReview(w: Workflow, retry = false, ended?: DeliveryQuery["ended"], failure?: ReviewFailure): Promise<ReviewRecovery> {
     const request = this.currentReview(w);
     const readDeliveryTurn = this.host.readDeliveryTurn;
-    if (!request || !readDeliveryTurn || !this.reviewCanProceed(w, retry)) return { kind: "none" };
+    if (!request || !readDeliveryTurn || !reviewCanProceed(w, retry)) return { kind: "none" };
     const { f, pending, reviewer } = request;
     const generation = f.generation, hash = pending.hash, agentId = reviewer.id, deliveryId = pending.id;
     const quota = w.quotaPause;
@@ -387,7 +394,7 @@ export class FollowUpReview {
       return { kind: "waiting", reason: "read-failed" };
     }
     if (w.followUp !== f || f.generation !== generation || f.version?.hash !== hash || f.pending !== pending ||
-        pending.id !== deliveryId || w.reviewer?.id !== agentId || !this.reviewCanProceed(w, retry)) return { kind: "none" };
+        pending.id !== deliveryId || w.reviewer?.id !== agentId || !reviewCanProceed(w, retry)) return { kind: "none" };
     if (read.kind === "waiting") {
       if (read.reason === "turn-ambiguous" && currentAttempt?.ending && !currentAttempt.ending.confirmed && !ended)
         delete currentAttempt.ending;
@@ -422,7 +429,7 @@ export class FollowUpReview {
   async reviewDeliveryEnded(w: Workflow, agentId: string, ended?: DeliveryQuery["ended"], failure?: ReviewFailure): Promise<boolean> {
     if (!this.host.readDeliveryTurn || !this.active(w) || w.reviewer?.id !== agentId) return false;
     const request = this.currentReview(w);
-    if (!request || !this.reviewCanProceed(w) || !ended) return true;
+    if (!request || !reviewCanProceed(w) || !ended) return true;
     const { pending, f } = request;
     const attempt = f.reviewAttempt?.deliveryId === pending.id ? f.reviewAttempt : undefined;
     if (pending.stage === "queued" && (attempt?.retryOf || pending.budgetCharged === false && !pending.deliveryHash)) return true;
@@ -512,7 +519,7 @@ export class FollowUpReview {
         }
         return true;
       }
-      if (!this.reviewCanProceed(w)) return true;
+      if (!reviewCanProceed(w)) return true;
       if (this.host.readDeliveryTurn && (!messageIds?.length || messageIds.includes(request.pending.id)))
         await this.recoverReview(w, false, turn.turnId ? { turnId: turn.turnId, outcome: turn.canceled ? "canceled" : turn.failed === null ? "completed" : "failed" } : undefined,
           turn.failed !== null && turn.turnId ? { message: turn.failed, code: turn.failureCode, observedAt: turn.failureObservedAt } : undefined);
@@ -681,7 +688,7 @@ export class FollowUpReview {
     const f = this.active(w);
     if (!f || w.status === "paused") return;
     if (f.pending?.role === "reviewer" && this.host.readDeliveryTurn) {
-      if (w.status !== "active" || !this.reviewCanProceed(w)) return;
+      if (w.status !== "active" || !reviewCanProceed(w)) return;
       const review = this.currentReview(w);
       if (!review) {
         if (!w.reviewer && f.stage === "saved" && f.pending.stage === "queued" && f.pending.purpose === "review" && f.pending.hash === f.version?.hash)
@@ -692,7 +699,7 @@ export class FollowUpReview {
           (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > (this.host.now?.() ?? Date.now()))) return;
       const queued = review.pending.stage === "queued" && !review.pending.deliveryHash;
       const stagedRetry = queued && review.pending.retry && f.reviewAttempt?.deliveryId === review.pending.id && !!f.reviewAttempt.retryOf;
-      if (stagedRetry && (reviewRetry || !w.quotaPause?.followUp && !w.transientPause?.followUp)) { await this.deliver(w, f); return; }
+      if (stagedRetry && (reviewRetry || !reviewerRecovery(w))) { await this.deliver(w, f); return; }
       // A newly constructed request is marked unsent. Earlier queued records may instead
       // be a failed or interrupted attempt and must go through the receipt check.
       if (queued && review.pending.budgetCharged === false && !review.pending.retry && !review.pending.counted) {
@@ -780,9 +787,14 @@ export class FollowUpReview {
     const quota = w.quotaPause;
     if (quota?.followUp && quota.retryAt !== null && (this.host.now?.() ?? Date.now()) < quota.retryAt)
       return { ok: false, detail: `사용량 한도 대기 중입니다. ${new Date(quota.retryAt).toISOString()} 이후 다시 확인하세요.` };
-    const review = this.host.readDeliveryTurn && this.currentReview(w);
+    const current = this.currentReview(w);
+    const staged = f.pending?.stage === "queued" && f.reviewAttempt?.deliveryId === f.pending.id && f.reviewAttempt.retryOf;
+    if ((current || staged) && !reviewCanProceed(w, true))
+      return { ok: false, detail: "현재 작업의 사용자 응답 또는 재개를 기다리고 있습니다." };
+    if (staged && (!current || !this.host.readDeliveryTurn))
+      return { ok: false, detail: "현재 검토 시도의 원본을 확인할 수 없습니다." };
+    const review = this.host.readDeliveryTurn && current;
     if (review) {
-      const staged = review.pending.stage === "queued" && f.reviewAttempt?.deliveryId === review.pending.id && f.reviewAttempt.retryOf;
       if (staged) {
         if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
       } else {

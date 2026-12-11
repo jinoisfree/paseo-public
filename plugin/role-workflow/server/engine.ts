@@ -78,7 +78,7 @@ import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
 import { Recovery, pendingCharged, recoveryCharged, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
-import { storedFollowUpSchema } from "./follow-up";
+import { reviewCanProceed, reviewerRecovery, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
 import { ExecutorChoice } from "./executor-choice";
 import { ManagedPushes } from "./managed-pushes";
@@ -1184,6 +1184,7 @@ export class WorkflowEngine {
         }
         const result = await this.planReviewGate.followUpAct(w, input.action);
         await this.save();
+        if (!result.ok) return result;
         await this.planReviewGate.followUpStep(w);
         if (w.status === "active") await this.advance(w);
         return result;
@@ -4015,7 +4016,7 @@ export class WorkflowEngine {
       await this.generalMode.deliverGeneral(w);
     }
     const followUp = w.followUp;
-    if (w.status === "active" && (w.quotaPause?.followUp || w.transientPause?.followUp) &&
+    if (w.status === "active" && reviewCanProceed(w) && reviewerRecovery(w) &&
         followUp?.pending?.stage === "queued" && followUp.pending.purpose === "review" &&
         followUp.reviewAttempt?.deliveryId === followUp.pending.id && followUp.reviewAttempt.retryOf) {
       // Resume can stop after its active checkpoint and before this staged ID reaches the sender.
@@ -4146,9 +4147,12 @@ export class WorkflowEngine {
   private async followUpBeforeRetry(w: Workflow) {
     const protectedReview = this.port.readDeliveryTurn && w.followUp?.pending?.purpose === "review";
     const pending = w.followUp?.pending, attempt = w.followUp?.reviewAttempt;
+    const staged = pending?.purpose === "review" && pending.stage === "queued" && attempt?.deliveryId === pending.id && attempt.retryOf;
+    if (staged && !protectedReview) return false;
+    if (protectedReview && !reviewCanProceed(w, true)) return false;
     if (protectedReview && w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기") &&
         (w.recoveryCheck.attempts >= 5 || w.recoveryCheck.nextCheckAt > this.now())) return false;
-    if (protectedReview && pending?.stage === "queued" && attempt?.deliveryId === pending.id && attempt.retryOf) return true;
+    if (staged) return true;
     const observed = await this.planReviewGate.followUpRecoverReview(w, true);
     if (observed.kind === "handled") await this.planReviewGate.followUpStep(w);
     if (observed.kind === "retry") this.planReviewGate.followUpRetryReviewDelivery(w);
@@ -4919,6 +4923,8 @@ export class WorkflowEngine {
     if ([w.plan, w.execute, w.reviewer].some(m => m?.compaction)) return;
     const pending = (channel ? channel.pending : w.pending) as Pending | null;
     if (!pending || pending.stage === "sent" || w.status !== "active") return;
+    const reviewRetry = channel && w.followUp?.reviewAttempt?.deliveryId === pending.id ? w.followUp.reviewAttempt.retryOf : undefined;
+    if (reviewRetry && (!this.port.readDeliveryTurn || !reviewCanProceed(w))) return;
     const primaryExecute = !channel && this.pendingResultDelivery(w) === pending;
     const resultDelivery = !channel && this.resultDeliveries.get(w.id);
     const primaryReview = !!resultDelivery && resultDelivery.phase === "forwarding" && resultDelivery.reviewDeliveryId === pending.id;
@@ -4945,13 +4951,12 @@ export class WorkflowEngine {
       } else await this.confirmDelivery(pending, member);
       return;
     }
-    const recovery = w.quotaPause ?? w.transientPause;
-    const reviewRetry = channel && w.followUp?.reviewAttempt?.deliveryId === pending.id ? w.followUp.reviewAttempt.retryOf : undefined;
+    const recovery = reviewRetry ? reviewerRecovery(w) : w.quotaPause ?? w.transientPause;
     const retryingFailure = !!pending.retry && (!!reviewRetry || this.recoveryRetryIds.has(pending.id) ||
       recovery?.role === pending.role && recovery.sourcePendingId === (pending.sourcePendingId ?? null));
     if (!this.receptive(snapshot, retryingFailure)) return;
     const standalone = capabilities(w).standalone;
-    const quotaRetry = retryingFailure ? w.quotaPause : null;
+    const quotaRetry = retryingFailure && recovery === w.quotaPause ? w.quotaPause : null;
     if (quotaRetry && (this.recovery.quotaBlocked(w, pending.role) || !(await this.settings()).autoResumeQuota)) {
       this.recovery.stopQuota(w);
       w.status = standalone ? "active" : "needs_input";

@@ -511,3 +511,51 @@ test('an attributable latest different turn leaves a staged review waiting after
   assert.equal(latestReads, 5);
   assert.equal(received(f, reviewer).length, sent);
 });
+
+for (const wait of ['planner question', 'held approval', 'push approval', 'explicit pause', 'unrelated reservation']) {
+  test(`a staged reviewer retry respects the existing ${wait}`, async t => {
+    const x = await failedReviewReceipt(t, transient), { f, reviewer } = x;
+    x.advance(24 * HOUR);
+    let w = await f.live();
+    assert.equal(await f.engine.followUpBeforeRetry(w), true);
+    const set = {
+      'planner question'() { w.status = 'needs_input'; w.asker = 'plan'; },
+      'held approval'() {
+        w.status = 'active';
+        w.heldApproval = { id: 1, inboxKey: 'held-plan', decisionHash: 'held-plan-hash', summary: 'held', handoff: '', at: '' };
+      },
+      'push approval'() { w.status = 'active'; w.pushApprovalPending = true; },
+      async 'explicit pause'() { await f.engine.control(f.id, 'pause'); w = await f.live(); },
+      'unrelated reservation'() { w.transientPause.sourcePendingId = 'different-review-request'; },
+    };
+    await set[wait]();
+    await f.engine.save();
+    await f.restart();
+    w = await f.live();
+    const before = structuredClone({
+      status: w.status, asker: w.asker, heldApproval: w.heldApproval, pushApprovalPending: w.pushApprovalPending,
+      pending: w.followUp.pending, attempt: w.followUp.reviewAttempt, reservation: w.transientPause,
+    });
+    const receives = received(f, reviewer).length, reads = x.reads.length;
+    const result = await f.engine.followUpAction({ id: f.id, action: 'retry' });
+    assert.equal(result.ok, false);
+    assert.equal(await f.engine.followUpBeforeRetry(w), false);
+    await f.engine.planReviewGate.followUpStep(w, true);
+    await f.engine.deliver(w, w.followUp);
+    const after = await f.live();
+    assert.deepEqual({
+      status: after.status, asker: after.asker, heldApproval: after.heldApproval, pushApprovalPending: after.pushApprovalPending,
+      pending: after.followUp.pending, attempt: after.followUp.reviewAttempt, reservation: after.transientPause,
+    }, before);
+    assert.equal(received(f, reviewer).length, receives);
+    assert.equal(x.reads.length, reads);
+
+    if (wait === 'explicit pause') {
+      await f.engine.tick();
+      assert.equal(received(f, reviewer).length, receives);
+      await f.engine.control(f.id, 'resume');
+      await f.engine.tick();
+      assert.deepEqual(received(f, reviewer).slice(receives).map(row => row.messageId), [before.pending.id]);
+    }
+  });
+}
