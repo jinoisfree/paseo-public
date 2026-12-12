@@ -1,3 +1,4 @@
+import { startSelectionSchema } from "./development-start";
 import { subagentChoiceSchema, subagentPlanSchema, subagentRunSchema } from "./subagent-plan";
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
 import { followUpViewSchema } from "./follow-up";
@@ -147,6 +148,8 @@ export const workflowViewSchema = recoveryViewSchema.extend({
   startWait: z.array(z.string()).default([]),
   contract: z.number().int().default(1),
   selection: executorSelectionSchema.nullable().default(null),
+  startScope: z.string().optional(),
+  startSelection: startSelectionSchema.nullable().optional(),
   heldPlan: z.boolean().default(false),
   reviewSelection: reviewSelectionSchema.optional(),
   planReview: planReviewSchema.optional(),
@@ -238,6 +241,11 @@ export const setRepositories = defineRpc({
   name: "workflow.repositories",
   input: z.object({ id: z.string(), paths: repositoryPathsSchema }),
   output: z.object({ repositories: repositoryPathsSchema }),
+});
+export const startDevelopment = defineRpc({
+  name: "workflow.start-development",
+  input: z.object({ id: z.string().min(1), selection: startSelectionSchema }).strict(),
+  output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 export const selectMode = defineRpc({
   name: "workflow.select-mode",

@@ -35,6 +35,7 @@ import {
   selectPlanReview,
   reviewOptions,
   selectMode,
+  startDevelopment,
   selectPlacement,
   testNotification,
   type Settings,
@@ -462,6 +463,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(selectPlacement, async (input, context) => {
     attach(context.paseo);
     return engine.selectPlacement(input.id, input.placement);
+  });
+  server.handle(startDevelopment, async (input, context) => {
+    attach(context.paseo);
+    return engine.startDevelopment(input.id, input.selection);
   });
   server.handle(selectMode, async (input, context) => {
     attach(context.paseo);

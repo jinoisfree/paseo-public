@@ -6,6 +6,7 @@ import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { registerResumeButtons } from "./client/resume-buttons";
 import { reportControl } from "./client/control-feedback";
 import { resumeResult } from "./shared/resume";
+import { findWorkflowByAgent } from "./shared/workflow-lookup";
 import { Dashboard } from "./client/dashboard";
 import { chatControl, chatFederate } from "./shared/chat-command";
 import { control, status } from "./shared/contracts";
@@ -129,6 +130,12 @@ export default function contribute(client: PluginClientContext) {
         reportControl("");
         try {
           const { workflows } = await rpc(status, {});
+          const workflow = findWorkflowByAgent(workflows, agent.id);
+          if (workflow && (workflow.contract ?? 1) >= 11 && workflow.mode === "undecided") {
+            reportControl("개발 시작 화면에서 요청 범위와 담당을 선택하세요.");
+            client.openScreen({ screenId: "workflow", params: { workflowId: workflow.id } });
+            return;
+          }
           const action = chatFederate(workflows, agent.id, agent.status, args);
           if (action.kind === "control")
             reportControl(resumeResult(await rpc(control, action.input)));

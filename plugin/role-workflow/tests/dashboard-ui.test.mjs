@@ -186,3 +186,51 @@ test("T06-1 the settings list the follow-up scope auto-approval, off by default,
     assert.equal(saved.settings.autoApproveFollowUpScope, true);
     assert.equal(saved.expectedRevision, 0);
 }));
+
+test("T01/T03 a contract 11 start can be cancelled, then submitted once and restored", { timeout: 60_000 }, () => each(async (page, open) => {
+  const row = { id: "fresh11", contract: 11, mode: "undecided", status: "active", startScope: "정해둔 범위" };
+  await page.evaluate(() => {
+    window.rpc["workflow.start-development"] = async input => {
+      window.calls.push(input);
+      return { ok: true, detail: "시작" };
+    };
+  });
+  await open([row]);
+  const form = page.getByTestId("development-start");
+  const button = (scope, name) => scope.getByRole("button", { name, exact: true });
+  await button(form, "단순 개발").click();
+  await form.getByRole("textbox", { name: "요청 범위" }).fill("취소할 범위");
+  await button(form, "취소").click();
+  assert.deepEqual(await page.evaluate(() => window.calls), []);
+
+  await button(form, "위임 개발(병렬)").click();
+  await form.getByRole("textbox", { name: "요청 범위" }).fill("시험 범위");
+  await button(form, "별도 구현 대화").click();
+  await button(form, "Codex").click();
+  for (const id of ["development-worker", "development-branch-default"]) {
+    const field = form.getByTestId(id);
+    await button(field, "Builder").click();
+    await button(field, "High").click();
+  }
+  await button(form, "검증 안 함").click();
+  await button(form, "앞 작업이 끝나면 시작").click();
+  assert.deepEqual(await page.evaluate(() => window.calls), []);
+  await button(form, "개발 시작").click();
+  await page.getByTestId("development-start-saved").waitFor();
+  const calls = await page.evaluate(() => window.calls);
+  assert.equal(calls.length, 1);
+  const { requestId, ...chosen } = calls[0].selection;
+  assert.ok(requestId);
+  assert.equal(calls[0].id, row.id);
+  const workerChoice = { provider: "codex", model: "builder", thinking: "high" };
+  assert.deepEqual(chosen, {
+    scope: "시험 범위", mode: "parallel", location: "separate",
+    workerChoice, branchDefault: workerChoice, reviewChoice: null, placement: "wait",
+  });
+  await open([{ ...row, mode: "federated", startSelection: calls[0].selection }]);
+  const saved = page.getByTestId("development-start-saved");
+  await saved.getByText("시험 범위", { exact: true }).waitFor();
+  assert.equal(await saved.getByRole("button").count(), 0);
+  assert.equal(await page.getByTestId("development-start").count(), 0);
+  assert.equal(await page.evaluate(() => window.calls.length), 1);
+}));

@@ -39,7 +39,7 @@ ${INPUT_GUIDE}
 /** Removes every block this plugin owns except the role block, which roles.ts replaces. */
 export function stripManagedBlocks(existing: string): string {
   return existing
-    .replace(/\n?<paseo-work-mode-v[45]>[^]*?<\/paseo-work-mode-v[45]>/g, "")
+    .replace(/\n?<paseo-work-mode-v[456]>[^]*?<\/paseo-work-mode-v[456]>/g, "")
     .replace(/\n?<paseo-executor-selection-v[45]>[^]*?<\/paseo-executor-selection-v[45]>/g, "")
     .replace(/\n?<paseo-general-agent-v1>[^]*?<\/paseo-general-agent-v1>/g, "")
     .replace(/\n?<paseo-agent-rules-v1>[^]*?<\/paseo-agent-rules-v1>/g, "")

@@ -10,7 +10,7 @@ import { type executorPickerCardSchema, REVIEW_LOCKED, firstPlanGated, picksExec
 import type { SubagentChoice, subagentPlanSchema } from "../shared/subagent-plan";
 import type { WorkflowProvider } from "../shared/assignment";
 
-type ReviewChoice = { enabled: boolean | null; provider: WorkflowProvider | null; model: string; thinking: string | null };
+export type ReviewChoice = { enabled: boolean | null; provider: WorkflowProvider | null; model: string; thinking: string | null };
 
 type Workflow = Parameters<typeof picksExecutor>[0] & {
   id: string;
@@ -35,7 +35,7 @@ const PROVIDERS: [WorkflowProvider, string][] = [["codex", "Codex"], ["claude", 
 type Emphasis = (target: FocusTarget | undefined, selected: boolean, disabled: boolean) => { testID?: string; style?: { borderWidth: number; borderColor: string } };
 
 /** Shared rows, selection emphasis, labels, step boxes and action buttons for both pickers. */
-function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus: FocusTarget | null = null, inheritedEmphasis?: Emphasis) {
+export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus: FocusTarget | null = null, inheritedEmphasis?: Emphasis) {
   const [reduceMotion, setReduceMotion] = useState(true);
   const [blink, setBlink] = useState({ target: focus, on: true });
   useEffect(() => {
@@ -118,7 +118,7 @@ function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus:
 /** Picks the federated executor from the live catalog, with every thinking option shown. */
 type PickerProps = {workflow: Workflow; theme: PluginHostProps["theme"]; onChanged?: () => void; placementDefault?: "ask" | "worktree" | "wait"};
 export function ExecutorPicker(props: PickerProps) {
-  if (props.workflow.retired) return null;
+  if (props.workflow.retired || (props.workflow.contract ?? 1) >= 11) return null;
   return <SinglePicker {...props} />;
 }
 /**
@@ -272,9 +272,9 @@ function SinglePicker({ workflow, theme, onChanged, placementDefault = "ask" }: 
 }
 
 /** Whether and by whom the first plan is reviewed; locked once a review ran, when the card only reports its progress. */
-function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, locked }: {
+export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, locked, disabled = false }: {
   workflow: Workflow; approval: Workflow["heldApproval"]; theme: PluginHostProps["theme"]; onChanged?: () => void;
-  choice: ReviewChoice; onChoice: (choice: ReviewChoice) => void; onComplete: (complete: boolean) => void; title: string; emphasize: Emphasis;
+  choice: ReviewChoice; onChoice: (choice: ReviewChoice) => void; onComplete: (complete: boolean) => void; title: string; emphasize?: Emphasis; disabled?: boolean;
   locked: boolean;
 }) {
   const read = useRpc(reviewOptions), choose = useRpc(selectPlanReview);
@@ -305,7 +305,7 @@ function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoi
   const savedMatch = !!(enabled && saved?.enabled && saved.stage === "ready" && saved.provider === provider && saved.model === model && saved.thinking === thinking);
   const complete = locked || enabled === false || savedMatch || !!(enabled && provider && selected && !selected.reason && thinking !== null);
   useEffect(() => onComplete(complete), [complete, onComplete]);
-  const { styles, option, line, zone } = usePickerOptions(theme, busy, null, emphasize);
+  const { styles, option, line, zone } = usePickerOptions(theme, busy || disabled, null, emphasize);
   const extra = async () => {
     if (!approval) return;
     setBusy(true);

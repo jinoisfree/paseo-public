@@ -67,7 +67,7 @@ export class GeneralMode {
     failed: string | null,
     key: string,
   ) {
-    if (w.mode === "undecided" && workflowRequestedMode(w, userText(request)) === "general")
+    if (w.contract < 11 && w.mode === "undecided" && workflowRequestedMode(w, userText(request)) === "general")
       this.generalize(w);
     if (w.mode !== "general" || w.plan?.id !== agentId || capabilities(w).current) return false;
     if (!w.goal) w.goal = goal || request;
@@ -171,6 +171,11 @@ export class GeneralMode {
       const w = (await this.host.db()).workflows.find(
         (row) => row.plan?.id === agentId && (row.mode === "general" || capabilities(row).current),
       );
+      if (w?.contract === 11) {
+        if (w.brainstorm && timelinePlanningChoice(items)?.label === "개발 안 함")
+          await this.host.choosePlanningMode(w, "개발 안 함");
+        return;
+      }
       if (w && capabilities(w).current) {
         if (w.contract >= 8 && w.mode === "undecided") {
           const selected = timelinePlanningChoice(items);

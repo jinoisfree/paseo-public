@@ -1,6 +1,7 @@
 import { reviewProgress } from "../shared/plan-review";
 import { selectionStageLabel } from "../shared/executor-selection";
 import { picksExecutor } from "../shared/executor-picker";
+import { DevelopmentStart } from "./development-start";
 import { ExecutorPicker } from "./executor-picker";
 import { ExecutorCoordinationCard, coordinationIdentity, coordinationPublication } from "./executor-coordination-card";
 import { FollowUpCard } from "./follow-up-card";
@@ -122,7 +123,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   const workflows = data?.workflows ?? [];
   const pushFocus = useManagedPushFocus();
   // '/federate 로 연합개발 전환' is offered only while some task can still take it (chatFederate's own condition).
-  const convertible = workflows.some(w => w.mode !== "federated" && !federateLocked(w));
+  const convertible = workflows.some(w => (w.contract ?? 1) < 11 && w.mode !== "federated" && !federateLocked(w));
   const visibleWorkflows = selectWorkflows(workflows, executorAgentId ? "all" : filter).filter(
     w => (!focusedWorkflow || w.id === focusedWorkflow) && (!executorAgentId || w.executeAgentId === executorAgentId),
   ).sort(
@@ -835,10 +836,11 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           })}
           {w.retired && <Text style={s.muted} testID={`retired-${w.id}`}>지원 종료(읽기 전용): 예전 병렬개발 작업입니다. 기록과 worktree·브랜치는 그대로 보존하며 이어서 진행할 수 없습니다.</Text>}
           {capabilities(w).standalone && <Text style={s.muted}>최초 대화에서 직접 구현 · 자체 점검</Text>}
-          {w.selection && capabilities(w).executorSelection && (
+          {(w.contract ?? 1) < 11 && w.selection && capabilities(w).executorSelection && (
             <Text style={s.muted}>구현 선택: {selectionStageLabel[w.selection.stage ?? "provider"]} {w.selection.error}</Text>
           )}
-          {!w.retired && picksExecutor(w) && <ExecutorPicker key={`${w.id}:${w.heldApproval?.id ?? 0}`} workflow={w} theme={theme} onChanged={() => void load()}
+          {(w.contract ?? 1) >= 11 && <DevelopmentStart workflow={w} theme={theme} onChanged={() => void load()} />}
+          {!w.retired && (w.contract ?? 1) < 11 && picksExecutor(w) && <ExecutorPicker key={`${w.id}:${w.heldApproval?.id ?? 0}`} workflow={w} theme={theme} onChanged={() => void load()}
             placementDefault={data?.settings?.executorPlacement ?? "ask"} />}
           {w.planConflict && w.planConflict.stage !== "resolved" && (
             <Text style={s.text}>적용 보류 계획: {w.planConflict.next}{"\n"}{w.planConflict.reason}{w.planConflict.rejected ? `\n${w.planConflict.rejected.reason}` : ""}</Text>

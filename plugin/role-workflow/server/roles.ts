@@ -148,7 +148,10 @@ export function composeCurrentPrompt(
     // Contract 8 and later (contract 10 rules): parallel development is a federated task whose executor runs sub-agents.
     currentChoice += " 브레인스토밍은 규칙 15-design-guide 5절을 따른다. 끝낼 때는 질문 도구로 진행 방식을 선택하세요/방식 질문에 정확히 일반개발, 연합개발, 병렬개발, 개발 안 함을 제시하고, 같은 호출에 두 번째 질문 계획 검증을 켤까요?(header: 계획검증; 선택지 라벨: 켜기, 끄기)를 함께 낸다. 연합개발·병렬개발일 때만 이 답을 적용한다. 위험도에 따라 자동으로 켜거나 추천하지 않는다.";
   }
-  const version = contract >= 8 ? 5 : 4;
+  if (contract === 11) currentChoice = mode === "undecided"
+    ? "첫 선택은 호스트의 개발 시작 화면에서 받는다. 방식이나 담당자를 질문 도구로 다시 묻지 않는다. 시작 지시가 도착할 때까지 구현하지 않는다. 브레인스토밍을 선택하면 규칙 15-design-guide 5절에 따라 논의하고, 개발로 전환할 때 시작 화면을 사용한다."
+    : "호스트가 시작 화면에서 확정한 방식, 담당자, 범위를 적용한다. 방식을 다시 묻지 않는다.";
+  const version = contract === 11 ? 6 : contract >= 8 ? 5 : 4;
   const modeBlock = `<paseo-work-mode-v${version}>
 ${currentChoice}
 일반개발: 최초 대화와 처음 설정한 모델·추론으로 직접 조사·구현·자체 검증한다. 아래 연합개발 전용 블록, 구현 담당 선택, 상태 블록·인계 문서는 적용하지 않는다. 검증은 자체 점검으로 표시한다.
