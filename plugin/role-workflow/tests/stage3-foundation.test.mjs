@@ -261,15 +261,14 @@ test("S3-04 the RPC inputs take the new actions and the empty entry points answe
     assert.deepEqual(await f.engine.followUpAction({ id: f.id, action }), { ok: false, detail: "준비 중" }, action);
     await unchanged(action);
   }
+  // The plan review branch (PR) implemented skip/renew and the gate entry points: outside contract 12 병렬·교차 they
+  // refuse or do nothing (tests/plan-review-12-liveness.test.mjs covers what they do there).
   for (const extra of [{ skip: true }, { renew: true }]) {
-    assert.deepEqual(await f.engine.selectPlanReview(f.id, { enabled: true, ...extra }), { ok: false, detail: "준비 중" });
+    assert.deepEqual(await f.engine.selectPlanReview(f.id, { enabled: true, ...extra }),
+      { ok: false, detail: "검증 건너뛰기와 새 검증 대화는 병렬개발·교차개발에서만 고를 수 있습니다." });
     await unchanged(JSON.stringify(extra));
   }
-  const gate = f.engine.planReviewGate;
-  await assert.rejects(gate.recoverReviewer(w, "사유"), /준비 중/);
-  await assert.rejects(gate.skip(w), /준비 중/);
-  await assert.rejects(gate.continueUnverified(w, "사유"), /준비 중/);
-  assert.throws(() => gate.halt(w, "format", "형식"), /준비 중/);
+  await f.engine.planReviewGate.recoverReviewer(w, "사유");
   await unchanged("gate");
 });
 

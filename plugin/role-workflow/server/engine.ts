@@ -1,7 +1,7 @@
 import { isFullOid } from "../shared/git-oid";
 import type { DelegatedChildQuery, DelegatedChildObservation } from "./delegated-children";
 import { delegatedExecutionSchema, startChoiceSchema, startSelectionSchema, type StartChoice, type StartSelection } from "../shared/development-start";
-import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
+import { PLAN_HASH_REPAIR, planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
 import { MAX_BRANCHES, MAX_RUN_REPAIRS, crossReviewWarning, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, within, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
@@ -16,7 +16,7 @@ import { executorSelectionSchema, selectionStageLabel, type ExecutorSelection } 
 import { applySelectionBatch, selectionAnswers, pendingFields, timelineSelections, explicitSelection } from "./executor-selection";
 import type { ExecutorModel } from "./protocol";
 import { capabilities, contract11, reviewNeverStalls, screenStart } from "../shared/capabilities";
-import { REVIEW_GAP_LIMIT, reviewGapSchema } from "./review-gaps";
+import { REVIEW_GAP_LIMIT, addReviewGap, reviewGapSchema } from "./review-gaps";
 import { startWait } from "../shared/executor-picker";
 import { planConflictSchema } from "../shared/plan-disposition";
 import { generalStateSchema, type GeneralAgent } from "../shared/general-agent";
@@ -1981,14 +1981,37 @@ export class WorkflowEngine {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(w => w.id === id);
       if (!w || !capabilities(w).planReview || !this.firstPlan(w)) throw new Error("첫 계획에서만 검증을 선택할 수 있습니다.");
-      // design-stage3 B-7 '검증 건너뛰기' and B-5 '새 검증 대화로 다시'; the plan review branch (PR) replaces this line.
-      if (choice.skip || choice.renew) return { ok: false, detail: "준비 중" };
+      // design-stage3 B-7 '검증 건너뛰기' and B-5 '새 검증 대화로 다시' (contract 12 병렬·교차 only).
+      if (choice.skip || choice.renew) {
+        if (!reviewNeverStalls(w)) return { ok: false, detail: "검증 건너뛰기와 새 검증 대화는 병렬개발·교차개발에서만 고를 수 있습니다." };
+        if (inertRecord(w)) return { ok: false, detail: w.detail };
+        // The held plan is checked only when the screen saw one: a skip before the first plan has none to name.
+        if ((choice.renew || choice.holdId !== undefined) && (!choice.holdId || w.heldApproval?.id !== choice.holdId))
+          return { ok: false, detail: "계획이 바뀌었습니다. 현재 계획을 다시 확인하세요." };
+        const review = w.planReview;
+        if (choice.skip) {
+          if (w.reviewSelection.enabled !== true || ["done", "off", "unverified_approved"].includes(review.stage) ||
+              review.stage === "passed" && review.hash === w.heldApproval?.decisionHash) return { ok: false, detail: "건너뛸 검증이 없습니다." };
+          await this.planReviewGate.skip(w);
+        } else {
+          if (review.stage !== "limit") return { ok: false, detail: "새 검증 대화는 계획 검증이 멈췄을 때만 고를 수 있습니다." };
+          await this.planReviewGate.choose(w, { enabled: true, renew: true });
+        }
+        await this.save();
+        if (w.status === "active") await this.advance(w);
+        return { ok: true, detail: w.detail };
+      }
       // Contract 12 at the review limit: '검증 없이 계속' starts the reserved implementation without a pass (U7).
       if (w.contract === 12 && choice.unverified && !choice.extra) {
         if (inertRecord(w)) return { ok: false, detail: w.detail };
         if (!choice.holdId || w.heldApproval?.id !== choice.holdId) return { ok: false, detail: "계획이 바뀌었습니다. 현재 계획을 다시 확인하세요." };
         if (w.planReview.stage !== "limit") return { ok: false, detail: "검증 없이 계속은 검증 한도에 닿았을 때만 고를 수 있습니다." };
-        return this.approveExecutor(w, choice.holdId, true, true);
+        // The push approval shows why this plan went on without a pass (B-8); a settled stop no longer stands.
+        w.planReview.unverifiedReason = w.planReview.halt ? `계획 검증을 확정하지 못해 사용자가 검증 없이 계속을 골랐습니다: ${w.planReview.error}`
+          : "검증 횟수를 다 쓴 뒤 사용자가 검증 없이 계속을 골랐습니다.";
+        const result = await this.approveExecutor(w, choice.holdId, true, true);
+        if (result.ok && w.planReview.halt) { delete w.planReview.halt; await this.save(); }
+        return result;
       }
       if (screenStart(w) && !choice.extra) return { ok: false, detail: "최초 시작에서 선택한 검증 담당이 적용됩니다." };
       const draft = this.earlyReviewPicker(w) && !w.heldApproval && choice.holdId === undefined && !choice.extra;
@@ -2155,7 +2178,10 @@ export class WorkflowEngine {
     await this.save();
     await this.advance(w);
     if (automatic && w.status === "active" && w.execute?.workspaceId && !w.placement) {
-      this.touch(w, w.reviewSelection.enabled ? "계획 검증 통과 — 예약한 구현 담당으로 구현을 시작합니다." : "계획 검증 끔 — 예약한 구현 담당으로 구현을 시작합니다.");
+      // A plan that went on without a pass never reads as passed (design-stage3 P10).
+      this.touch(w, !w.reviewSelection.enabled ? "계획 검증 끔 — 예약한 구현 담당으로 구현을 시작합니다."
+        : w.planReview.outcome === "unverified_approved" || w.planReview.stage === "unverified_approved" ? "계획 검증 없이 — 예약한 구현 담당으로 구현을 시작합니다."
+        : "계획 검증 통과 — 예약한 구현 담당으로 구현을 시작합니다.");
       await this.save();
     }
     return { ok: true, detail: "승인한 계획을 구현 담당에게 전달합니다." };
@@ -2163,7 +2189,10 @@ export class WorkflowEngine {
   private async startReservedImplementation(w: Workflow): Promise<boolean> {
     if (inertRecord(w) || !capabilities(w).planReview || !this.firstPlan(w) || !w.implementationReserved || !w.heldApproval ||
         !(w.reviewSelection.enabled === false && w.planReview.stage === "off" ||
-          w.reviewSelection.enabled === true && w.planReview.stage === "passed" && w.planReview.hash === w.heldApproval.decisionHash) ||
+          w.reviewSelection.enabled === true && w.planReview.stage === "passed" && w.planReview.hash === w.heldApproval.decisionHash ||
+          // A skipped review (design-stage3 B-4) goes through the existing unverified approval of the same held plan.
+          reviewNeverStalls(w) && w.reviewSelection.enabled === true && w.planReview.stage === "unverified_approved" &&
+            !!w.planReview.skipped && w.planReview.hash === w.heldApproval.decisionHash) ||
         w.selectionDraft?.stage !== "ready" || w.pending) return false;
     return (await this.approveExecutor(w, w.heldApproval.id, false, true)).ok;
   }
@@ -3069,7 +3098,7 @@ export class WorkflowEngine {
         await this.save();
         return;
       }
-      if (memberRole(w, agentId) === "reviewer" && w.planReview.stage === "done") return;
+      if (memberRole(w, agentId) === "reviewer" && (w.planReview.stage === "done" || reviewNeverStalls(w) && ["unverified_approved", "off"].includes(w.planReview.stage))) return;
       if (w.processed.includes(key) || w.inbox?.key === key || w.planIssue?.response.key === key) return;
       if (!screenStart(w) && capabilities(w).brainstorm && requestsBrainstorm(userText(request || goal))) await this.startBrainstorm(w);
       if (canceled) {
@@ -6904,6 +6933,11 @@ export class WorkflowEngine {
       this.seen(w, inbox.key); w.inbox = null; w.planReview.stage = "off";
       this.planReviewGate.restore(w); await this.save(); return;
     }
+    // Contract 12 병렬·교차: a reviewer answer after the review was skipped or settled moves nothing (design-stage3 B-6).
+    if (role === "reviewer" && reviewNeverStalls(w) && (["done", "unverified_approved"].includes(w.planReview.stage) || w.planReview.skipped)) {
+      if (w.pending?.role === "reviewer") w.pending = null;
+      this.seen(w, inbox.key); w.inbox = null; await this.save(); return;
+    }
     const side =
       !inbox.answers && inbox.failed === null ? this.sideDecision(w, role, inbox.text) : null;
     if (side?.status === "note" && !(role === "plan" && w.planReview.stage === "revising")) {
@@ -7159,6 +7193,16 @@ export class WorkflowEngine {
     onDecision?: (d: Decision) => void,
   ): Decision | null {
     let problem: string;
+    // Contract 12 병렬·교차 (design-stage3 B-3·B-5): a review that cannot be settled stops at the three choices, never at a
+    // question only the reviewer could answer. A violation is not repaired; a hash or a format error is asked about once.
+    const halts = role === "reviewer" && reviewNeverStalls(w) && w.reviewSelection.enabled === true && !!w.heldApproval &&
+      !!w.reviewPlan && w.planReview.stage === "reviewing";
+    const halt = (kind: "violation" | "hash" | "format", text: string) => {
+      this.seen(w, inbox.key); w.inbox = null; w.repairs = 0;
+      this.planReviewGate.halt(w, kind, text);
+      return null;
+    };
+    if (halts && inbox.reviewerViolation) return halt("violation", inbox.reviewerViolation);
     // A malformed block cannot erase a read-only violation via the formatting repair turn.
     if (role === "reviewer" && w.reviewSelection.enabled && inbox.reviewerViolation) {
       w.status = "needs_input"; w.asker = "reviewer";
@@ -7187,6 +7231,15 @@ export class WorkflowEngine {
       if (!invalid) {
         if (role === "reviewer" && d.planReview && w.reviewSelection.enabled &&
             (d.planReview.planHash !== w.heldApproval?.decisionHash || inbox.reviewerViolation)) {
+          if (halts) {
+            const mismatch = "검증 planHash가 현재 보관 계획과 다릅니다.";
+            if (!repairable || w.repairs > 0) return halt("hash", mismatch);
+            w.repairs++; this.seen(w, inbox.key); w.inbox = null;
+            w.planReview.error = mismatch;
+            this.queue(w, role, PLAN_HASH_REPAIR(w.heldApproval!.decisionHash), w.phase);
+            this.touch(w, `${mismatch} 판정을 한 번 보정 요청합니다.`);
+            return null;
+          }
           w.status = "needs_input"; w.asker = "reviewer";
           w.planReview.error = inbox.reviewerViolation || "검증 planHash가 현재 보관 계획과 다릅니다.";
           this.touch(w, w.planReview.error); this.seen(w, inbox.key); w.inbox = null;
@@ -7220,6 +7273,7 @@ export class WorkflowEngine {
         return null;
       }
     }
+    if (halts) return halt("format", problem);
     this.seen(w, inbox.key);
     w.inbox = null;
     w.repairs = 0;
@@ -8060,6 +8114,7 @@ export class WorkflowEngine {
       w.heldApproval = null;
       if (capabilities(w).planReview && w.planReview.stage !== "done") {
         w.planReview.outcome = w.reviewSelection.enabled ? (w.planReview.stage === "passed" ? "passed" : "unverified_approved") : "off";
+        if (w.planReview.outcome === "unverified_approved") addReviewGap(w, "plan", `첫 계획 검증 없음: ${w.planReview.unverifiedReason || "검증 횟수를 다 쓴 뒤 사용자가 검증 없이 계속을 골랐습니다."}`);
         w.planReview.stage = "done"; w.reviewPlan = null;
       }
       w.resumeNote = "";

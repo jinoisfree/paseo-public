@@ -1,13 +1,14 @@
 import { resolveModelFromCatalog } from "./model-resolution";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { capabilities } from "../shared/capabilities";
-import { reviewerEligibility, type PlanReviewHalt, type ReviewSelection } from "../shared/plan-review";
+import { capabilities, reviewNeverStalls } from "../shared/capabilities";
+import { BLOCKED_NOTE_REASK, HALT_TEXT, reviewerEligibility, type PlanReviewHalt, type ReviewSelection } from "../shared/plan-review";
 import type { Decision } from "../shared/decision";
 import type { Settings } from "../shared/contracts";
 import type { Workflow, WorkflowPort, Member } from "./engine";
 import { applySelectionBatch, validateSelection } from "./executor-selection";
 import { FollowUpReview, type FollowUpHost } from "./follow-up";
+import { ReviewerUnavailable } from "./reviewer-unavailable";
 
 type Role = "plan" | "execute" | "reviewer";
 type Inbox = NonNullable<Workflow["inbox"]>;
@@ -105,12 +106,22 @@ export class PlanReviewGate {
     if (!valid) throw new Error(selection.error || "검증 모델·추론을 선택하세요.");
     return row.mode;
   }
-  async choose(w: Workflow, choice: { enabled: boolean; provider?: "codex" | "claude"; model?: string; thinking?: string; extra?: boolean }) {
+  async choose(w: Workflow, choice: { enabled: boolean; provider?: "codex" | "claude"; model?: string; thinking?: string; extra?: boolean; renew?: boolean }) {
     const review = w.planReview;
     if (choice.extra) {
       if (review.stage !== "limit") throw new Error("추가 검토는 검토 한도에서만 선택할 수 있습니다.");
       await this.validate(w, w.reviewSelection);
-      review.maxRounds++;
+      // A review stopped before the limit (`halt`) keeps its round count; only a spent count grows by one.
+      if (review.round >= review.maxRounds) review.maxRounds++;
+      await this.start(w);
+      return;
+    }
+    if (choice.renew) {
+      // '새 검증 대화로 다시' (design-stage3 B-5): the same choice in a new reviewer conversation for the held plan.
+      if (review.stage !== "limit") throw new Error("새 검증 대화는 계획 검증이 멈췄을 때만 고를 수 있습니다.");
+      this.replaceReviewer(w, await this.validate(w, w.reviewSelection));
+      review.regenerated = false;
+      if (review.round >= review.maxRounds) review.maxRounds++;
       await this.start(w);
       return;
     }
@@ -141,22 +152,99 @@ export class PlanReviewGate {
     w.reviewSelection = draft;
     if (w.heldApproval && w.reviewPlan) await this.start(w);
   }
-  // design-stage3 B-4·B-5·B-7 entry points; their bodies belong to the plan review branch (PR).
-  /** Contract 12 병렬·교차: recreate an unusable reviewer once for the same round, then continue unverified. */
-  async recoverReviewer(_w: Workflow, _reason: string): Promise<void> {
-    throw new Error("준비 중");
+  // design-stage3 B-4·B-5·B-7 entry points (contract 12 병렬·교차, `reviewNeverStalls`).
+  /**
+   * Contract 12 병렬·교차: recreate an unusable reviewer once for the same round, then continue unverified. Every call
+   * changes the state so that the same failure cannot come back from the same place: a review that is not needed drops the
+   * reviewer's message and its never-created conversation, the first call replaces the reviewer (`regenerated`), and any
+   * later call for the same held plan continues unverified.
+   */
+  async recoverReviewer(w: Workflow, reason: string): Promise<void> {
+    if (!reviewNeverStalls(w)) return;
+    const review = w.planReview;
+    if (!this.reviewNeeded(w)) {
+      this.dropReviewerWait(w);
+      // A reviewer conversation that was never created is not created now: nothing would read it.
+      if (w.reviewer && !w.reviewer.workspaceId) { w.history.push(w.reviewer.id); w.reviewer = null; }
+      return;
+    }
+    if (!review.regenerated) {
+      review.regenerated = true;
+      let mode: string | null = null;
+      try { mode = await this.validate(w, w.reviewSelection); } catch (error) { reason = error instanceof Error ? error.message : String(error); }
+      if (mode !== null) {
+        this.replaceReviewer(w, mode);
+        const resend = review.stage === "reviewing" && (!w.pending || w.pending.role === "reviewer");
+        this.dropReviewerWait(w);
+        // The same round goes to the new conversation in full: a repair request would mean nothing to it.
+        if (resend) {
+          w.repairs = 0;
+          this.host.queue(w, "reviewer", this.reviewRequest(w), "plan");
+          w.status = "active"; w.asker = null;
+        }
+        this.host.touch(w, `검증 대화를 다시 만들어 같은 회차를 검증합니다 (사유: ${reason})`);
+        return;
+      }
+    }
+    await this.continueUnverified(w, `검증 담당을 쓸 수 없어 검증 없이 계속합니다: ${reason}`);
   }
   /** Contract 12 병렬·교차 '검증 건너뛰기': continueUnverified with the user's reason. */
-  async skip(_w: Workflow): Promise<void> {
-    throw new Error("준비 중");
+  async skip(w: Workflow): Promise<void> {
+    await this.continueUnverified(w, "사용자가 검증 건너뛰기를 골랐습니다.");
   }
   /** A review that could not be settled stops at `limit` with its reason, offering the three choices. */
-  halt(_w: Workflow, _kind: PlanReviewHalt, _text: string): void {
-    throw new Error("준비 중");
+  halt(w: Workflow, kind: PlanReviewHalt, text: string): void {
+    const review = w.planReview;
+    review.error = text;
+    this.dropReviewerWait(w);
+    if (!w.heldApproval || !w.reviewPlan) {
+      // Never while a plan is reviewed; the earlier stop for the user stays as it was.
+      w.status = "needs_input"; w.asker = "reviewer";
+      this.host.touch(w, text);
+      return;
+    }
+    review.stage = "limit"; review.halt = kind; review.hash = w.heldApproval.decisionHash;
+    this.restore(w);
+    this.host.touch(w, `계획 검증을 확정하지 못했습니다: ${text} · '검증 없이 계속', '검증 1회 더', '새 검증 대화로 다시' 중에서 고르세요.`);
   }
   /** Records why the plan goes on without a pass and starts it now, or as soon as the plan or its record arrives. */
-  async continueUnverified(_w: Workflow, _why: string): Promise<void> {
-    throw new Error("준비 중");
+  async continueUnverified(w: Workflow, why: string): Promise<void> {
+    const review = w.planReview;
+    review.unverifiedReason = why; review.skipped = true; review.error = why;
+    delete review.halt;
+    // A late reviewer answer finds no message of its own and is set aside (the turn-end hook and consume).
+    this.dropReviewerWait(w);
+    if (w.heldApproval && w.reviewPlan && !w.pending) return this.startUnverified(w);
+    this.host.touch(w, w.heldApproval && w.reviewPlan ? `${why} 계획 담당의 기록 응답이 끝나면 시작합니다.` : `${why} 첫 계획이 나오면 검증 없이 시작합니다.`);
+  }
+  /** The skipped review's held plan starts through the reserved start, on the existing unverified approval path. */
+  private async startUnverified(w: Workflow) {
+    const review = w.planReview;
+    review.stage = "unverified_approved"; review.hash = w.heldApproval!.decisionHash;
+    delete review.halt;
+    this.restore(w);
+    this.host.touch(w, review.unverifiedReason || "검증 없이 시작합니다.");
+    await this.host.startReserved(w);
+  }
+  /** Whether the held plan still waits for a review (a passed or unverified plan only for the plan it settled). */
+  private reviewNeeded(w: Workflow) {
+    const review = w.planReview;
+    if (w.reviewSelection.enabled !== true || ["done", "off"].includes(review.stage)) return false;
+    return !(["passed", "unverified_approved"].includes(review.stage) && review.hash === w.heldApproval?.decisionHash);
+  }
+  /** Drops the reviewer's message and its quota or transient retry, which could otherwise resend it after the review ended. */
+  private dropReviewerWait(w: Workflow) {
+    if (w.pending?.role === "reviewer") w.pending = null;
+    if (w.transientPause?.role === "reviewer") w.transientPause = null;
+    if (w.quotaPause?.role === "reviewer") w.quotaPause = null;
+  }
+  /** Replaces the reviewer conversation with a new member of the same choice; its generation keeps the create key new. */
+  private replaceReviewer(w: Workflow, mode: string) {
+    const old = w.reviewer;
+    if (old) w.history.push(old.id);
+    w.reviewer = null;
+    this.ensureReviewer(w, mode);
+    if (old) w.reviewer!.generation = old.generation + 1;
   }
   restore(w: Workflow) {
     if (w.reviewPlan) {
@@ -186,14 +274,39 @@ export class PlanReviewGate {
   private async start(w: Workflow) {
     const review = w.planReview, hold = w.heldApproval;
     if (!hold || !w.reviewPlan) throw new Error("검증할 보관 계획이 없습니다.");
-    const mode = await this.validate(w, w.reviewSelection);
+    let mode: string;
+    try { mode = await this.validate(w, w.reviewSelection); } catch (error) {
+      // Contract 12 병렬·교차 recovers an unusable reviewer instead of stopping (design-stage3 B-4); the sentence is the same.
+      if (reviewNeverStalls(w)) throw new ReviewerUnavailable(error instanceof Error ? error.message : String(error));
+      throw error;
+    }
     this.ensureReviewer(w, mode);
     w.reviewer!.config.modeId = mode;
     review.stage = "reviewing"; review.round++; review.hash = hold.decisionHash; review.error = "";
+    delete review.halt; delete review.noteAsked;
     w.status = "active"; w.asker = null; w.inbox = null;
-    const plan = w.reviewPlan.text;
-    this.host.queue(w, "reviewer", `첫 계획을 읽기 전용으로 검증하세요. 파일·커밋·푸시 금지.\n회차: ${review.round}/${review.maxRounds}\nplanHash: ${review.hash}\n작업 문서: ${path.dirname(review.path)}\n${review.round > 1 ? `이전 회차 기록: ${review.path}\n` : ""}보관 계획 전문(summary·handoff·next 포함):\n${plan}\n판정: status=result, planReview={planHash,verdict:APPROVED|BLOCKED,findings:[{id,severity:차단|권고,text,evidence}]}. 차단 지적이 있으면 BLOCKED. 파일은 쓰지 말고 근거를 응답으로만 반환하세요.`, "plan");
+    this.host.queue(w, "reviewer", this.reviewRequest(w), "plan");
     this.host.touch(w, `계획 검증 중 (${review.round}/${review.maxRounds})`);
+  }
+  /** The review request of the current round for the held plan. */
+  private reviewRequest(w: Workflow) {
+    const review = w.planReview;
+    return `첫 계획을 읽기 전용으로 검증하세요. 파일·커밋·푸시 금지.\n회차: ${review.round}/${review.maxRounds}\nplanHash: ${review.hash}\n작업 문서: ${path.dirname(review.path)}\n${review.round > 1 ? `이전 회차 기록: ${review.path}\n` : ""}보관 계획 전문(summary·handoff·next 포함):\n${w.reviewPlan!.text}\n판정: status=result, planReview={planHash,verdict:APPROVED|BLOCKED,findings:[{id,severity:차단|권고,text,evidence}]}. 차단 지적이 있으면 BLOCKED. 파일은 쓰지 말고 근거를 응답으로만 반환하세요.`;
+  }
+  /**
+   * Starts the next round; in contract 12 병렬·교차 an unusable reviewer is recovered here (replaced once, then the plan
+   * continues unverified), so a new plan never stops on its reviewer. At most two attempts.
+   */
+  private async startReview(w: Workflow) {
+    if (!reviewNeverStalls(w)) return this.start(w);
+    for (let attempt = 0; ; attempt++) {
+      try { return await this.start(w); } catch (error) {
+        if (!(error instanceof ReviewerUnavailable)) throw error;
+        if (attempt === 0) await this.recoverReviewer(w, error.message);
+        else await this.continueUnverified(w, `검증 담당을 쓸 수 없어 검증 없이 계속합니다: ${error.message}`);
+        if (w.planReview.skipped || attempt > 0) return;
+      }
+    }
   }
   async hold(w: Workflow, inbox: Inbox, d: Decision): Promise<boolean> {
     if (!capabilities(w).planReview || w.execute || w.lastInstruction || w.approvedHold === w.heldApproval?.id) return false;
@@ -202,6 +315,12 @@ export class PlanReviewGate {
     review.path = path.join(planDocumentFolder(w.id, d), "plan-review.md");
     if (w.reviewSelection.enabled === false) { review.stage = "off"; review.outcome = "off"; return false; }
     w.reviewPlan = inbox;
+    if (reviewNeverStalls(w)) {
+      // A skipped review (the user's skip, or a reviewer that could not be replaced) lets the plan go unverified.
+      if (review.skipped) { await this.startUnverified(w); return true; }
+      // `regenerated` belongs to one held plan: a new plan may replace its reviewer once again.
+      if (review.hash !== w.heldApproval?.decisionHash) delete review.regenerated;
+    }
     if (w.reviewSelection.enabled === null || w.reviewSelection.stage !== "ready") {
       review.stage = "waiting_choice"; this.restore(w);
       this.host.touch(w, "계획 검증을 받을지 고르세요. 고른 뒤에 구현을 승인할 수 있습니다.");
@@ -212,9 +331,10 @@ export class PlanReviewGate {
     }
     if (review.round >= review.maxRounds) {
       review.stage = "limit"; review.hash = w.heldApproval!.decisionHash;
+      delete review.halt;
       this.restore(w);
       this.host.touch(w, "계획 검증 횟수를 다 썼습니다. '검증 통과 없이 구현', '검증 1회 더', 취소 중에서 고르세요.");
-    } else await this.start(w);
+    } else await this.startReview(w);
     return true;
   }
   async receive(w: Workflow, role: Role, d: Decision): Promise<boolean> {
@@ -234,6 +354,17 @@ export class PlanReviewGate {
     if (role === "plan" && !w.reviewSelection.enabled && w.reviewPlan && d.status === "note") { review.stage = "off"; this.restore(w); return true; }
     if (role === "plan" && (review.stage === "revising" || (review.stage === "off" && w.reviewPlan)) && d.status === "note") {
       if (review.stage === "off") { this.restore(w); return true; }
+      // The recording answer of a skipped review: the held plan goes unverified (design-stage3 B-4).
+      if (review.skipped && reviewNeverStalls(w) && w.heldApproval && w.reviewPlan) { await this.startUnverified(w); return true; }
+      if (review.verdict?.verdict !== "APPROVED" && reviewNeverStalls(w) && w.heldApproval && w.reviewPlan) {
+        // A BLOCKED verdict answered by a note is asked about once, then stops with the three choices (B-5).
+        if (review.noteAsked) { this.halt(w, "note", HALT_TEXT.note); return true; }
+        review.noteAsked = true;
+        this.host.queue(w, "plan", BLOCKED_NOTE_REASK, "plan");
+        w.status = "active"; w.asker = null;
+        this.host.touch(w, "계획 담당이 차단 판정 뒤 새 계획 없이 응답해 한 번 다시 요청합니다.");
+        return true;
+      }
       if (review.verdict?.verdict === "APPROVED") {
         review.stage = "passed"; review.hash = w.heldApproval!.decisionHash;
         this.restore(w);
