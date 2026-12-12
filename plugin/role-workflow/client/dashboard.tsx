@@ -2,6 +2,7 @@ import { reviewProgress } from "../shared/plan-review";
 import { selectionStageLabel } from "../shared/executor-selection";
 import { picksExecutor } from "../shared/executor-picker";
 import { DevelopmentStart } from "./development-start";
+import { startChoiceLabel } from "../shared/development-start";
 import { ExecutorPicker } from "./executor-picker";
 import { ExecutorCoordinationCard, coordinationIdentity, coordinationPublication } from "./executor-coordination-card";
 import { FollowUpCard } from "./follow-up-card";
@@ -856,7 +857,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
         <View key={w.id} testID={`workflow-${w.id}`} style={s.card}>
           <Text style={s.title}>
             {w.cwd.split("/").findLast(Boolean)} #{String(w.number).padStart(2, "0")} {w.title} ·
-            {modeNames[w.mode]} · {workflowLabel(w)}
+            {w.contract === 12 && w.startChoice ? startChoiceLabel(w.startChoice) : modeNames[w.mode]} · {workflowLabel(w)}
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>
           <Text style={s.text} selectable={!!w.recoveryDiagnostics?.current?.duplicateNotice}>{w.detail}</Text>

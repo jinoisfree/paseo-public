@@ -93,3 +93,57 @@ export function startMissing(input: StartFocusInput): string[] {
   if (!input.placement) missing.push("다른 작업과 겹칠 때");
   return missing;
 }
+
+/** Contract 12 start screen: the numbered boxes 진행 방식 · 구현 방식 · 구현 모델 · 검증 · 검증 모델 · 시작. */
+export type StartFocus12Input = {
+  busy: boolean;
+  method: "solo" | "parallel" | "cross" | null;
+  scopeOk: boolean;                 // 1-16000 characters after trim
+  build: "single" | "parallel" | null;
+  provider: string | null;          // 교차개발: the chosen implementation product; 병렬개발: the conversation's product (null while unknown)
+  catalog: "idle" | "loading" | "error" | "ready"; // error is a failed read or an empty list
+  model: StartPick | null;
+  review: { enabled: boolean | null; provider: string | null; model: string; thinking: string | null; complete: boolean };
+  placement: string | null;         // 교차개발 only
+};
+
+/**
+ * The one control to emphasize next on the contract 12 screen, in box order; null while busy or while nothing can be
+ * picked (the conversation's product is unknown, the model list is loading). Display only.
+ */
+export function startFocus12(input: StartFocus12Input): FocusTarget | null {
+  if (input.busy) return null;
+  if (input.method === null) return "start-method";
+  if (!input.scopeOk) return "start-scope";
+  if (input.method === "solo") return "primary";
+  if (input.method === "cross") {
+    if (input.build === null) return "start-build";
+    if (!input.provider) return "model-provider";
+  } else if (!input.provider) return null;
+  if (input.catalog === "idle" || input.catalog === "loading") return null;
+  if (input.catalog === "error") return "start-catalog-retry";
+  const model = pickGap(input.model);
+  if (model) return model === "model" ? "model-model" : "model-thinking";
+  const review = reviewGap(input.review);
+  if (review) return review;
+  if (input.method === "cross" && !input.placement) return "placement";
+  return "primary";
+}
+
+/**
+ * The boxes still to fill before '개발 시작', named by their titles in box order; independent of busy. The scope is
+ * named apart from the method in the first box, and the placement row of the last box by its own name.
+ */
+export function startMissing12(input: StartFocus12Input): string[] {
+  const missing: string[] = [];
+  if (input.method === null) missing.push("진행 방식");
+  if (!input.scopeOk) missing.push("요청 범위");
+  if (input.method === null || input.method === "solo") return missing;
+  if (input.method === "cross" && input.build === null) missing.push("구현 방식");
+  // Without a product or a ready catalog no pick is valid on the screen, so the model box is what remains.
+  if (!input.provider || input.catalog !== "ready" || pickGap(input.model)) missing.push("구현 모델");
+  if (input.review.enabled === null) missing.push("검증");
+  else if (reviewGap(input.review)) missing.push("검증 모델");
+  if (input.method === "cross" && !input.placement) missing.push("다른 작업과 겹칠 때");
+  return missing;
+}

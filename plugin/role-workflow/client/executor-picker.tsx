@@ -96,7 +96,7 @@ export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean,
     <View style={styles.line}><Text style={styles.label}>{label}</Text><View style={[styles.row, { flex: 1 }]}>{children}</View></View>
   );
   /** A numbered step box whose border and title text say whether its choice is made. */
-  const zone = (testID: string, title: string, done: boolean, children: ReactNode, status?: string) => (
+  const zone = (testID: string, title: ReactNode, done: boolean, children: ReactNode, status?: string) => (
     <View testID={testID} style={{ gap: 8, padding: 10, borderRadius: 10, borderWidth: 1, borderColor: done ? colors.success : colors.warning }}>
       <View style={styles.line}>
         <Text style={styles.text}>{title}</Text>
@@ -272,11 +272,15 @@ function SinglePicker({ workflow, theme, onChanged, placementDefault = "ask" }: 
   );
 }
 
-/** Whether and by whom the first plan is reviewed; locked once a review ran, when the card only reports its progress. */
-export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, locked, disabled = false }: {
+/**
+ * Whether and by whom the first plan is reviewed; locked once a review ran, when the card only reports its progress.
+ * `part` splits the box in two that share `choice`: "toggle" asks whether to review and completes once that is answered,
+ * "model" picks the reviewer's product, model and thinking and is shown only while the review is on. "all" is both in one box.
+ */
+export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, locked, disabled = false, part = "all", zoneTestID = "plan-review-picker" }: {
   workflow: Workflow; approval: Workflow["heldApproval"]; theme: PluginHostProps["theme"]; onChanged?: () => void;
-  choice: ReviewChoice; onChoice: (choice: ReviewChoice) => void; onComplete: (complete: boolean) => void; title: string; emphasize?: Emphasis; disabled?: boolean;
-  locked: boolean;
+  choice: ReviewChoice; onChoice: (choice: ReviewChoice) => void; onComplete: (complete: boolean) => void; title: ReactNode; emphasize?: Emphasis; disabled?: boolean;
+  locked: boolean; part?: "all" | "toggle" | "model"; zoneTestID?: string;
 }) {
   const read = useRpc(reviewOptions), choose = useRpc(selectPlanReview);
   const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof read>> | null>(null);
@@ -305,7 +309,8 @@ export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice,
   const saved = workflow.reviewSelection;
   const savedMatch = !!(enabled && saved?.enabled && saved.stage === "ready" && saved.provider === provider && saved.model === model && saved.thinking === thinking);
   const complete = locked || enabled === false || savedMatch || !!(enabled && provider && selected && !selected.reason && thinking !== null);
-  useEffect(() => onComplete(complete), [complete, onComplete]);
+  const done = part === "toggle" ? locked || enabled !== null : complete;
+  useEffect(() => onComplete(done), [done, onComplete]);
   const { styles, option, line, zone } = usePickerOptions(theme, busy || disabled, null, emphasize);
   const extra = async () => {
     if (!approval) return;
@@ -315,26 +320,28 @@ export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice,
       setError(result.detail); onChanged?.();
     } catch (e) { setError(String(e)); } finally { setBusy(false); }
   };
-  return zone("plan-review-picker", title, complete, <>
-    <Text style={styles.muted}>{`구현 전에 다른 AI가 계획을 읽고 문제를 찾습니다. 최대 ${review?.maxRounds ?? DEFAULT_REVIEW_ROUNDS}회.`}</Text>
+  if (part === "model" && enabled !== true) return null;
+  const toggle = part !== "model", picks = part !== "toggle";
+  return zone(zoneTestID, title, done, <>
+    {toggle && <Text style={styles.muted}>{`구현 전에 다른 AI가 계획을 읽고 문제를 찾습니다. 최대 ${review?.maxRounds ?? DEFAULT_REVIEW_ROUNDS}회.`}</Text>}
     {!locked && <>
-      <View style={styles.row}>
+      {toggle && <View style={styles.row}>
         {option("검증 안 함", enabled === false, () => update({enabled:false}), "off", false, "review-toggle")}
         {option("검증 받기", enabled === true, () => update({enabled:true}), "on", !available && !savedMatch, "review-toggle")}
-      </View>
-      {catalog && !available && <Text style={styles.muted}>검증할 수 있는 AI가 없습니다. 계획 담당과 다른 모델을 켜고 읽기 전용 모드를 확인하세요.</Text>}
-      {enabled && <>
+      </View>}
+      {toggle && catalog && !available && <Text style={styles.muted}>검증할 수 있는 AI가 없습니다. 계획 담당과 다른 모델을 켜고 읽기 전용 모드를 확인하세요.</Text>}
+      {picks && enabled && <>
         {line("제품", catalog?.providers.map(p => option(`${PROVIDERS.find(([id]) => id === p.provider)?.[1] ?? p.provider}${p.reason ? ` · ${p.reason}` : ""}`, provider === p.provider, () => {update({provider:p.provider,model:"",thinking:null});}, p.provider, !!p.reason, "review-provider")))}
         {line("모델", models.map(m => option(`${m.label}${m.reason ? ` · ${m.reason}` : ""}`, model === m.id, () => {update({model:m.id,thinking:pickerDefaultThinking(m)});}, m.id, !!m.reason, "review-model")))}
         {line("추론", selected && pickerThinking(selected).map(o => option(o.label, thinking === o.id, () => update({thinking:o.id}), o.id || "none", false, "review-thinking")))}
       </>}
     </>}
-    {review?.stage === "limit" && option("검증 1회 더", false, () => void extra(), "extra", !approval, "review-limit")}
-    {review && <Text selectable style={styles.muted}>{reviewProgress(review, { selection: workflow.reviewSelection, hasPlan: !!workflow.heldApproval })}</Text>}
-    {!!review?.error && <Text style={styles.muted}>{review.error}</Text>}
+    {toggle && review?.stage === "limit" && option("검증 1회 더", false, () => void extra(), "extra", !approval, "review-limit")}
+    {toggle && review && <Text selectable style={styles.muted}>{reviewProgress(review, { selection: workflow.reviewSelection, hasPlan: !!workflow.heldApproval })}</Text>}
+    {toggle && !!review?.error && <Text style={styles.muted}>{review.error}</Text>}
     {!!catalogError && <Text style={styles.muted}>{catalogError}</Text>}
-    {!!error && <Text style={styles.muted}>{error}</Text>}
-  </>, locked ? "진행 중·완료" : complete ? "선택됨" : "선택 필요");
+    {toggle && !!error && <Text style={styles.muted}>{error}</Text>}
+  </>, locked ? "진행 중·완료" : done ? "선택됨" : "선택 필요");
 }
 
 function LivePicker({ find, theme, decision }: { find: (rows: Workflow[]) => Workflow | undefined; theme: PluginHostProps["theme"]; decision?: Decision }) {

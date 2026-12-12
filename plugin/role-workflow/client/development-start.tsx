@@ -9,6 +9,7 @@ import { generalAgentLabel } from "../shared/general-agent";
 import { pickerThinking } from "../shared/executor-picker";
 import { startFocus, startMissing, type StartFocusInput, type StartPick } from "../shared/development-start-focus";
 import { PlanReviewPicker, usePickerOptions, type ReviewChoice } from "./executor-picker";
+import { DevelopmentStart12 } from "./development-start-12";
 
 type Workflow = z.input<typeof workflowViewSchema>;
 type Theme = PluginHostProps["theme"];
@@ -46,6 +47,7 @@ type Props = { workflow: Workflow; theme: Theme; onChanged: () => void };
 
 export function DevelopmentStart(props: Props) {
   const { workflow, theme } = props;
+  if (workflow.contract === 12) return <DevelopmentStart12 {...props} />;
   if (workflow.startSelection) return <Started selection={workflow.startSelection} theme={theme} />;
   if (workflow.mode !== "undecided" || workflow.retired || workflow.status === "completed") return null;
   return <StartForm key={workflow.id} {...props} />;

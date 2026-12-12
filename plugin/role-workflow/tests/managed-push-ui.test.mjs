@@ -283,6 +283,39 @@ createRoot(document.getElementById('root')).render(<Dashboard theme={{colors}} h
       .getByTestId("workflow-task")
       .getByText("Codex · chosen · high", { exact: true })
       .waitFor();
+    await t.test("U3: a contract 12 self-checked task says so and shows its scope warning", async () => {
+      const scope = page.getByTestId("push-scope-warning");
+      const selfCheck = page.getByTestId("push-self-check-task");
+      assert.equal(await scope.count(), 0);
+      assert.equal(await selfCheck.count(), 0);
+      await page.evaluate(() => {
+        Object.assign(window.__state.workflows[0], {
+          contract: 12,
+          mode: "federated",
+          startChoice: { version: 12, method: "parallel", build: null, model: { provider: "codex", model: "chosen", thinking: "high" },
+            review: null, placement: "wait", scope: "범위", requestId: "task" },
+          scopeWarning: "src/outside.ts: 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다.",
+        });
+      });
+      await scope.waitFor();
+      assert.equal(await scope.textContent(), "범위 경고: src/outside.ts: 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다.");
+      assert.equal(await selfCheck.textContent(), "자체 점검 · 독립 검증 없음");
+      // The row title names the contract 12 method instead of the stored mode.
+      assert.ok((await page.getByTestId("workflow-task").textContent()).includes("병렬개발 · "));
+      assert.ok(!(await page.getByTestId("workflow-task").textContent()).includes("연합개발"));
+      await page.evaluate(() => {
+        window.__state.workflows[0].scopeWarning = "범위 확인 불가: 시작 지시 때의 Git 기준과 비교하지 못했습니다.";
+      });
+      await page.getByText("범위 확인 불가: 시작 지시 때의 Git 기준과 비교하지 못했습니다.", { exact: true }).waitFor();
+      await page.evaluate(() => {
+        const w = window.__state.workflows[0];
+        delete w.scopeWarning;
+        w.startChoice = { ...w.startChoice, method: "cross", build: "single" };
+      });
+      await scope.waitFor({ state: "detached" });
+      await selfCheck.waitFor({ state: "detached" });
+      assert.ok((await page.getByTestId("workflow-task").textContent()).includes("교차개발 · 단일모델구현 · "));
+    });
     assert.deepEqual(errors, []);
   },
 );

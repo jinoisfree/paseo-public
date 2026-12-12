@@ -270,6 +270,16 @@ export function ManagedPushPanel({ workflow: w, refresh, styles: s }: Props) {
           {UNVERIFIED_TARGET_MARK}: 최초 계획 담당의 최종 검증을 거치지 않은 푸시 대상입니다. 변경본과 시험 결과를 직접 확인한 뒤 승인하세요.
         </Text>
       )}
+      {w.contract === 12 && (w.startChoice?.method === "solo" || w.startChoice?.method === "parallel") && (
+        <Text style={s.muted} testID={`push-self-check-${w.id}`}>
+          자체 점검 · 독립 검증 없음
+        </Text>
+      )}
+      {!!w.scopeWarning && (
+        <Text accessibilityRole="alert" selectable style={s.error} testID="push-scope-warning">
+          {w.scopeWarning.startsWith("범위 확인 불가") ? w.scopeWarning : `범위 경고: ${w.scopeWarning}`}
+        </Text>
+      )}
       {!!notice && (
         <Text accessibilityRole="alert" style={s.muted}>
           {notice}
