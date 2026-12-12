@@ -262,7 +262,11 @@ const workflowSchema = z.object({
   pushCheck: pushCheckSchema.nullable().default(null),
   pushUnverified: z.boolean().default(false),
   pushApprovalPending: z.boolean().default(false),
-  // Why reported push targets were not taken: reasons already returned to the reporter, and one reply still waiting for it to be idle.
+  // The wait was opened by a structured report outside the final review; a later automatic step lowers it again and
+  // returns the progress to this value (the wait itself marks the task done).
+  pushApprovalRequested: z.enum(["plan", "active"]).optional(),
+  // Why reported push targets were not taken: reasons already noted to the reporter in this push phase, and reasons waiting to
+  // ride on the host's next ordinary message to it. The host never sends a message for them alone.
   pushReplies: z.object({
     sent: z.array(z.string()).default([]),
     queued: z.object({ agentId: z.string(), reasons: z.array(z.string()) }).nullable().default(null),
@@ -672,6 +676,7 @@ const UNVERIFIED_TARGET_MARK = "최종 검증 기록 없음";
 const UNVERIFIED_TARGET_NOTICE = `${UNVERIFIED_TARGET_MARK}: 최초 계획 담당의 최종 검증을 거치지 않은 푸시 대상입니다. 변경본과 시험 결과를 직접 확인한 뒤 승인하세요.`;
 const UNVERIFIED_AFTER_REVIEW = "최종 검증한 커밋·저장소와 다른 푸시 대상이 보고되어 최종 검증 기록을 무효로 했습니다. 대상은 최종 검증 기록 없음 경고와 함께 승인 화면에 표시합니다.";
 const HIGH_RISK_TARGETS = "고위험 구현은 독립 최종 검증 전까지 푸시 대상을 받지 않습니다.";
+const REQUESTED_TARGETS_KEPT = "푸시 대상을 저장했습니다. 이어지는 작업이 끝난 뒤 다시 승인을 요청하면 승인 화면을 엽니다.";
 const UNDECIDED_TARGETS = "개발 방식이 정해지기 전에는 푸시 대상을 받지 않습니다. 개발 시작 화면에서 방식을 정한 뒤 다시 보고하세요.";
 const REVIEW =
   "구현 결과를 검토하세요. 규칙 30-verification 3.2–7절에 따라 handoff·impl-report와 실제 변경 파일·시험을 직접 확인하고, 설계 적합성(4.2)을 따로 판정한 뒤 작업 문서 폴더에 verdict.md를 쓰세요. 완료 조건 충족 시 complete, 부분 완료·미완료면 원인을 분류해 구체적 수정 계획과 함께 plan을 반환하세요.";
@@ -2060,6 +2065,8 @@ export class WorkflowEngine {
   }
   private newPushPhase(w: Workflow) {
     w.pushApprovalPending = false;
+    delete w.pushApprovalRequested;
+    if (w.pushReplies) w.pushReplies.sent = [];
     this.pushAudit.invalidatePushAudit(w);
     this.setPushUnverified(w, false);
     if (!w.managedPush) return;
@@ -2088,7 +2095,7 @@ export class WorkflowEngine {
     if (w.progress === "pushed" || w.pushReceipt?.key === pushReviewKey(w.pushTargets)) return false;
     return !w.managedPush || w.managedPush.state === "prepared" || w.managedPush.state === "failed";
   }
-  /** Keeps reasons for the reporting conversation; a reason already returned in this task is not kept again. */
+  /** Keeps reasons for the reporting conversation; a reason already noted in this push phase is not kept again. */
   private queuePushReply(w: Workflow, agentId: string, reasons: string[]) {
     const sent = w.pushReplies?.sent ?? [];
     const fresh = [...new Set(reasons.map(reason => reason.trim()))].filter(reason => reason && !sent.includes(reason));
@@ -2098,43 +2105,29 @@ export class WorkflowEngine {
     w.pushReplies = { sent, queued: { agentId, reasons: [...kept, ...fresh].slice(-8) } };
   }
   /**
-   * Returns the kept reasons to the idle reporter once, as a plain message that is not a delivery: no pending, no status change.
-   * A busy conversation, a delivery in flight or a result being protected defers it to a later turn end or tick.
+   * Takes the kept reasons for one line at the end of the host's next ordinary message to their reporter. The host never sends
+   * a message for them alone: such a turn would be read as an answer, revive a finished task or break the writer release.
    */
-  private async flushPushReply(w: Workflow) {
+  private takePushNote(w: Workflow, agentId: string) {
     const replies = w.pushReplies, queued = replies?.queued;
-    if (!replies || !queued || this.stopped || inertRecord(w)) return;
-    const settle = (reasons: string[]) => {
-      replies.sent = [...replies.sent.filter(reason => !reasons.includes(reason)), ...reasons].slice(-30);
-      replies.queued = null;
-    };
-    const role = memberRole(w, queued.agentId);
-    if (!role) {
-      replies.queued = null;
-      await this.save();
-      return;
-    }
-    if (w.pending || w.inbox || this.resultDeliveries.has(w.id) || this.compacting.has(queued.agentId) || w[role]?.compaction) return;
-    const snapshot = await this.port.inspect(queued.agentId).catch(() => null);
-    if (!snapshot || snapshot.archived || !this.quiet(snapshot) || snapshot.questions?.length) return;
-    const reasons = [...queued.reasons];
-    const id = `role-workflow-push-reply:${w.id}:${createHash("sha256").update(reasons.join("\n")).digest("hex").slice(0, 16)}`;
-    const prompt = [
-      `작업 ID: ${w.id}`,
-      "호스트가 이 대화에서 보고한 푸시 대상을 받지 않았거나 처리 방식을 바꿨습니다.",
-      ...reasons.map(reason => `- ${reason}`),
-      "작업 상태는 바뀌지 않았습니다. 고칠 수 있으면 대상을 고쳐 상태 블록 pushTargets로 다시 보고하고, 고칠 수 없으면 사용자에게 이 사유를 알리세요. 셸에서 직접 push하지 마세요.",
-    ].join("\n");
-    // Recorded before sending: a failure after this point loses one reply instead of repeating it.
-    settle(reasons);
-    await this.save();
-    try {
-      await this.port.send(queued.agentId, prompt, id);
-    } catch {
-      replies.sent = replies.sent.filter(reason => !reasons.includes(reason));
-      replies.queued = { agentId: queued.agentId, reasons };
-      await this.save().catch(() => {});
-    }
+    if (!replies || queued?.agentId !== agentId) return "";
+    const reasons = queued.reasons.filter(reason => !replies.sent.includes(reason));
+    replies.sent = [...replies.sent, ...reasons].slice(-30);
+    replies.queued = null;
+    return reasons.length ? `\n\n참고(푸시 대상): ${reasons.join(" / ")}` : "";
+  }
+  /**
+   * A wait opened by a structured report does not stay beside the automatic step that follows it: the targets stay stored
+   * and a later stop can ask again. A wait from the final review or approval wording is left as it is.
+   */
+  private lowerRequestedApproval(w: Workflow) {
+    const progress = w.pushApprovalRequested;
+    if (!progress) return;
+    delete w.pushApprovalRequested;
+    if (!w.pushApprovalPending) return;
+    w.pushApprovalPending = false;
+    if (w.progress === "done") w.progress = progress;
+    w.artifactNotice = w.artifactNotice.startsWith(UNVERIFIED_TARGET_MARK) ? UNVERIFIED_TARGET_NOTICE : REQUESTED_TARGETS_KEPT;
   }
 
   private async verifiedDevelopmentTargets(w: Workflow, targets: PushTarget[]) {
@@ -2288,10 +2281,13 @@ export class WorkflowEngine {
       // A structured report waiting for the user is an approval request whatever its wording.
       const requested = accepted && !!decision?.pushTargets?.length &&
         (decision.status === "input" || decision.status === "complete") && this.approvalOpen(w);
+      const prior = w.progress === "plan" ? "plan" : "active";
       await this.capturePushEvidence(
         w, evidence ?? { report: text, changed: false, pushes: [] },
         reported, agentId, turnKey, progress, requested,
       );
+      // Only a wait the structured report alone opened gives way to a later automatic step (lowerRequestedApproval).
+      if (requested && w.pushApprovalPending && !finalReview && !pushPending(evidence?.report ?? text)) w.pushApprovalRequested = prior;
       if (needsReview && accepted)
         w.artifactNotice = UNVERIFIED_TARGET_NOTICE + (w.pushApprovalPending ? " 푸시 승인 또는 실행을 기다립니다." : "");
     } else {
@@ -2301,8 +2297,8 @@ export class WorkflowEngine {
         w.artifactNotice = w.delegatedExecution.reviewIssue;
       else if (pushPending(evidence?.report ?? text) || decision?.pushTargets?.length)
         w.artifactNotice = UNVERIFIED_PUSH_NOTICE;
-      // A final review correction and the high-risk review instruction already carry the reason to the planner. A separate
-      // message would also start a turn that the final wait's writer release (releaseSettledWriters) does not expect.
+      // A final review correction and the high-risk review instruction already carry the reason to the planner; noting it
+      // again on the host's next message would only repeat it.
       const carried = finalReview && !!w.delegatedExecution?.reviewIssue ||
         refusal === HIGH_RISK_TARGETS && w.delegatedExecution?.phase === "verifying";
       if (!carried && reported && (decision?.pushTargets ?? prose.pushTargets)?.length) replies.push(refusal);
@@ -2368,6 +2364,7 @@ export class WorkflowEngine {
     this.invalidatePush(w);
     w.progress = progress === "active" || progress === "plan" ? progress : "done";
     w.pushApprovalPending = true;
+    delete w.pushApprovalRequested;
     this.pushReporters.set(w.id, agentId);
     w.artifactNotice =
       "푸시 승인 또는 실행을 기다립니다. 다른 작업의 원격 반영으로 완료 처리하지 않습니다.";
@@ -3023,7 +3020,6 @@ export class WorkflowEngine {
         await this.compaction.maintainStandalone(w);
         await this.save();
       }
-      await this.flushPushReply(w);
     });
   }
   /** A /compact turn is maintenance, never a new product response or a role handoff. */
@@ -4934,7 +4930,6 @@ export class WorkflowEngine {
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
     if (await this.syncPushReview(w))
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
-    await this.flushPushReply(w);
   }
   /** Retries and mode transitions; true when the federated flow may take its next step. */
   private async tidyWorkflow(w: Workflow, reconcile?: "tick" | "restart") {
@@ -5777,6 +5772,7 @@ export class WorkflowEngine {
     if (role === "reviewer" && w.planReview.stage === "done") throw new Error("구현 전달 뒤 계획 검증을 재개할 수 없습니다.");
     w.pending = { id: randomUUID(), role, prompt, phase, stage: "queued", instruction };
     w.phase = phase;
+    this.lowerRequestedApproval(w);
   }
   private limitDetail(w: Workflow): string {
     return `왕복 한도 도달: 계획·실행 반복 또는 자동 응답 한도에 도달했습니다.\n마지막 계획 요약: ${w.lastPlan.slice(0, 300)}\n마지막 실행 결과 요약: ${w.lastResult.slice(0, 300)}`;
@@ -6109,6 +6105,8 @@ export class WorkflowEngine {
       : "각 자식에게 배정한 지시에 자기 갈래의 paseo-assignment 줄을 그대로 넣으세요.";
     const writeDelivery = (childAssignment || finalDirectedReview) && w.delegatedExecution?.assignments[0]?.deliveryId;
     const tracked = !!channel || guarded || childAssignment || !!writeDelivery;
+    // Refused push targets ride on an unfingerprinted host message to their reporter; the save below records them as noted.
+    const pushNote = tracked || standalone || pending.role === "reviewer" ? "" : this.takePushNote(w, member.id);
     if (!tracked) await this.save();
     const continuation = "현재 대화의 상태와 이미 끝낸 작업을 확인하고 사용 한도에 막힌 지점부터 이어가세요. 완료한 명령·변경·푸시를 반복하지 말고, 새 질문이나 승인이 필요하면 기다리세요.";
     const simpleStart = standalone && w.startSelection?.mode === "simple" && !pending.retry;
@@ -6122,7 +6120,7 @@ export class WorkflowEngine {
             w.delegatedExecution?.assignments.map(a => `paseo-assignment ${a.deliveryId} ${a.branch}`).join("\n") +
             (claudeChildren ? "\n" + CHILD_RULE : "") : "") : "") +
       (primaryExecute && w.contract >= 4 ? `\n조정 대상 작업 ID: ${this.coordinationScope(w, pending.id).targets.join(", ")}. 사용자 제품 결정은 coordination_submit으로 질문을 등록하고, 독립 작업을 계속하세요. 작업 경계에서 coordination_checkpoint를 확인하고 실제 수신과 반영을 coordination_ack로 각각 기록하세요.` : "");
-    const delivery = tracked ? prompt + "\n전달 ID: " + pending.id : prompt;
+    const delivery = tracked ? prompt + "\n전달 ID: " + pending.id : prompt + pushNote;
     if (tracked) {
       pending.deliveryHash = createHash("sha256").update(delivery).digest("hex");
       if (writeDelivery && w.delegatedExecution) {
@@ -7165,6 +7163,7 @@ export class WorkflowEngine {
       }
       delete final.reviewRepairs;
       if (!w.pushApprovalPending) this.awaitPushApproval(w, inbox.agentId, "done");
+      delete w.pushApprovalRequested;
       if (prematureComplete) {
         w.status = "needs_input";
         w.asker = "plan";
@@ -7184,7 +7183,10 @@ export class WorkflowEngine {
     const proceeds =
       d.status === "continue" || (d.status === "plan" && this.sameInstruction(w, d));
     if (d.status === "complete") await this.complete(w, d, role);
-    else if (held && proceeds) w.pending = held;
+    else if (held && proceeds) {
+      w.pending = held;
+      this.lowerRequestedApproval(w);
+    }
     else if (d.status === "continue") this.queue(w, role, d.next, w.phase);
     else if (d.status === "plan") await this.plan(w, d, report, inbox, !!held?.instruction);
     else if (w.plan) await this.reviewConflict(w);

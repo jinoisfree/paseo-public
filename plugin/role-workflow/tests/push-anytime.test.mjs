@@ -1,26 +1,39 @@
 // REQ-DS1-02 (R4): push targets are kept at any stage, a structured request opens the approval card, and a refused
-// report gets its reason back once. The approval itself, re-approval and the shell push guard stay as they were.
+// report's reason is shown on screen and noted once on the host's next ordinary message to the reporter. The host never
+// sends a message for the reason alone. The approval itself, re-approval and the shell push guard stay as they were.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { WorkflowEngine } from "../server/engine.ts";
+import { reviewCanProceed } from "../server/follow-up.ts";
 import { createRepoProbe } from "../server/git.ts";
 import { ManagedPushes } from "../server/managed-pushes.ts";
 import { pushPending } from "../server/push-evidence.ts";
 import { pushReviewKey } from "../server/push-review.ts";
 import { fixture, block, flush } from "./brainstorm-fixture.mjs";
-import { answerMain } from "./follow-up-fixture.mjs";
+import { answerMain, general as federated } from "./follow-up-fixture.mjs";
 
 const worker = { provider: "claude", model: "builder", thinking: "high" };
-const REPLY = "role-workflow-push-reply:";
 const MARK = "최종 검증 기록 없음";
+const NOTE = "참고(푸시 대상): ";
+const FORMAT = "푸시대상 형식이 올바르지 않습니다.";
 const NEUTRAL = "변경을 정리했습니다. 다음 지시를 기다립니다.";
-const replies = (f) => f.sent.filter((row) => row.messageId?.startsWith(REPLY));
+/** An unreadable prose target line; the status block still has to end the turn. */
+const BAD = "푸시대상: [잘못된\n";
+/** Answers the main flow's message in flight with raw text (a block followed by prose). */
+async function answerText(f, role, text) {
+  const w = await f.live(), agent = w[role];
+  f.agents.get(agent.id).status = "idle";
+  const key = `raw-${f.sent.length}-${role}-${Math.random()}`, messageId = w.pending?.id;
+  f.histories.set(agent.id, { text, key, failed: null, messageIds: messageId ? [messageId] : [] });
+  await f.engine.ended(agent.id, key, text, null, "", false, "", false, messageId ? [messageId] : []);
+  await f.settle();
+}
 
 function git(f, ...args) {
   return execFileSync("git", ["-C", f.dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
@@ -129,7 +142,8 @@ for (const phase of ["blocked", "executing"]) test(`AC-01/AC-03/AC-04: a valid t
   assert.equal(card.length, 1);
   assert.equal(card[0].agentId, w.plan.id);
   assert.deepEqual(card[0].data, { workflowId: f.id, key: pushReviewKey(w.pushTargets) });
-  assert.equal(replies(f).length, 0, "a kept target has no reason to return");
+  assert.equal(w.pushReplies?.queued ?? null, null, "a kept target has no reason to note");
+  assert.ok(w.pushApprovalRequested, "the structured report alone opened this wait");
   // AC-04 + AC-06: preparing shows the exact target; nothing runs without the explicit approval.
   const runner = fakeRunner();
   f.engine.managedRunner = runner;
@@ -141,22 +155,130 @@ for (const phase of ["blocked", "executing"]) test(`AC-01/AC-03/AC-04: a valid t
   assert.equal((await f.live()).managedPush.state, "prepared");
 });
 
-test("AC-02/AC-05: a high-risk delegation still refuses targets before its independent review and says why once", async (t) => {
+test("AC-02/AC-05: a high-risk delegation still refuses targets before its independent review and keeps why once, unsent", async (t) => {
   const { f, host, target } = await started(t, ["A"], "high");
+  const sends = f.sent.length;
   for (let i = 0; i < 2; i++) {
     await answerMain(f, "plan", "input", { summary: "구현 확인", next: NEUTRAL, pushTargets: [target] });
     await settled(f);
-    f.agents.get("A").status = "idle";
+    await f.engine.tick();
   }
   const w = await f.live();
   assert.deepEqual(w.pushTargets, []);
   assert.equal(w.pushApprovalPending, false);
   assert.equal(host.push().length, 0);
   assert.ok(!w.artifactNotice.startsWith(MARK));
-  assert.equal(replies(f).length, 1);
-  assert.match(replies(f)[0].prompt, /고위험 구현은 독립 최종 검증 전까지/);
-  assert.match(replies(f)[0].prompt, new RegExp(`^작업 ID: ${f.id}\\n`));
+  assert.equal(w.status, "needs_input");
+  assert.equal(f.sent.length, sends, "the host sends nothing for the reason alone");
+  assert.equal(w.pushReplies.queued.agentId, w.plan.id);
+  assert.equal(w.pushReplies.queued.reasons.length, 1);
+  assert.match(w.pushReplies.queued.reasons[0], /고위험 구현은 독립 최종 검증 전까지/);
   await assert.rejects(f.engine.prepareManagedPush(f.id), /먼저 보고하세요/);
+});
+
+test("AC-05: a refusal while the task waits, is paused or is finished sends nothing and leaves the status alone", async (t) => {
+  const f = await federated(t, { review: false });
+  await answerText(f, "plan", BAD + block("input", { summary: "확인", next: NEUTRAL }));
+  let w = await f.live();
+  assert.equal(w.status, "needs_input");
+  assert.equal(w.invalidTargets, true);
+  assert.equal(w.artifactNotice, FORMAT, "the reason stays on screen");
+  assert.deepEqual(w.pushReplies.queued.reasons, [FORMAT]);
+  const sends = f.sent.length;
+  for (const status of ["needs_input", "paused", "completed"]) {
+    w = await f.live();
+    w.status = status;
+    for (const id of [w.plan.id, w.execute.id]) f.agents.get(id).status = "idle";
+    await f.engine.tick();
+    await f.engine.tick();
+    w = await f.live();
+    assert.equal(f.sent.length, sends, `nothing goes to a ${status} task's conversations`);
+    assert.equal(w.status, status);
+    assert.equal(w.pending, null);
+  }
+  await f.restart();
+  await f.engine.tick();
+  assert.equal(f.sent.length, sends);
+  assert.equal((await f.live()).status, "completed");
+});
+
+test("AC-05: the reason rides once on the host's next message to the reporter and not on the one after", async (t) => {
+  const f = await federated(t, { review: false });
+  const planner = (await f.live()).plan.id;
+  const toPlanner = () => f.sent.filter((row) => row.id === planner);
+  const before = toPlanner().length;
+  await answerText(f, "plan", BAD + block("continue", { summary: "계속", next: "작업 ID: x\n시험을 더 확인하세요." }));
+  let w = await f.live();
+  assert.equal(toPlanner().length, before + 1, "only the ordinary instruction went out");
+  const first = toPlanner().at(-1);
+  assert.equal(first.messageId, w.pending.id, "the note rides on the host's own delivery, not a message of its own");
+  assert.ok(first.prompt.endsWith(`\n\n${NOTE}${FORMAT}`), first.prompt.slice(-200));
+  assert.equal(first.prompt.split(NOTE).length, 2);
+  assert.equal(w.pushReplies.queued, null);
+  assert.deepEqual(w.pushReplies.sent, [FORMAT]);
+  // The same reason in the same push phase is not noted again, and a turn without one adds nothing.
+  await answerText(f, "plan", BAD + block("continue", { summary: "계속", next: "작업 ID: x\n다시 확인하세요." }));
+  assert.ok(!toPlanner().at(-1).prompt.includes(NOTE));
+  await answerMain(f, "plan", "continue", { summary: "계속", next: "작업 ID: x\n마무리하세요." });
+  assert.equal(toPlanner().length, before + 3);
+  assert.ok(!toPlanner().at(-1).prompt.includes(NOTE));
+  w = await f.live();
+  assert.equal(w.status, "active");
+});
+
+test("B: a complete with targets before the final check gives way to the correction that follows it", async (t) => {
+  const f = await federated(t, { review: false });
+  f.engine.probe = { repository: async (dir) => dir };
+  const target = { repository: f.dir, remote: "origin", branch: "main", commit: "a".repeat(40) };
+  const sends = f.sent.length;
+  // No verdict: the host queues its one completion correction to the same planner in the same response.
+  await answerMain(f, "plan", "complete", { summary: "완료", next: NEUTRAL, pushTargets: [target] });
+  const w = await f.live();
+  assert.deepEqual(w.pushTargets, [target], "the targets stay stored");
+  assert.equal(w.pending?.role, "plan", w.detail);
+  assert.match(w.pending.prompt, /판정/);
+  assert.equal(f.sent.length, sends + 1, "only the correction went out");
+  assert.equal(w.status, "active", w.detail);
+  assert.equal(w.pushApprovalPending, false, "the wait does not stay beside the correction");
+  assert.equal(w.pushApprovalRequested, undefined);
+  assert.notEqual(w.progress, "done", "the task is not marked done while it continues");
+  assert.ok(!w.artifactNotice.includes("푸시 승인 또는 실행을 기다립니다"), w.artifactNotice);
+  assert.equal(reviewCanProceed(w), true, "a follow-up plan review may proceed");
+  assert.equal(f.engine.recovery.quotaBlocked(w, "plan"), false, "an automatic recovery is not blocked");
+  // When the corrected answer stops the flow with the same targets, the card opens again.
+  await answerMain(f, "plan", "input", { summary: "확인", next: NEUTRAL, pushTargets: [target] });
+  assert.equal((await f.live()).pushApprovalPending, true);
+  assert.equal((await f.live()).status, "needs_input");
+});
+
+test("AC-05: a refusal kept from the executing phase does not hold the final wait's writer release", async (t) => {
+  const { f, runs, target, commit } = await started(t, ["A"]);
+  const other = await mkdtemp(path.join(tmpdir(), "push-anytime-outside-"));
+  t.after(() => rm(other, { recursive: true, force: true }));
+  await answerMain(f, "plan", "result", { subagentRuns: runs, pushTargets: [{ ...target, repository: other }] });
+  let w = await f.live();
+  assert.equal(w.delegatedExecution.phase, "verifying", w.detail);
+  assert.equal(w.pushReplies?.queued?.agentId, w.plan.id, "the refusal is kept for the planner");
+  assert.ok(!w.pending || !f.sent.at(-1).prompt.includes(NOTE), "a fingerprinted review delivery carries no note");
+  const logPath = "final-check.log";
+  await writeFile(path.join(f.dir, logPath), git(f, "show", "HEAD:A.txt") + "\n");
+  await writeFile(path.join(f.dir, "verdict.md"), "자체 점검");
+  f.agents.get("A").activeTurn = false;
+  await answerMain(f, "plan", "input", {
+    next: "/push 또는 푸시 대상 확인에서 승인하세요.", checks: ["git show HEAD:A.txt 성공"], pushTargets: [target],
+    verdict: { path: "verdict.md", judgement: "완료", condition: "자체 점검" },
+    verification: [{ command: "git show HEAD:A.txt", cwd: f.dir, commit, exitCode: 0, logPath, criterion: "A" }],
+  });
+  w = await f.live();
+  assert.equal(w.pushApprovalPending, true, w.detail);
+  assert.equal(w.pushApprovalRequested, undefined, "a final-review wait is not a structured early request");
+  const sends = f.sent.length;
+  await f.engine.tick();
+  await f.engine.tick();
+  assert.equal(f.sent.length, sends, "no message for the kept reason");
+  const disk = JSON.parse(await readFile(f.file, "utf8"));
+  assert.equal(disk.childWriteDeliveries, undefined, "the writer protection is released");
+  assert.ok((await f.live()).delegatedExecution.settledWriteDelivery);
 });
 
 test("AC-03: a structured input with targets opens the card although its wording asks for nothing", async (t) => {
@@ -179,46 +301,31 @@ test("AC-03: a note with targets keeps them but does not open the wait", async (
   assert.equal(host.push().length, 0);
 });
 
-test("AC-05: format and scope refusals return their reason to the reporter once, without changing the task status", async (t) => {
+test("AC-05: a single conversation shows format and scope refusals on screen only, once each, without a message", async (t) => {
   const { f, report, target } = await general(t);
   const before = (await f.live()).status;
-  await report("구현 완료\n푸시대상: [잘못된");
+  const sends = f.sent.length;
+  await report("구현 완료\n" + BAD);
   assert.equal((await f.live()).invalidTargets, true);
-  assert.equal(replies(f).length, 1);
-  assert.match(replies(f)[0].prompt, /푸시대상 형식이 올바르지 않습니다/);
-  await report("구현 완료\n푸시대상: [잘못된");
-  assert.equal(replies(f).length, 1, "the same reason is not returned again in this task");
+  assert.equal((await f.live()).artifactNotice, FORMAT);
+  assert.deepEqual((await f.live()).pushReplies.queued.reasons, [FORMAT]);
+  await report("구현 완료\n" + BAD);
+  assert.deepEqual((await f.live()).pushReplies.queued.reasons, [FORMAT], "the same reason is kept once");
   const other = await mkdtemp(path.join(tmpdir(), "push-anytime-scope-"));
   t.after(() => rm(other, { recursive: true, force: true }));
   await report(block("input", { summary: "구현 완료", next: NEUTRAL, repositories: [other], pushTargets: [target] }));
+  f.agents.get("A").status = "idle";
+  await f.engine.tick();
   const w = await f.live();
   assert.equal(w.invalidTargets, true);
   assert.equal(w.pushApprovalPending, false);
-  assert.equal(replies(f).length, 2);
-  assert.match(replies(f)[1].prompt, /작업 저장소에 포함되지 않으며/);
-  assert.ok(replies(f)[1].prompt.includes("작업 상태는 바뀌지 않았습니다"));
-  assert.equal(w.artifactNotice, replies(f)[1].prompt.split("\n")[2].slice(2), "the screen notice stays as it was");
+  assert.equal(w.pushReplies.queued.reasons.length, 2);
+  assert.match(w.pushReplies.queued.reasons[1], /작업 저장소에 포함되지 않으며/);
+  assert.equal(w.artifactNotice, w.pushReplies.queued.reasons[1], "the screen notice carries the reason");
+  assert.equal(f.sent.length, sends, "a single conversation gets no host message for a reason");
   assert.equal(before, "active");
-  assert.notEqual(w.status, "paused");
-  assert.equal(w.pending, null, "the reply is not a delivery");
-});
-
-test("AC-05: a reply waits while the reporter is still answering and goes out once on a later tick", async (t) => {
-  const { f, report } = await general(t);
-  await report("구현 완료\n푸시대상: [잘못된", { running: true });
-  assert.equal(replies(f).length, 0);
-  const stored = (await f.live()).pushReplies;
-  assert.equal(stored.queued.agentId, "A");
-  assert.deepEqual(stored.queued.reasons, ["푸시대상 형식이 올바르지 않습니다."]);
-  await f.engine.tick();
-  assert.equal(replies(f).length, 0);
-  f.agents.get("A").status = "idle";
-  await f.engine.tick();
-  assert.equal(replies(f).length, 1);
-  f.agents.get("A").status = "idle";
-  await f.engine.tick();
-  assert.equal(replies(f).length, 1);
-  assert.equal((await f.live()).pushReplies.queued, null);
+  assert.equal(w.status, before);
+  assert.equal(w.pending, null);
 });
 
 test("AC-06: a change in a later turn invalidates the earlier targets and their wait", async (t) => {

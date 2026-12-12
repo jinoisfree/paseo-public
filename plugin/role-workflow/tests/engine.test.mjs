@@ -4924,10 +4924,6 @@ test("repair re-reads previously rejected targets with their same-turn execution
   // The old parser saw the report but missed --porcelain, leaving invalidTargets persisted.
   await f.engine.ended("planner", "old-push", report, null);
   assert.equal((await stored(f)).invalidTargets, true);
-  // REQ-DS1-02.AC-05: the rejection reason goes back to the planner once; that reply turn has ended before the repair.
-  const reply = (row) => row.messageId.startsWith("role-workflow-push-reply:");
-  assert.equal(f.sent.filter(reply).length, 1);
-  f.agents.get("planner").status = "idle";
   f.histories.set("planner", {
     key: "old-push",
     text: `작업저장소: /previous-source\n${report}`,
@@ -4940,7 +4936,7 @@ test("repair re-reads previously rejected targets with their same-turn execution
   assert.equal((await stored(f)).invalidTargets, false);
   assert.equal((await stored(f)).pushReceipt.turnKey, "old-push");
   assert.deepEqual((await f.view()).repositories, ["/source"]);
-  assert.equal(f.sent.filter((row) => !reply(row)).length, 0);
+  assert.equal(f.sent.length, 0);
 });
 
 test("push recheck survives reload and remains pinned when another task changes HEAD", async (t) => {

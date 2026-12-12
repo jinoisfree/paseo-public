@@ -16,8 +16,6 @@ import { answerMain } from "./follow-up-fixture.mjs";
 const worker = { provider: "claude", model: "builder", thinking: "high" };
 const UNVERIFIED = "자식 쓰기 보호 기록을 확인할 수 없습니다. '작업 그만두기'로 보호를 해제할 수 있습니다.";
 const NEUTRAL = "변경을 정리했습니다. 다음 지시를 기다립니다.";
-const REPLY = "role-workflow-push-reply:";
-const replies = f => f.sent.filter(row => row.messageId?.startsWith(REPLY));
 const stored = async f => JSON.parse(await readFile(f.file, "utf8"));
 const row = async (f, id = f.id) => (await f.engine.db()).workflows.find(w => w.id === id);
 
@@ -222,7 +220,7 @@ test("(c) a blocked contract 11 delegation reporting valid targets opens the car
   assert.equal(await row(f), undefined);
 });
 
-test("(d) abandoning a task with a queued push refusal reply sends nothing afterwards", async t => {
+test("(d) abandoning a task with a kept push refusal reason sends nothing afterwards", async t => {
   const host = cards();
   const f = await fixture(t, { mode: "general", contract: 10, Engine: host.Engine });
   f.engine.probe = { repository: async dir => dir };
@@ -233,7 +231,7 @@ test("(d) abandoning a task with a queued push refusal reply sends nothing after
   await f.settle();
   await settled(f);
   assert.deepEqual((await f.live()).pushReplies?.queued?.reasons, ["푸시대상 형식이 올바르지 않습니다."]);
-  assert.equal(replies(f).length, 0);
+  const sends = f.sent.length;
 
   const reply = await f.engine.control(f.id, "abandon");
   assert.equal(reply.ok, true);
@@ -241,11 +239,11 @@ test("(d) abandoning a task with a queued push refusal reply sends nothing after
   f.agents.get("A").status = "idle";
   await f.engine.tick();
   await f.engine.tick();
-  assert.equal(replies(f).length, 0, "the queued reply left with its task");
+  assert.equal(f.sent.length, sends, "the kept reason left with its task");
   await f.restart();
   f.agents.get("A").status = "idle";
   await f.engine.tick();
-  assert.equal(replies(f).length, 0);
+  assert.equal(f.sent.length, sends);
   assert.equal(await row(f), undefined);
 });
 
