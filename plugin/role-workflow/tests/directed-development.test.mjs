@@ -180,12 +180,39 @@ for (const stage of ["queued", "sending"]) test("restoring child assignment befo
   }
 });
 
-test("a later plan cannot reduce the risk level of the approved assignment", async t => {
-  const { f, runs } = await started(t, ["A"], "high");
-  await answerMain(f, "plan", "result", { subagentRuns: runs });
+for (const risk of ["medium", "high"]) test(`a settled ${risk}-risk assignment starts a new generation at the last commit`, async t => {
+  const { f, request, verification } = await finalApprovalFixture(t, risk);
+  const previous = structuredClone((await f.live()).delegatedExecution);
   const branches = (await f.live()).subagents.plan.branches;
+  await answerMain(f, "plan", "input", { ...request, verification });
+  assert.equal((await f.live()).pushApprovalPending, risk === "medium");
+  f.agents.get("A").activeTurn = false;
+  f.port.delegatedWritersSettled = async () => true;
+  await f.engine.tick();
+  assert.equal(JSON.parse(await readFile(f.file)).version, 1);
   await answerMain(f, "plan", "plan", { riskLevel: "low", branches, next: "추가 검토 지적 보완" });
-  assert.equal((await f.live()).delegatedExecution.riskLevel, "high");
+  const second = await f.live();
+  assert.equal(second.delegatedExecution.generation, previous.generation + 1, second.detail);
+  assert.equal(second.delegatedExecution.riskLevel, risk);
+  assert.equal(second.subagents.evidence.baseline.head, previous.implementationCommit);
+  assert.notEqual(second.pending.id, previous.assignments[0].deliveryId);
+  assert.equal(JSON.parse(await readFile(f.file)).childWriteDeliveries[f.id], second.pending.id);
+  assert.deepEqual(second.delegatedExecution.evidenceRefs, []);
+  assert.equal(second.pushApprovalPending, false);
+  const runs = branches.map(b => ({ branch: b.id, provider: worker.provider, model: worker.model, effort: worker.thinking, files: b.files }));
+  f.port.observeDelegatedChildren = async query => {
+    assert.equal(query.baseCommit, previous.implementationCommit);
+    assert.equal(query.deliveryId, second.delegatedExecution.assignments[0].deliveryId);
+    return { kind: "observed", children: runs.map(run => ({ ...run, childId: "next-child-" + run.branch })) };
+  };
+  for (const branch of branches) await writeFile(path.join(f.dir, branch.files[0]), branch.id + " updated");
+  git(f, "commit", "-qam", "Second generation");
+  await answerMain(f, "plan", "result", { subagentRuns: runs });
+  const result = await f.live();
+  assert.equal(result.phase, "review", result.detail);
+  assert.equal(result.delegatedExecution.implementationCommit, git(f, "rev-parse", "HEAD"));
+  assert.equal(result.delegatedExecution.riskLevel, risk);
+  assert.deepEqual(result.delegatedExecution.assignments.map(a => a.childId), ["next-child-A", "next-child-B"]);
 });
 
 test("first child dispatch waits for the old-writer fence to be durable", async t => {
@@ -256,7 +283,14 @@ test("missing structured checks return to the same planner and a corrected repor
 test("unverified approval requests stop after two planner corrections without advertising a push", async t => {
   const { f, request } = await finalApprovalFixture(t);
   const sends = f.sent.length;
-  for (let i = 0; i < 3; i++) await answerMain(f, "plan", "input", request);
+  let settled = false;
+  f.agents.get("A").activeTurn = false;
+  f.port.delegatedWritersSettled = async () => settled;
+  for (let i = 0; i < 3; i++) {
+    await answerMain(f, "plan", "input", request);
+    await f.engine.tick();
+    assert.equal(JSON.parse(await readFile(f.file)).version, 2);
+  }
   const w = await f.live();
   assert.equal(f.sent.length, sends + 2);
   assert.equal(w.status, "needs_input");
@@ -264,6 +298,12 @@ test("unverified approval requests stop after two planner corrections without ad
   assert.deepEqual(w.pushTargets, []);
   assert.ok(!w.detail.includes("/push"));
   assert.match(w.detail, /최종 검증 중단/);
+  settled = true;
+  await f.engine.tick();
+  assert.equal(JSON.parse(await readFile(f.file)).version, 1);
+  assert.equal((await f.live()).pushApprovalPending, false);
+  assert.deepEqual((await f.live()).delegatedExecution.evidenceRefs, []);
+  assert.deepEqual((await f.live()).pushTargets, []);
 });
 
 test("a real product decision during review remains addressed to the user", async t => {

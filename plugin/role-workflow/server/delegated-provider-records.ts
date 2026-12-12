@@ -173,7 +173,7 @@ export async function parentRecord(provider: Provider, id: string, cwd: string, 
     const session = meta(rows, id);
     requireEvidence(await realpath(session.cwd) === await realpath(cwd));
     if (nativeMode) nativeMode = { ...nativeMode, workspaceRoots: session.runtime_workspace_roots };
-    return { rows, root: home, nativeMode, dispatches, dispatchHash, firstOpaque, spawnCount, earlierSpawn, resumed, reactivations, readsSettled: readCommands.settled };
+    return { rows, root: home, nativeMode, dispatches, dispatchHash, firstOpaque, spawnCount, earlierSpawn, resumed, reactivations, readCommands };
   }
   const canonical = await realpath(cwd);
   const projects = path.join(home, "projects");
@@ -211,7 +211,7 @@ export async function parentRecord(provider: Provider, id: string, cwd: string, 
       row.type === "user" && row.toolUseResult?.status === "completed" && row.toolUseResult.agentId;
   });
   requireEvidence(seenIdentity, "session");
-  return { rows, root: path.dirname(file), nativeMode, dispatches, dispatchHash, firstOpaque, spawnCount, earlierSpawn, resumed, reactivations, readsSettled: readCommands.settled };
+  return { rows, root: path.dirname(file), nativeMode, dispatches, dispatchHash, firstOpaque, spawnCount, earlierSpawn, resumed, reactivations, readCommands };
 }
 
 async function realDirectory(input: unknown) {
@@ -443,11 +443,14 @@ async function codexChildren(home: string, id: string): Promise<string[]> {
 
 export async function settledChildWriters(provider: Provider, parent: Awaited<ReturnType<typeof parentRecord>>,
   id: string, query: DelegatedChildQuery) {
-  requireEvidence(parent.spawnCount === query.branches.length && !parent.earlierSpawn && !parent.resumed && parent.readsSettled);
+  requireEvidence(parent.spawnCount === query.branches.length && !parent.earlierSpawn && !parent.resumed);
   const assigned = new Set<string>();
+  let lastReceipt = 0;
   for (const branch of query.branches) {
     if (provider === "claude") {
-      const { base, childId } = await claudeSpawn(parent.root, parent.rows, id, query, branch);
+      const { base, childId, receivedAt } = await claudeSpawn(parent.root, parent.rows, id, query, branch);
+      requireEvidence(!branch.childId || branch.childId === childId);
+      lastReceipt = Math.max(lastReceipt, receivedAt);
       let ended = false;
       await records(parent.root, base + ".jsonl", row => {
         if (row.type !== "assistant" && row.type !== "user") return false;
@@ -471,10 +474,12 @@ export async function settledChildWriters(provider: Provider, parent: Awaited<Re
       const last = activities.filter(a => a.item.agent_thread_id === childId).at(-1);
       requireEvidence(last?.item.kind === "completed" && last.item.id === "subagent-completed-" + end.turn_id &&
         last.logOrdinal > start.logOrdinal && !(await codexChildren(parent.root, childId)).length);
+      requireEvidence(!branch.childId || branch.childId === childId);
+      lastReceipt = Math.max(lastReceipt, last.logOrdinal);
       assigned.add(childId);
     }
   }
-  requireEvidence(assigned.size === query.branches.length);
+  requireEvidence(assigned.size === query.branches.length && parent.readCommands.settledAfter(lastReceipt));
   if (provider === "codex") {
     const children = await codexChildren(parent.root, id);
     requireEvidence(children.length === assigned.size && children.every(child => assigned.has(child)));

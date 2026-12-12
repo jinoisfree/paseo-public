@@ -7,7 +7,7 @@ import type { StartSelection } from "../shared/development-start";
 
 export type DelegatedChildQuery = {
   agentId: string; deliveryId: string; deliveryHash?: string; cwd: string; baseCommit: string; provider: "claude" | "codex";
-  branches: { id: string; model: string; thinking: string; files: string[] }[];
+  branches: { id: string; childId?: string; model: string; thinking: string; files: string[] }[];
 };
 export type DelegatedChildObservation = { kind: "unavailable"; reason: string } |
   { kind: "observed"; children: { branch: string; childId: string; model: string; effort: string; files: string[] }[] };

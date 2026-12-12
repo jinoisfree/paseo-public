@@ -309,3 +309,50 @@ for (const provider of ["claude", "codex"]) {
     assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
   });
 }
+
+for (const provider of ["claude", "codex"]) {
+  test(provider + " can release a completed foreground check only after the last assigned child receipt", async t => {
+    const f = fixture(t, provider);
+    f.query.deliveryHash = createHash("sha256").update(f.dispatch).digest("hex");
+    f.query.branches[0].model = "unapproved-runtime";
+    f.query.branches[0].childId = provider === "claude" ? "acaccab" : child;
+    const original = [...f.parentRows];
+    const cmd = 'git diff --check && npm test && git add -- a.txt && git commit -m "Review child changes"';
+    const rows = (requested, executed = requested) => provider === "claude" ? [
+      { type: "assistant", sessionId: parent, cwd: f.query.cwd,
+        message: { content: [{ type: "tool_use", name: "Bash", id: "review", input: { command: requested } }] } },
+      { type: "user", sessionId: parent, message: { content: [result("review", "finished")] },
+        toolUseResult: { stdout: "finished", stderr: "", interrupted: false } },
+    ] : [
+      { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "review",
+        arguments: JSON.stringify({ cmd: requested }) } },
+      { type: "event_msg", payload: { type: "item_completed", thread_id: parent,
+        item: { type: "CommandExecution", cwd: f.query.cwd, command: ["/bin/zsh", "-lc", executed], status: "completed", exit_code: 0 } } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "review", output: "Process exited with code 0" } },
+    ];
+    const check = async (calls, before = false) => {
+      f.parentRows.splice(0, f.parentRows.length, ...original);
+      f.parentRows.splice(before ? f.parentRows.length - 1 : f.parentRows.length, 0, ...calls);
+      f.persist();
+      return delegatedWritersSettled(f.api, f.query);
+    };
+    assert.equal(await check(rows(cmd)), true);
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable", "returning a folder confers no model credit");
+    assert.equal(await check(rows(cmd), true), false, "command started before all children completed");
+    assert.equal(await check(rows(cmd).slice(0, -1)), false, "missing receipt");
+    for (const unsafe of ["npm test &", "npm test && sh -c run", 'git commit -m "$(date)"', "git diff; npm test"])
+      assert.equal(await check(rows(unsafe)), false);
+    if (provider === "codex") {
+      assert.equal(await check(rows(cmd, "npm test")), false, "mismatched actual argv");
+      const running = rows("npm test");
+      running[1].payload.item.status = "in_progress";
+      assert.equal(await check(running), false);
+    } else {
+      const background = rows("npm test");
+      background[1].toolUseResult.backgroundTaskId = "still-running";
+      assert.equal(await check(background), false);
+    }
+    f.query.branches[0].childId = "unrelated-child";
+    assert.equal(await check(rows(cmd)), false, "fixed branch child ID differs");
+  });
+}

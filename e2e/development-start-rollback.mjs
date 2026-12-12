@@ -215,7 +215,8 @@ test("T09 a failed pointer write leaves the previously committed assignment auth
   assert.equal((await readdir(path.join(f.dir, "development-start", f.id))).length, 1);
 });
 
-test("T09 an actual old writer cannot open an in-flight child assignment and can save again after verified completion", async t => {
+for (const scenario of ["low", "high", "verified partial"]) test(`T09 an actual old writer can resave only after a ${scenario} assignment settles`, async t => {
+  const riskLevel = scenario === "low" ? "low" : "high";
   const previous = await previousBuild(base);
   t.after(() => previous.dispose());
   const f = await fixture(t, { contract: 11, mode: "undecided", probe: createRepoProbe() });
@@ -244,7 +245,7 @@ test("T09 an actual old writer cannot open an in-flight child assignment and can
     }
     await send(id, text, messageId);
   };
-  await answerMain(f, "plan", "plan", { riskLevel: "low", branches: [branch] });
+  await answerMain(f, "plan", "plan", { riskLevel, branches: [branch] });
   assert.ok(dispatch, "first child dispatch did not run");
   const competing = { ...f.agents.get("A"), id: "old-competing-writer", workspaceId: "legacy-writer-space" };
   const refuseOldWriter = async () => {
@@ -307,16 +308,37 @@ test("T09 an actual old writer cannot open an in-flight child assignment and can
   const commit = (await git("rev-parse", "HEAD")).stdout.trim();
   await writeFile(path.join(f.dir, "final.log"), "A\n");
   await writeFile(path.join(f.dir, "verdict.md"), "self review");
-  await answerMain(f, "plan", "input", {
+  const verification = [{ command: "git show HEAD:A.txt", cwd: f.dir, commit, exitCode: 0,
+    logPath: path.join(f.dir, "final.log"), criterion: "A" }];
+  await answerMain(f, "plan", "input", riskLevel === "high" ? {
+    ...(scenario === "verified partial" ? { verification } : {}),
+    next: "고위험 변경은 독립 최종 검증을 기다립니다.",
+    verdict: { path: "verdict.md", judgement: "부분 완료", condition: "자체 점검" },
+  } : {
     next: "검증한 커밋의 푸시 승인을 기다립니다.",
     verdict: { path: "verdict.md", judgement: "완료", condition: "자체 점검" },
-    verification: [{ command: "git show HEAD:A.txt", cwd: f.dir, commit, exitCode: 0,
-      logPath: path.join(f.dir, "final.log"), criterion: "A" }],
+    verification,
     pushTargets: [{ repository: f.dir, branch: "main", remote: "origin", commit }],
   });
-  assert.ok((await f.live()).pushApprovalPending, (await f.live()).detail);
-  // A valid planner-side verification shell command after child receipt does not satisfy the failure-only observer.
+  assert.equal((await f.live()).pushApprovalPending, riskLevel === "low", (await f.live()).detail);
   f.port.delegatedWritersSettled = async () => false;
+  if (riskLevel === "high") {
+    const stopped = await f.live();
+    assert.equal(stopped.status, "needs_input");
+    if (scenario === "high") assert.equal(stopped.delegatedExecution.reviewIssue, undefined);
+    assert.equal(stopped.verdict.judgement, "부분 완료");
+    assert.deepEqual(stopped.pushTargets, []);
+    if (scenario === "high") {
+      await f.engine.tick();
+      assert.equal((await reads()).version, 2, "idle alone is insufficient for an unaccepted assignment");
+      f.port.delegatedWritersSettled = async query => query.deliveryId === dispatch && query.branches[0].childId === "actual-child-A";
+    }
+    const history = f.histories.get("A");
+    f.histories.set("A", { ...history, key: "unprocessed-later-turn" });
+    await f.engine.tick();
+    assert.equal((await reads()).version, 2);
+    f.histories.set("A", history);
+  }
   f.agents.get("A").activeTurn = true;
   await f.engine.tick();
   assert.equal((await reads()).version, 2);
@@ -329,7 +351,14 @@ test("T09 an actual old writer cannot open an in-flight child assignment and can
   await f.engine.save();
   await f.restart();
   assert.ok((await f.engine.db()).workflows.some(w => w.plan?.id === competing.id));
-  assert.equal((await f.live()).delegatedExecution.assignments[0].childId, "actual-child-A");
+  const restored = await f.live();
+  assert.equal(restored.delegatedExecution.assignments[0].childId, "actual-child-A");
+  if (riskLevel === "high") {
+    assert.equal(restored.verdict.judgement, "부분 완료");
+    assert.equal(restored.pushApprovalPending, false);
+    assert.deepEqual(restored.delegatedExecution.evidenceRefs, []);
+    assert.deepEqual(restored.pushTargets, []);
+  }
   assert.equal(f.sent.filter(item => item.messageId === dispatch).length, 1);
 });
 

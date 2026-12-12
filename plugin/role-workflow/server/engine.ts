@@ -23,7 +23,7 @@ import { verdictProblem, verdictView, VERDICT_REPAIR } from "./verdict";
 import { generalAnswers, configChoice, type GeneralQuestion } from "./general-agent";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
-import { rm } from "node:fs/promises";
+import { rm, stat } from "node:fs/promises";
 import { WorkspaceLifecycle, bindWorkspaceLifecycle } from "./workspace-lifecycle";
 import { z } from "zod";
 import type { followUpWaitCardSchema, pushApprovalCardSchema } from "../shared/timeline-cards";
@@ -4472,34 +4472,59 @@ export class WorkflowEngine {
       await this.save();
     });
   }
+  private async verifiedPartialReview(w: Workflow, text: string) {
+    if (w.delegatedExecution?.riskLevel !== "high" || !w.subagents || !w.lastResult) return false;
+    let decision: Decision;
+    try { decision = parseDecision(text); } catch { return false; }
+    if (decision.status !== "input" || decision.verdict?.judgement !== "부분 완료" ||
+        decision.verdict.condition !== "자체 점검" || !decision.verification?.length) return false;
+    const checks = await Promise.all(decision.verification.map(item => inspectVerification(this.probe, w.cwd, item)));
+    const cwd = await resolvedFolder(workFolder(w));
+    if (checks.some(item => item.state !== "matched" || item.commit !== checks[0].commit) ||
+        !(await Promise.all(checks.map(item => resolvedFolder(item.cwd)))).includes(cwd)) return false;
+    const report = await stat(path.resolve(w.cwd, decision.verdict.path)).catch(() => null);
+    if (!report?.isFile()) return false;
+    const problems = await this.checkDelegatedChildren(w, subagentRuns(w.subagents), true);
+    return !problems.length && w.delegatedExecution.implementationCommit === checks[0].commit;
+  }
   private async releaseSettledWriters(w: Workflow) {
     const execution = w.delegatedExecution;
-    if (!execution || !directsChildren(w) || !w.plan || !w.subagents?.plan || w.inbox) return;
+    if (!execution || !directsChildren(w) || !w.plan || !w.subagents?.plan || w.inbox || w.pending) return;
     const approved = !!execution.implementationCommit && !!execution.evidenceRefs.length && !execution.reviewIssue &&
       (w.pushApprovalPending || w.progress === "pushed" || w.status === "completed");
-    const stopped = execution.phase === "blocked" || w.status === "error" || w.status === "paused" ||
-      w.status === "needs_input" && !!execution.reviewIssue && !w.pending;
+    const finalWait = w.phase === "review" && execution.phase === "verifying" && w.status === "needs_input" &&
+      (execution.riskLevel === "high" || !!execution.reviewIssue);
+    const stopped = execution.phase === "blocked" || w.status === "error" || w.status === "paused" || finalWait;
     if (!approved && !stopped) return;
     const db = await this.db();
     const deliveryId = db.childWriteDeliveries?.[w.id];
     if (!deliveryId || !execution.assignments.length || !execution.assignments.every(a => a.deliveryId === deliveryId)) return;
-    if (approved) {
-      // Final review already matched the provider receipts, bytes, child IDs, commit, tests and push targets.
-      // The planner may run its checks and commit after child receipt; bind its idle state to that final turn.
+    let verified = approved;
+    if (approved || finalWait) {
+      // A final user wait can follow an independent-review requirement or exhausted corrections.
+      // Both outcomes require the observed planner to be idle on the same terminal turn.
+      if (!w.plan.lastTurnKey || !execution.assignments.every(a => a.childId) ||
+          (approved && !execution.evidenceRefs.includes(w.plan.lastTurnKey))) return;
+      if (!verified && execution.riskLevel === "high") {
+        const review = await this.port.history(w.plan.id).catch(() => null);
+        if (!review || review.failed !== null || review.key !== w.plan.lastTurnKey) return;
+        verified = await this.verifiedPartialReview(w, review.text);
+      }
       const parent = await this.port.inspect(w.plan.id).catch(() => null);
       if (!parent || parent.id !== w.plan.id || parent.status !== "idle" || parent.activeTurn !== false ||
-          parent.archived || parent.permission || w.pending || !execution.assignments.every(a => a.childId) ||
-          !execution.evidenceRefs.includes(w.plan.lastTurnKey)) return;
-      const history = await this.port.history(w.plan.id).catch(() => null);
-      if (!history || history.failed !== null || history.key !== w.plan.lastTurnKey) return;
-    } else {
-      // Failure and explicit pauses need their own positive observation. They confer no implementation verdict.
+          parent.archived || parent.permission) return;
+      const latest = await this.port.history(w.plan.id).catch(() => null);
+      if (!latest || latest.failed !== null || latest.key !== w.plan.lastTurnKey) return;
+    }
+    if (!verified) {
+      // Releasing an unaccepted assignment requires fresh provider termination receipts. It confers no verdict.
       const baseline = w.subagents.evidence?.baseline;
       const baseCommit = baseline && typeof baseline === "object" ? unknownData(baseline, "head") : null;
       if (typeof baseCommit !== "string" || !isFullOid(baseCommit) || !this.port.delegatedWritersSettled) return;
       const query = { agentId: w.plan.id, provider: this.executorProvider(w), cwd: workFolder(w), baseCommit, deliveryId,
-        deliveryHash: execution.deliveryHash ?? (w.pending?.id === deliveryId ? w.pending.deliveryHash : undefined),
-        branches: w.subagents.plan.branches.map(b => ({ id: b.id, ...w.subagents!.choices[b.id], files: b.files })) };
+        deliveryHash: execution.deliveryHash,
+        branches: w.subagents.plan.branches.map(b => ({ id: b.id, ...w.subagents!.choices[b.id], files: b.files,
+          childId: execution.assignments.find(a => a.branch === b.id)?.childId })) };
       if (!await this.port.delegatedWritersSettled(query).catch(() => false)) return;
     }
     execution.settledWriteDelivery = deliveryId;
@@ -6733,7 +6758,7 @@ export class WorkflowEngine {
       parallel = `\n\n병렬개발 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
     }
     const verification = directsChildren(w)
-      ? "\n현재 대화가 지휘한 구현입니다. 승인된 변경과 시험을 확인하고 판정 문서를 작성하세요. 아직 커밋 전이면 수락한 변경을 한 번 커밋하세요. 그 커밋을 검증 기록에 연결하고 condition은 자체 점검으로 기록하세요." +
+      ? "\n현재 대화가 지휘한 구현입니다. 승인된 변경과 시험을 확인하고 판정 문서를 작성하세요. 아직 커밋 전이면 수락한 변경을 한 번 커밋하세요. 셸 조회·시험·커밋은 가능한 경우 각각 독립된 포그라운드 호출로 실행하세요. 그 커밋을 verification에 실제 로그와 함께 연결하고 condition은 자체 점검으로 기록하세요." +
         (w.delegatedExecution?.riskLevel === "high" ? " 고위험은 독립 최종 검증 전까지 부분 완료로 기록하고 input으로 대기하세요." : "")
       : "";
     const guide = w.contract === 11 && !(directsChildren(w) && w.delegatedExecution?.riskLevel === "high")
