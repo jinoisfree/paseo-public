@@ -93,6 +93,8 @@ import { Archives } from "./archives";
 import { hasResultDeliveryMarker, resultDeliveryMarker, ResultDeliveryJournal, type ResultDelivery, type StagedResultDelivery } from "./result-delivery";
 import { coordinationAckSchema, coordinationAnswerSchema, coordinationSubmitSchema, type CoordinationSubmit, type Event as CoordinationEvent, type Item as CoordinationItem, type Key as CoordinationKey } from "../shared/executor-coordination";
 import { authorizeCoordinationEvent, completeCoordinationEffect, emptyCoordination, hasPendingCoordination, sameCoordinationKey, transitionCoordination, type CoordinationCaller } from "./executor-coordination";
+import { SELF_RESULT_NUDGE, parallelRun } from "./start-instructions";
+import { scopeWarnings } from "../shared/subagent-plan";
 
 // Older engines strip evidence when saving. The marker blocks HEAD comparison
 // in older engines and distinguishes the lost baseline from a legacy task.
@@ -407,6 +409,11 @@ function resultWaitStopped(check: { reason: string; attempts: number } | null | 
 /** Part of the sub-agent check's reason for a changed file that no branch and no shared file owns (shared/subagent-plan.ts). */
 const UNOWNED_FILE = "어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다";
 const UNOWNED_FILE_ADVICE = "그 변경이 승인된 것이면 계획 담당에게 그 파일을 sharedFiles에 넣은 새 계획을 요청하세요(새 계획이 승인되면 기준을 다시 잡습니다).";
+/** 병렬개발's scope warning (design-stage2 G-2): it is recorded and shown, never a reason to stop. */
+const SCOPE_WARNING = "범위 경고: ";
+const SCOPE_UNKNOWN = "범위 확인 불가: 시작 지시 때의 Git 기준과 비교하지 못했습니다.";
+const SELF_EARLY_RESULT = "병렬개발 시작 지시 전에 결과 보고가 왔습니다. 계획을 branches가 있는 plan 상태 블록으로 내면 시작 지시를 보냅니다. 대화에서 이어가세요.";
+const SELF_PUSH_WAIT = "병렬개발 결과의 푸시 대상 확인에서 승인하세요. 승인 전에는 완료로 처리하지 않습니다.";
 const DELIVERY_RECOVERY_REFUSAL = "전달 복구 확인 필요: 구현 결과 전달 기록을 복구하지 못해 이 작업을 진행하지 않습니다. 기록은 보존됩니다.";
 const RETIRED_REFUSAL = "지원이 끝난 예전 병렬개발 작업은 이어서 진행할 수 없습니다. 기록과 worktree는 보존됩니다.";
 /** The resume refusal of a development start whose checkpoint could not be restored (control refuses it as retired). */
@@ -423,7 +430,9 @@ function describeExecutionStart(w: Workflow) {
   const reserved = reservation !== null;
   const selection = w.selection?.stage === "ready" ? w.selection : reservation;
   const executorSelected = selection !== null;
-  const executor = selection?.provider && selection.model ? `${selection.provider}/${selection.model}` : "";
+  const subagent = selfBuilds(w) ? fixedBranchChoice(w) : null;
+  const executor = subagent && w.startChoice?.model ? `하위 에이전트 ${w.startChoice.model.provider}/${subagent.model}`
+    : selection?.provider && selection.model ? `${selection.provider}/${selection.model}` : "";
   const blocker = placement?.number ? { number: placement.number, title: placement.title } : null;
   const pending = w.pending?.role === "execute" ? w.pending : null;
   const stage =
@@ -431,6 +440,7 @@ function describeExecutionStart(w: Workflow) {
       : placement?.stage === "waiting" ? "waiting"
       : placement?.stage === "choice" ? "choosing"
       : directing(w) && w.status === "active" ? w.pending?.stage === "queued" ? "starting" : "running"
+      : selfBuilds(w) && w.phase === "execute" && w.status === "active" ? w.pending?.stage === "queued" && w.pending.instruction ? "starting" : "running"
       : w.execute?.workspaceId && (pending?.stage === "sent" || (w.phase === "execute" && w.status === "active" && !w.pending)) ? "running"
       : !w.execute?.workspaceId && pending?.stage === "queued" ? "starting"
       : reserved ? "reserved"
@@ -2334,8 +2344,10 @@ export class WorkflowEngine {
       await this.captureTargets(w, prose, decision, evidence, readOnlyReview, replies);
       const accepted = reported && !w.invalidTargets && w.pushTargets.length > 0;
       // A structured report waiting for the user is an approval request whatever its wording.
+      // 병렬개발 has no reviewer between its result and the user, so a result with targets asks for approval too.
       const requested = accepted && !!decision?.pushTargets?.length &&
-        (decision.status === "input" || decision.status === "complete") && this.approvalOpen(w);
+        (decision.status === "input" || decision.status === "complete" || selfBuilds(w) && decision.status === "result") &&
+        this.approvalOpen(w);
       const prior = w.progress === "plan" ? "plan" : "active";
       await this.capturePushEvidence(
         w, evidence ?? { report: text, changed: false, pushes: [] },
@@ -6180,7 +6192,9 @@ export class WorkflowEngine {
       return;
     }
     const finalDirectedReview = directsChildren(w) && pending.role === "plan" && pending.phase === "review";
-    if ((pending.role === "execute" || childAssignment || finalDirectedReview) && !(await this.clearToExecute(w, pending))) return;
+    // 병렬개발's start instruction: the planner itself writes from here; it waits only while another flow really writes.
+    const selfStart = selfBuilds(w) && pending.role === "plan" && pending.instruction;
+    if ((pending.role === "execute" || childAssignment || finalDirectedReview || selfStart) && !(await this.clearToExecute(w, pending))) return;
     if (standalone && await this.busyWriter(w)) return;
     if (quotaRetry?.failedTurnId && !reviewRetry) {
       const history = await this.port.history(member.id);
@@ -6218,7 +6232,7 @@ export class WorkflowEngine {
       }
       if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
     }
-    const parallelEvidence = pending.role === "execute" || childAssignment ? w.subagents?.evidence : undefined;
+    const parallelEvidence = pending.role === "execute" || childAssignment || selfStart ? w.subagents?.evidence : undefined;
     if (parallelEvidence && parallelEvidence.baseline === undefined) {
       const baseline = await this.probe?.captureSubagentBaseline?.(workFolder(w)).catch(() => null) ?? null;
       if (childAssignment) {
@@ -6264,8 +6278,8 @@ export class WorkflowEngine {
     const prompt = standalone ? (simpleStart ? pending.prompt : continuation) : (await this.context(w, member)) +
       (quotaRetry ? "\n사용 한도 복구: " + continuation : "") + "\n이번 지시:\n" + (childDispatch && pending.retry
         ? this.childRepair(w, ["이전 지시의 실행 결과를 확인하고 보고하세요."]) : pending.prompt) +
-      ((pending.role === "execute" || childAssignment) && w.subagents?.plan && (w.contract < 11 || initialDispatch)
-        ? "\n\n" + subagentAssignment(w.subagents.plan, w.subagents.choices, this.executorProvider(w)) +
+      ((pending.role === "execute" || childAssignment) && w.subagents?.plan && (!contract11(w) || initialDispatch)
+        ? "\n\n" + subagentAssignment(w.subagents.plan, w.subagents.choices, this.executorProvider(w), w.contract === 12 ? "advisory" : "strict") +
           (w.contract === 11 ? "\n" + childTools + " 부모는 자식 실행 중에는 제공자의 자식 완료 영수증을 기다리세요. 셸 조회, 파일 편집, 시험과 커밋은 모든 자식의 완료 영수증을 받은 뒤에 실행하세요. 갈래마다 자식을 한 번만 만들고 결과를 수신한 뒤 result로 보고하세요. " +
             CHILD_FOLLOW_UP + " " + childLines + "\n" +
             w.delegatedExecution?.assignments.map(a => `paseo-assignment ${a.deliveryId} ${a.branch}`).join("\n") +
@@ -6323,8 +6337,11 @@ export class WorkflowEngine {
     }
     this.touch(
       w,
-      simpleStart ? "현재 대화에서 단순 개발을 시작했습니다." : standalone ? "같은 대화에서 사용 한도로 중단된 작업을 이어가고 있습니다." :
+      simpleStart ? (w.contract === 12 ? "현재 대화에서 단독개발을 시작했습니다." : "현재 대화에서 단순 개발을 시작했습니다.") :
+        standalone ? "같은 대화에서 사용 한도로 중단된 작업을 이어가고 있습니다." :
         childAssignment ? "현재 계획 대화가 하위 에이전트의 구현을 지휘하고 있습니다." :
+        selfStart ? "현재 대화가 하위 에이전트로 병렬개발 구현을 시작했습니다." :
+        selfBuilds(w) && answering ? "현재 대화가 병렬개발 구현·통합·점검을 이어가고 있습니다." :
         pending.role === "reviewer" ? `${w.planReview.error ? w.planReview.error + "\n" : ""}계획 검증 중 (${w.planReview.round}/${w.planReview.maxRounds})` : answering ? "계획 담당이 답변을 처리하고 있습니다." :
         pending.phase === "review" && directsChildren(w) ? reviewDetail(pending.prompt) : descriptions[pending.phase],
     );
@@ -6494,7 +6511,10 @@ export class WorkflowEngine {
       const waiting = pending?.stage === "queued" && w.delegatedExecution.assignments.some(a => a.deliveryId === pending.id);
       return waiting || w.delegatedExecution.settledWriteDelivery === w.delegatedExecution.assignments[0].deliveryId ? null : w.plan;
     }
-    const member = automates(w) ? w.execute : w.plan;
+    // 병렬개발: the planner writes once its start instruction left; planning and an unsent start hold no folder.
+    const unsentStart = selfBuilds(w) && w.pending?.stage === "queued" && w.pending.role === "plan" && w.pending.instruction;
+    if (selfBuilds(w) && (!w.lastInstruction || unsentStart)) return null;
+    const member = automates(w) && !selfBuilds(w) ? w.execute : w.plan;
     return member?.config.modeId === "plan" || member?.config.modeId === "read-only"
       ? null
       : member;
@@ -6503,7 +6523,7 @@ export class WorkflowEngine {
     const folders =
       w.isolation === "worktree" && w.worktree && this.writer(w) === w.execute
         ? [w.worktree.path]
-        : directsChildren(w) || isStartCheckpointGuard(w)
+        : directsChildren(w) || isStartCheckpointGuard(w) || selfBuilds(w)
           ? [...new Set([w.cwd, ...w.repositories])]
           : w.repositories.length ? w.repositories : [w.cwd];
     return Promise.all(
@@ -6663,7 +6683,8 @@ export class WorkflowEngine {
     if (d.planReview) return "assignmentError: planReview는 계획 검증 담당만 사용할 수 있습니다.";
     if (
       (d.status === "plan" && role !== "plan") ||
-      (d.status === "result" && role !== "execute" && !(role === "plan" && directing(w))) ||
+      // 병렬개발's planner implements itself: its result is read at any stage (selfAct), never refused here.
+      (d.status === "result" && role !== "execute" && !(role === "plan" && (directing(w) || selfBuilds(w)))) ||
       (role === "plan" && directing(w) && (d.status === "plan" || d.status === "complete")) ||
       (d.status === "complete" && role === "execute" && (w.plan || w.parentId))
     )
@@ -7292,6 +7313,7 @@ export class WorkflowEngine {
     // A later plan from the planner is judged by the follow-up review before any flow can deliver it.
     if (role === "plan" && d.status === "plan" && await this.planReviewGate.holdFollowUp(w, inbox, d)) return;
     if (await this.planReviewGate.receive(w, role, d)) return;
+    if (selfBuilds(w) && role === "plan" && await this.selfAct(w, d, inbox)) return;
     if (childResult && w.delegatedExecution?.phase === "executing")
       w.delegatedExecution.phase = "verifying";
     if (role === "plan" && d.status === "plan" && w.planConflict &&
@@ -7344,6 +7366,59 @@ export class WorkflowEngine {
     else if (d.status === "plan") await this.plan(w, d, report, inbox, !!held?.instruction);
     else if (w.plan) await this.reviewConflict(w);
     else w.status = "completed";
+  }
+  /**
+   * 병렬개발 (contract 12): the planner's own report after its start instruction. No child record, review round trip or
+   * stage refusal: the scope is compared with the start's Git baseline as a warning, and the report either waits for the
+   * user's push approval or goes back to the same conversation. False leaves the ordinary `act` path (plan, input,
+   * continue, note and a complete without a pending approval).
+   */
+  private async selfAct(w: Workflow, d: Decision, inbox: Inbox): Promise<boolean> {
+    if (!w.lastInstruction) {
+      if (d.status !== "result") return false;
+      // Before any start nobody asked for an implementation; the conversation's next turn continues the flow.
+      w.status = "needs_input";
+      w.asker = "plan";
+      this.touch(w, SELF_EARLY_RESULT);
+      return true;
+    }
+    if (d.status === "input" || d.status === "complete" || d.status === "result" || d.pushTargets?.length)
+      await this.recordScopeWarning(w);
+    const awaiting = w.pushApprovalPending && w.progress !== "pushed";
+    if (awaiting && (d.status === "complete" || d.status === "result")) {
+      // captureArtifacts opened the approval for the reported targets: a complete or result waits there (U3).
+      w.status = "needs_input";
+      w.asker = "plan";
+      this.touch(w, SELF_PUSH_WAIT + (w.scopeWarning ? `\n${w.scopeWarning}` : ""));
+      return true;
+    }
+    if (d.status === "result") {
+      this.queue(w, "plan", SELF_RESULT_NUDGE, "execute");
+      return true;
+    }
+    return false;
+  }
+  /** 병렬개발's start instruction head: the one sub-agent model the user picked, for the planner's own product. */
+  private selfRun(w: Workflow, plan: SubagentPlan, choices?: Record<string, SubagentChoice>) {
+    const first = plan.branches[0] ? choices?.[plan.branches[0].id] : undefined;
+    const choice = fixedBranchChoice(w) ?? first ?? { model: "", thinking: "" };
+    const provider = w.startChoice?.model?.provider ?? w.plan?.config.provider.split("/")[0];
+    return parallelRun(plan, choice, provider === "codex" ? "codex" : "claude");
+  }
+  /** Changed files since the start instruction that no branch or shared file owns; the stored warning never blocks. */
+  private async recordScopeWarning(w: Workflow) {
+    const state = w.subagents;
+    const plan = state?.plan;
+    const baseline = state?.evidence?.baseline as { root?: unknown } | null | undefined;
+    const changed = plan && baseline
+      ? await this.probe?.compareSubagentBaseline?.(workFolder(w), baseline).catch(() => null) ?? null
+      : null;
+    const root = typeof baseline?.root === "string" ? baseline.root : workFolder(w);
+    const warnings = plan && changed ? scopeWarnings(plan, changed, this.subagentDocumentPaths(w, root)) : [];
+    const warning = !plan || changed === null ? SCOPE_UNKNOWN : warnings.length ? SCOPE_WARNING + warnings.join(" ") : "";
+    if (warning) w.scopeWarning = warning;
+    else delete w.scopeWarning;
+    if (state) state.issue = warning;
   }
   /** Queues the planner's review, carrying any plan held back while the result was pending. */
   private async reviewConflict(w: Workflow) {
@@ -7405,7 +7480,10 @@ export class WorkflowEngine {
         this.touch(w, `완료 판정 정보를 한 번 다시 요청합니다: ${problem}`);
         return;
       }
-      if (problem) {
+      if (problem && selfBuilds(w)) {
+        // 병렬개발 is its own check and the push approval is the gate: the problem stays as a warning (R2, U8).
+        this.touch(w, `판정 경고(자체 점검): ${problem}`);
+      } else if (problem) {
         this.touch(w, problem === "판정 없음" ? problem : `판정 불일치: ${problem}`);
         if (w.contract >= 3) {
           w.status = "needs_input";
@@ -7497,7 +7575,8 @@ export class WorkflowEngine {
       w.heldApproval = { id: ++w.holdSeq, inboxKey: inbox.key, decisionHash: decisionHash(d), summary: d.summary, handoff: d.handoff, at: new Date().toISOString() };
     }
     if (await this.planReviewGate.hold(w, inbox, d)) return;
-    if (capabilities(w).executorSelection && !(await this.executorChoice.selectionReady(w))) {
+    // 병렬개발 has no executor to pick again: after its first start the stored choice stands without another catalog read.
+    if (capabilities(w).executorSelection && !(selfBuilds(w) && w.lastInstruction) && !(await this.executorChoice.selectionReady(w))) {
       if (capabilities(w).screenSelection) {
         // Like the cycle limit, keep the plan unread so the screen choice dispatches it once.
         if (w.processed.at(-1) === inbox.key) w.processed.pop();
@@ -7569,7 +7648,7 @@ export class WorkflowEngine {
       }
       // Reset the cleanup budget, but snapshot retention outlives targets/receipts and cycles.
       if (!w.worktreeCleanup?.preserveSnapshot) w.worktreeCleanup = null;
-      if (!w.execute && !directsChildren(w)) {
+      if (!w.execute && !directsChildren(w) && !selfBuilds(w)) {
         const defaults = executorDefaults(settings, this.executorChoice.executorProvider(w));
         const selected = this.executorChoice.selectedExecutor(w);
         const model = selected
@@ -7617,9 +7696,13 @@ export class WorkflowEngine {
         w.planReview.stage = "done"; w.reviewPlan = null;
       }
       w.resumeNote = "";
+      const self = selfBuilds(w) && w.subagents?.plan ? this.selfRun(w, w.subagents.plan, subagentChoices) : "";
+      // A new start is compared with its own baseline; the previous run's warning no longer applies.
+      if (selfBuilds(w)) delete w.scopeWarning;
       const instruction = (directsChildren(w)
-        ? "이 계획 대화가 지금부터 배정된 자식의 구현을 지휘합니다. 자식이 담당 파일을 수정하게 하고 부모는 제품 파일을 직접 쓰지 마세요. 자식 완료 후 전체 diff와 시험을 확인하고 result로 보고하세요. 호스트가 결과를 대조하면 최종 검증 지시가 도착합니다.\n" : "") + d.next;
-      this.queue(w, directsChildren(w) ? "plan" : "execute", note ? `${instruction}\n\n${note}` : instruction, "execute", true);
+        ? "이 계획 대화가 지금부터 배정된 자식의 구현을 지휘합니다. 자식이 담당 파일을 수정하게 하고 부모는 제품 파일을 직접 쓰지 마세요. 자식 완료 후 전체 diff와 시험을 확인하고 result로 보고하세요. 호스트가 결과를 대조하면 최종 검증 지시가 도착합니다.\n"
+        : self ? self + "\n" : "") + d.next;
+      this.queue(w, directsChildren(w) || selfBuilds(w) ? "plan" : "execute", note ? `${instruction}\n\n${note}` : instruction, "execute", true);
       if (w.delegatedExecution) {
         w.delegatedExecution = {
           phase: "executing", generation: w.cycles,
