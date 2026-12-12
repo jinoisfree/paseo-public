@@ -19,6 +19,16 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
   const rows = () => existsSync(modelLog) ? readFileSync(modelLog, "utf8").trim().split("\n").filter(Boolean).map(JSON.parse) : [];
   const stateFile = join(home, "role-workflow", "state.json");
   const main = () => JSON.parse(readFileSync(stateFile, "utf8")).workflows;
+  function storedWorkflow(id, { requireProtection = false } = {}) {
+    const row = main().find(w => w.id === id);
+    if (!requireProtection && !row?.detail?.includes("[result-delivery:")) return row;
+    const marker = row?.detail?.match(/\[result-delivery:v1:([1-9][0-9]*):([0-9a-f]{64})\]$/);
+    assert(marker, `missing result delivery marker for ${id}`);
+    assert(row.status === "needs_input" && row.pending == null && row.execute == null, `unsafe result delivery row for ${id}`);
+    const bytes = readFileSync(join(home, "role-workflow", "result-delivery", id, `${marker[1]}.json`));
+    assert(createHash("sha256").update(bytes).digest("hex") === marker[2], `result delivery hash mismatch for ${id}`);
+    return JSON.parse(bytes).workflow;
+  }
   const doc = join(work, "docs", "follow-up-b.md");
   await mkdir(join(work, "docs"), { recursive: true });
   writeFileSync(doc, "후속 계획 지정 문서 본문");
@@ -82,9 +92,15 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
       await waitFor("executor dispatched (view)", async () => (await rpc("workflow.status", {})).workflows.find(w => w.id === id)?.executeAgentId, 60000);
       return { flow, planner, from };
     }
-    flow = await waitFor("placement or dispatch", async () => main().find(w => w.id === flow.id && (w.placement?.stage === "choice" || w.execute?.workspaceId)), 60000);
+    flow = await waitFor("placement or dispatch", () => {
+      const w = storedWorkflow(flow.id);
+      return (w?.placement?.stage === "choice" || w?.execute?.workspaceId) && w;
+    }, 60000);
     if (flow.placement) await rpc("workflow.select-placement", { id: flow.id, placement: "worktree" });
-    flow = await waitFor("executor dispatched", async () => main().find(w => w.id === flow.id && w.execute?.workspaceId), 60000);
+    flow = await waitFor("executor dispatched", () => {
+      const w = storedWorkflow(flow.id);
+      return w?.execute?.workspaceId && w;
+    }, 60000);
     return { flow, planner, from };
   }
   const requests = (from, role, text) => rows().slice(from).filter(row => row.role === role && row.request && (!text || row.request.includes(text)));
@@ -600,16 +616,22 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
         execute: [block({ status: "result", summary: "구현 완료" }), block({ status: "result", summary: "B 완료" }), block({ status: "result", summary: "N 완료" })] });
       await waitFor("executor holds the delivered plan", async () => sentToExecutor(ctx.from, "B 지시").length === 1, 120000);
       const delivered = await waitFor("delivered generation", async () => (await view(ctx.flow.id))?.stage === "delivered" && (await view(ctx.flow.id)));
-      const record = () => main().find(w => w.id === ctx.flow.id);
+      const record = () => {
+        const w = storedWorkflow(ctx.flow.id, { requireProtection: true });
+        assert(w.pending?.role === "execute" && w.pending.stage === "sent", `the executor is not running: ${JSON.stringify(w.pending)}`);
+        return w;
+      };
       const authority = join(home, "role-workflow", "follow-up", `${ctx.flow.id}.json`);
-      const before = { status: record().status, pending: record().pending && { id: record().pending.id, role: record().pending.role, stage: record().pending.stage },
+      const initial = record();
+      const before = { status: initial.status, pending: initial.pending,
         executor: sentToExecutor(ctx.from).length, reviewer: sentToReviewer(ctx.from).length, planner: requests(ctx.from, "plan").length,
         bytes: sha(authority), generation: delivered.generation, rows: rows().length };
-      assert(before.pending?.role === "execute" && before.pending.stage === "sent", `the executor is not running: ${JSON.stringify(before.pending)}`);
       await installed(previousPlugin);
       await new Promise(done => setTimeout(done, 9000));
       assert(rows().length === before.rows, "the previous build caused model traffic");
       assert(sha(authority) === before.bytes, "the authority file changed under the previous build");
+      const old = record();
+      assert(old.status === before.status && old.pending.id === before.pending.id, "the previous build changed the protected workflow");
       await installed(pluginDir);
       const back = await view(ctx.flow.id);
       assert(back?.stage === "delivered" && back.generation === before.generation, `the closed generation did not come back: ${JSON.stringify(back)}`);
@@ -624,6 +646,11 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
         return next?.generation === before.generation + 1 && next.stage === "delivered";
       }, 180000);
       await waitFor("executor receives N", async () => sentToExecutor(ctx.from, "N 지시").length === 1, 60000);
+      // The next case replaces the fake model script after the planner has answered the N result.
+      await waitFor("planner finishes reviewing N", () => {
+        const w = main().find(row => row.id === ctx.flow.id);
+        return w?.status === "needs_input" && w.asker === "plan" && w.detail === "끝";
+      }, 60000);
       assert(sentToExecutor(ctx.from, "B 지시").length === 1, "the first delivery was repeated");
       assert(sentToReviewer(ctx.from).length === before.reviewer + 1, "the second generation did not go through the reviewer once");
       evidence.delivered = { generation: [before.generation, before.generation + 1], receipts: { executor: sentToExecutor(ctx.from).length, reviewer: sentToReviewer(ctx.from).length } };
@@ -693,13 +720,19 @@ export async function followUpReview({ root, home, work, control, modelLog, plug
           ctx = await begin("official", { on: "review", file: gate }, { ...standard,
             plan: [standard.plan[0], standard.plan[1], submission("B 지시", "within", [d]), submission("C 지시", "within", [d]), block({ status: "note" }), block({ status: "input", next: "끝" })] });
           await waitFor("review request in flight", async () => sentToReviewer(ctx.from, "B 지시").length === 1, 180000);
-          const found = await waitFor("authority file", async () => existsSync(authority(ctx.flow.id)) && authority(ctx.flow.id));
-          return { bytes: sha(found), rows: rows().length, id: ctx.flow.id };
+          // A model receipt can precede the candidate's save that counts the sent review round.
+          const bytes = await waitFor("sent review round persisted before rollback", () => {
+            const contents = readFileSync(authority(ctx.flow.id));
+            const review = JSON.parse(contents).runtime?.followUp;
+            return review?.stage === "reviewing" && review.round === 1 && review.pending?.stage === "sent" &&
+              review.pending.counted && createHash("sha256").update(contents).digest("hex");
+          });
+          return { bytes, rows: rows().length, id: ctx.flow.id };
         },
         whileRolledBack: async ({ held }) => {
           await new Promise(done => setTimeout(done, 9000));
           assert(rows().length === held.rows, "the previous build caused model traffic");
-          assert(sha(authority(held.id)) === held.bytes, "the authority file changed under the previous build");
+          assert(sha(authority(held.id)) === held.bytes, "official-general: the authority file changed under the previous build");
           // The previous build's own record: a wait that dispatches nothing, with no trace of the generation.
           const seen = main().find(w => w.id === held.id);
           assert(seen?.status === "needs_input" && !seen.pending && !seen.followUp && /\[후속검토:1\]/.test(seen.detail), `the previous build did not leave a safe wait: ${JSON.stringify(seen && { s: seen.status, p: seen.pending, d: seen.detail })}`);
