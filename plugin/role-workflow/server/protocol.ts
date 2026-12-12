@@ -39,7 +39,7 @@ ${INPUT_GUIDE}
 /** Removes every block this plugin owns except the role block, which roles.ts replaces. */
 export function stripManagedBlocks(existing: string): string {
   return existing
-    .replace(/\n?<paseo-work-mode-v[456]>[^]*?<\/paseo-work-mode-v[456]>/g, "")
+    .replace(/\n?<paseo-work-mode-v[4-7]>[^]*?<\/paseo-work-mode-v[4-7]>/g, "")
     .replace(/\n?<paseo-executor-selection-v[45]>[^]*?<\/paseo-executor-selection-v[45]>/g, "")
     .replace(/\n?<paseo-general-agent-v1>[^]*?<\/paseo-general-agent-v1>/g, "")
     .replace(/\n?<paseo-agent-rules-v1>[^]*?<\/paseo-agent-rules-v1>/g, "")
@@ -52,21 +52,60 @@ export function stripManagedBlocks(existing: string): string {
     .replace(/\n*<paseo-automation-v1>[^]*?<\/paseo-automation-v1>\n*/g, "\n\n")
     .trim();
 }
+const AGENT_BAN = "너는 다른 에이전트를 직접 실행하거나 메시지를 보내지 않는다.";
+/** Contracts 9 and later: the follow-up review and coordination paragraphs. */
+const FOLLOW_UP_REVIEW_GUIDE = "구현 전달 뒤 수정 계획을 독립 검토받으려면 plan 블록에 followUpReview({documents:[검토할 문서 경로], scope:\"within\"|\"outside\"})를 넣는다. scope는 그 계획이 사용자가 이미 승인한 구현 담당·저장소·Git 기준·갈래 안이면 within이다. 호스트가 계획과 문서를 고정 사본으로 저장해 같은 reviewer에게 보내며, 통과 전에는 구현 담당에게 전달하지 않는다. 검증 결과가 오면 plan-review.md에 지적별 처분을 기록하고 BLOCKED면 보완본을 followUpReview와 함께 plan으로, APPROVED면 note로 통과를 기록한다. 검증 요청 없는 승인 범위 안 보완 plan은 기존처럼 바로 전달된다.";
+const COORDINATION_GUIDE = "실행 중 승인 범위 안 보완이나 기존 결과 보고 요청은 계획 담당이 coordination_submit에 등록한다. 구현 담당은 사용자 결정이 필요한 질문을 같은 도구에 등록하고 독립 작업을 계속한다. 선택지는 각각 고유 ID, 라벨, 영향을 담는다. 갈래 종료·시험 완료·최종 결과 직전에 coordination_checkpoint를 호출한다. 도착한 항목의 itemId와 deliveryId로 coordination_ack를 호출해 수신을 기록하고, 실제 반영 뒤 applied=true를 기록한다. 호스트가 카드를 표시하고 사용자 답변을 같은 항목에 연결한다. 도구가 보이지 않으면 해당 작업 턴 끝의 상태 블록에 coordination({kind:\"register\",submit:{itemId,targets,payload}}), coordination({kind:\"checkpoint\"}), 또는 coordination({kind:\"ack\",ack:{itemId,deliveryId,applied}})를 사용한다. 사용자 답변과 권한 변경에는 기존 공식 승인 경로를 사용한다.";
+/** Contracts 10 and later replace INPUT_GUIDE with this. */
+const QUESTION_FIRST_INPUT_GUIDE = "- 사용자 정보·승인 필요, 요청이 불명확하거나 자동 진행 중단 요청으로 사용자의 답이 있어야만 진행할 수 있으면 계획 담당·단일 대화는 먼저 질문 도구로 묻고, 답을 받으면 같은 턴에서 계속한다. 질문 도구를 쓸 수 없거나 답 없이 끝났을 때만 input으로 멈추고 next에는 필요한 질문을 쓴다. 푸시 승인 대기는 종전대로 input으로 기다린다.";
+
+/** Contract 12 opens the automation block of the first conversation with this: 단독개발 does not follow it. */
+export const SOLO_EXCLUDED =
+  "[단독개발 제외] 이 블록은 병렬개발·교차개발에서만 적용한다. 단독개발에서는 따르지 않는다.";
+/** What contract 12 tells every sub-agent to obey, and how a plan is split (no branch count limit). */
+export const WRITE_EDIT_RULE = "담당 파일은 Write/Edit로만 수정한다. 셸로 파일을 고치지 않는다";
+export const BRANCH_GUIDE =
+  "갈래 수에 한도가 없다. 속도와 안전을 고려해 최대한 많이 나누되 담당 파일이 겹치지 않게 하고, 갈래 사이에 맞춰야 할 것은 계획에 먼저 고정하고, 나눈 탓에 통합·검토가 늘면 묶는다";
+
+/**
+ * Contract 12 (단독개발·병렬개발·교차개발): written per method, so no sentence addresses a counterpart that the
+ * method does not have. 병렬개발 is one conversation, so its next is its own next action; only 교차개발 hands over.
+ */
+function automation12(gated: boolean): string {
+  const instructions = AUTOMATION_INSTRUCTIONS
+    .replace(LEGACY_FIRST_PLAN_GUIDE, "첫 plan은 호스트가 보관했다가 시작 화면의 선택에 따라(계획 검증을 켰으면 검증을 통과한 뒤) 시작 지시로 이어진다.")
+    .replace(AGENT_BAN, "너는 호스트가 관리하는 다른 담당 대화(계획·구현·검증 담당)를 직접 실행하거나 그 대화에 메시지를 보내지 않는다. 병렬개발의 이 대화와 교차개발 · 병렬모델구현의 구현 담당이 갈래마다 만드는 하위 에이전트는 이 금지에 해당하지 않으며 그 대화의 의무다.")
+    .replace('"next":"다음 담당자가 그대로 실행할 구체적인 지시"', '"next":"다음 행동(교차개발은 상대 담당이 그대로 실행할 지시, 병렬개발은 이 대화 자신의 다음 행동)"')
+    .replace("계획 담당이 구현을 대신하려고 continue를 쓰지 않는다.", "교차개발의 계획 담당은 구현을 대신하려고 continue를 쓰지 않는다. 병렬개발에서는 continue의 next에 이 대화 자신의 다음 행동을 쓴다.")
+    .replace(INPUT_GUIDE, QUESTION_FIRST_INPUT_GUIDE)
+    .replace("</paseo-automation-v1>", [
+      FOLLOW_UP_REVIEW_GUIDE,
+      // Coordination items travel between two conversations; 병렬개발 asks through the question tool instead.
+      `교차개발에서 ${COORDINATION_GUIDE}`,
+      "계약12 진행 방식별 상태 블록:",
+      `- 병렬개발: 이 대화 하나가 계획 담당이자 구현·통합 담당이다. 계획을 확정하면 plan에 branches([{id,title,files,dependsOn,difficulty}])와 필요하면 sharedFiles(이 대화만 고칠 공유 파일)를 넣는다. ${BRANCH_GUIDE}(10-planning STEP 6). ID는 대문자로 시작하는 대문자·숫자 1~${MAX_BRANCH_ID_LENGTH}자, files는 저장소 기준 상대 경로(파일 또는 디렉터리)이며 갈래끼리 겹치지 않고 dependsOn(선행 갈래)은 최대 하나다. 모델 이름은 적지 않는다(사용자가 시작 화면에서 하나를 골랐다). 호스트의 시작 지시를 받으면 같은 턴에서 하위 에이전트 구현·통합·전체 점검·커밋을 마친다. 각 하위 에이전트 지시에 '${WRITE_EDIT_RULE}'를 넣는다. 푸시 승인은 status input에 pushTargets와 verdict(condition: 자체 점검)를 넣어 요청한다. subagentRuns와 result는 쓰지 않아도 된다. 상태 블록 next는 이 대화 자신의 다음 행동이다. 사용자 답 없이 이어갈 일이 남으면 continue의 next에 자기 다음 행동을 쓰고, 계획을 바꿔야 하면 새 plan을 낸다.`,
+      `- 교차개발 · 병렬모델구현: 계획 담당은 plan에 위 형식의 branches를 넣는다(갈래 수 한도 없음, 나누는 기준은 위와 같다). 구현 담당은 갈래마다 자기와 같은 모델·추론의 하위 에이전트를 만들고 각 지시에 '${WRITE_EDIT_RULE}'를 넣으며, result에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. 호스트는 실제 변경 파일과의 대조 결과를 계획 담당 검토에 경고로만 싣고 되돌려 보내지 않는다.`,
+      "- 교차개발 · 단일모델구현: 구현 담당이 직접 구현하고 result로 보고한다.",
+      "</paseo-automation-v1>",
+    ].join("\n"));
+  return gated ? instructions.replace(AUTOMATION_OPEN, `${AUTOMATION_OPEN}\n${SOLO_EXCLUDED}`) : instructions;
+}
+
 export function automationBlock(gated = false, contract = 0): string {
+  if (contract === 12) return automation12(gated);
   let instructions = contract >= 7
     ? AUTOMATION_INSTRUCTIONS.replace(LEGACY_FIRST_PLAN_GUIDE, "첫 plan은 호스트가 보관했다가 사용자의 화면 승인이나 미리 한 예약에 따라 전달한다.")
     : AUTOMATION_INSTRUCTIONS;
   // Contracts with parallel development name exactly what the ban covers: branch sub-agents are the executor's duty.
-  if (contract >= 8) instructions = instructions.replace("너는 다른 에이전트를 직접 실행하거나 메시지를 보내지 않는다.", "너는 호스트가 관리하는 다른 담당 대화(계획·구현·검증 담당)를 직접 실행하거나 그 대화에 메시지를 보내지 않는다. 병렬개발에서 구현 담당이 실행 지시의 배정대로 만드는 갈래용 하위 에이전트는 이 금지에 해당하지 않으며 구현 담당의 의무다.");
+  if (contract >= 8) instructions = instructions.replace(AGENT_BAN, "너는 호스트가 관리하는 다른 담당 대화(계획·구현·검증 담당)를 직접 실행하거나 그 대화에 메시지를 보내지 않는다. 병렬개발에서 구현 담당이 실행 지시의 배정대로 만드는 갈래용 하위 에이전트는 이 금지에 해당하지 않으며 구현 담당의 의무다.");
   if (contract >= 8) instructions = instructions.replace("</paseo-automation-v1>",
     `병렬개발(진행 방식이 병렬개발인 작업)에서 계획 담당은 구현 전 plan 상태 블록마다 branches([{id,title,files,dependsOn,difficulty}])를 넣는다. 병렬개발의 목적은 겹치지 않는 부분을 하위 에이전트가 동시에 개발해 전체 걸리는 시간을 줄이는 것이다. 계획 담당은 이 목적에 맞게 최대한 동시에 진행할 수 있도록 나누되, 나눈 탓에 겹치는 수정·통합·검토가 늘어 오히려 오래 걸리면 목적에 어긋나므로 나누지 않는다. 동시에 시작할 갈래를 최대로 하고 dependsOn은 앞 갈래 결과물을 실제로 쓸 때만 두며, 공통 기반은 작은 선행 갈래나 sharedFiles로 먼저 확정하고, 함께 바꿔야 하는 얽힌 작업은 한 갈래로 묶는다(10-planning STEP 6). 갈래는 ${MIN_BRANCHES}~${MAX_BRANCHES}개, ID는 대문자로 시작하는 대문자·숫자 1~${MAX_BRANCH_ID_LENGTH}자, files는 저장소 기준 상대 경로(파일 또는 디렉터리)이며 갈래끼리 겹치지 않고 dependsOn(선행 갈래)은 최대 하나다. 구현 담당만 고칠 공유 파일은 sharedFiles에 적는다. 모델 이름은 적지 않는다(사용자가 화면에서 갈래별로 고른다). 구현 담당은 전달받은 배정대로 갈래마다 하위 에이전트를 만들어 지정 모델·추론을 그대로 쓰고, result 상태 블록에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. files는 계획 시작과 비교한 갈래별 최종 변경 경로다. 중간에 원복한 파일은 인계 설명에 적는다. 호스트는 실제 변경 파일과 대조해 맞지 않으면 계획 담당에게 넘기지 않고 구현 담당에게 되돌린다.\n</paseo-automation-v1>`);
   if (contract >= 9) instructions = instructions.replace("</paseo-automation-v1>",
-    "구현 전달 뒤 수정 계획을 독립 검토받으려면 plan 블록에 followUpReview({documents:[검토할 문서 경로], scope:\"within\"|\"outside\"})를 넣는다. scope는 그 계획이 사용자가 이미 승인한 구현 담당·저장소·Git 기준·갈래 안이면 within이다. 호스트가 계획과 문서를 고정 사본으로 저장해 같은 reviewer에게 보내며, 통과 전에는 구현 담당에게 전달하지 않는다. 검증 결과가 오면 plan-review.md에 지적별 처분을 기록하고 BLOCKED면 보완본을 followUpReview와 함께 plan으로, APPROVED면 note로 통과를 기록한다. 검증 요청 없는 승인 범위 안 보완 plan은 기존처럼 바로 전달된다.\n</paseo-automation-v1>");
+    `${FOLLOW_UP_REVIEW_GUIDE}\n</paseo-automation-v1>`);
   if (contract >= 9) instructions = instructions.replace("</paseo-automation-v1>",
-    "실행 중 승인 범위 안 보완이나 기존 결과 보고 요청은 계획 담당이 coordination_submit에 등록한다. 구현 담당은 사용자 결정이 필요한 질문을 같은 도구에 등록하고 독립 작업을 계속한다. 선택지는 각각 고유 ID, 라벨, 영향을 담는다. 갈래 종료·시험 완료·최종 결과 직전에 coordination_checkpoint를 호출한다. 도착한 항목의 itemId와 deliveryId로 coordination_ack를 호출해 수신을 기록하고, 실제 반영 뒤 applied=true를 기록한다. 호스트가 카드를 표시하고 사용자 답변을 같은 항목에 연결한다. 도구가 보이지 않으면 해당 작업 턴 끝의 상태 블록에 coordination({kind:\"register\",submit:{itemId,targets,payload}}), coordination({kind:\"checkpoint\"}), 또는 coordination({kind:\"ack\",ack:{itemId,deliveryId,applied}})를 사용한다. 사용자 답변과 권한 변경에는 기존 공식 승인 경로를 사용한다.\n</paseo-automation-v1>");
+    `${COORDINATION_GUIDE}\n</paseo-automation-v1>`);
   // Contract 10: the planner or single conversation asks through the question tool first (rules 00-common 10); input is the fallback.
-  if (contract >= 10) instructions = instructions.replace(INPUT_GUIDE,
-    "- 사용자 정보·승인 필요, 요청이 불명확하거나 자동 진행 중단 요청으로 사용자의 답이 있어야만 진행할 수 있으면 계획 담당·단일 대화는 먼저 질문 도구로 묻고, 답을 받으면 같은 턴에서 계속한다. 질문 도구를 쓸 수 없거나 답 없이 끝났을 때만 input으로 멈추고 next에는 필요한 질문을 쓴다. 푸시 승인 대기는 종전대로 input으로 기다린다.");
+  if (contract >= 10) instructions = instructions.replace(INPUT_GUIDE, QUESTION_FIRST_INPUT_GUIDE);
   if (contract === 11) instructions = instructions.replace("</paseo-automation-v1>",
     "현재 대화 위임을 선택한 경우 호스트가 실행 단계로 전달한 지시에 한해 이 대화가 구현을 지휘하고 지정된 자식이 파일을 수정한다. 계획에 riskLevel(low|medium|high)과 단일·병렬의 갈래별 소유 파일을 기록한다. 각 자식의 최초 지시에 호스트가 발급한 배정 식별 줄을 포함하고, 동일 대화에서 실행 결과는 result로, 후속 최종 검증은 검증 지시 수신 후 보고한다.\n</paseo-automation-v1>");
   return gated

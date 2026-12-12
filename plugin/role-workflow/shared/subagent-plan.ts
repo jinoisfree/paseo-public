@@ -228,11 +228,12 @@ export function subagentReturn(problems: readonly string[]) {
 
 /**
  * The assignment the executor receives with the plan; the same text goes into the task's handoff record.
- * `advisory` (contract 12 교차개발 · 병렬모델구현) is a placeholder for now and reads the same as `strict`.
+ * `advisory` (contract 12 교차개발 · 병렬모델구현): every branch runs the executor's own model, and the host only
+ * warns the planner about a mismatching report instead of returning it.
  */
 export function subagentAssignment(plan: SubagentPlan, choices: Record<string, SubagentChoice>, provider: "codex" | "claude",
   tone: "strict" | "advisory" = "strict") {
-  void tone;
+  const advisory = tone === "advisory";
   const tool = provider === "claude" ? "Agent 도구(model은 별칭, effort)" : "spawn_agent(model, reasoning_effort)";
   const lines = plan.branches.map(branch => {
     const choice = choices[branch.id];
@@ -244,11 +245,15 @@ export function subagentAssignment(plan: SubagentPlan, choices: Record<string, S
   return [
     "[병렬개발 · 하위 에이전트 배정]",
     `갈래마다 ${tool}로 하위 에이전트를 반드시 하나 이상 만들어 아래 모델·추론을 그대로 지정한다. 직접 구현으로 대신하지 않는다. 지정할 수 없으면 구현하지 말고 result로 차단을 보고한다.`,
+    advisory ? "모든 갈래는 구현 담당 자신과 같은 모델·추론을 쓴다." : "",
     "이 하위 에이전트 생성은 자동화 규칙의 '호스트가 관리하는 다른 담당 대화를 직접 실행하지 않는다'는 금지에 해당하지 않는다. 그 금지는 계획·검증 담당 같은 다른 담당 대화에 대한 것이며, 갈래용 하위 에이전트는 이 대화 안에서 만드는 구현 수단이자 의무다.",
     "선행 갈래가 없는 갈래들은 하위 에이전트를 한꺼번에 띄워 동시에 진행한다. 하나씩 차례로 실행하지 않는다. 선행 갈래가 있는 갈래는 그 선행이 끝나는 즉시 띄운다. 병렬개발의 목적은 동시에 진행해 전체 시간을 줄이는 것이다.",
     "하위 에이전트는 같은 작업 폴더에서 담당 파일만 고치며 커밋·푸시·수락 기준 수정을 하지 않는다. 전체 diff 확인·전체 검사·커밋은 구현 담당이 한다.",
+    advisory ? "각 하위 에이전트 지시에 '담당 파일은 Write/Edit로만 수정한다. 셸로 파일을 고치지 않는다'를 그대로 넣는다." : "",
     ...lines,
     plan.sharedFiles.length ? `구현 담당만 고치는 공유 파일: ${plan.sharedFiles.join(", ")}` : "",
-    "result 상태 블록에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. files는 해당 하위 에이전트가 작업한 파일 중 최종 변경이 있는 경로만 담는다. 이동은 이전·이후 경로를 각각 적고, 원복한 파일은 인계 설명에 적는다. 호스트가 실제 변경 파일과 대조하고 맞지 않으면 되돌려 보낸다.",
+    advisory
+      ? "result 상태 블록에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. files는 해당 하위 에이전트가 작업한 파일 중 최종 변경이 있는 경로만 담는다. 이동은 이전·이후 경로를 각각 적고, 원복한 파일은 인계 설명에 적는다. 호스트는 실제 변경 파일과의 대조 결과를 계획 담당 검토에 경고로만 싣고 되돌려 보내지 않는다."
+      : "result 상태 블록에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. files는 해당 하위 에이전트가 작업한 파일 중 최종 변경이 있는 경로만 담는다. 이동은 이전·이후 경로를 각각 적고, 원복한 파일은 인계 설명에 적는다. 호스트가 실제 변경 파일과 대조하고 맞지 않으면 되돌려 보낸다.",
   ].filter(Boolean).join("\n");
 }

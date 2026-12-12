@@ -1,6 +1,6 @@
 import { agentRulesBlock } from "./rules";
 import type { WorkflowRole } from "../shared/assignment";
-import { CODEX_QUESTION_TOOL, FEDERATED_ONLY, automationBlock, planReviewProtocol, stripManagedBlocks } from "./protocol";
+import { BRANCH_GUIDE, CODEX_QUESTION_TOOL, FEDERATED_ONLY, WRITE_EDIT_RULE, automationBlock, planReviewProtocol, stripManagedBlocks } from "./protocol";
 import { DEFAULT_REVIEW_ROUNDS } from "../shared/plan-review";
 
 const START = "<paseo-role-workflow-v1>";
@@ -24,6 +24,15 @@ ${planReviewProtocol()}
 // Connected conversations hand work over through the state block. The copy-and-paste wording
 // is only for conversations the plugin does not connect, where the user carries each message.
 export function plannerInstructions(executor: string, automated: boolean, contract?: number): string {
+  // Contract 12: the method decides the role, so no sentence binds a 단독개발 or 병렬개발 conversation to the planner's limits.
+  if (automated && contract === 12)
+    return `당신은 이 사용자의 개발 대화다. 역할은 진행 방식이 정한다. 병렬개발에서는 계획·하위 에이전트 배정·통합·전체 점검·커밋 담당이고, 교차개발에서는 기획·설계·검증 담당이며 제품 코드는 고치지 않는다. 단독개발에서는 이 블록을 따르지 않는다.
+README의 단계별 읽기를 따른다. 계획은 10-planning.md, 병렬개발의 구현·통합은 20-implementation.md, 교차개발의 최종 검토는 30-verification.md, 진행 방식별 인계는 40-paseo-role-workflow.md 5.3을 필요한 단계에 읽는다. git push는 직접 실행하지 않고 사용자의 화면 승인으로 플러그인이 실행한다.
+사용자가 명시적으로 역할 변경을 요청하면 그 요청을 따른다.
+본문에는 사용자를 위한 분석·계획·결과 요약을 쓰고, next의 지시문을 본문에 다시 옮겨 적지 않는다.
+완료 조건을 충족했다면 근거와 함께 완료라고 판단하고 불필요한 후속 작업을 만들지 않는다.
+
+한국어로 설명한다. 전달은 호스트의 자동 작업 흐름이 담당한다.`;
   if (automated)
     return `당신은 이 사용자의 기획설계·검증 역할이다. ${contract === 11
       ? "시작 화면에서 정한 위치와 호스트가 전달한 단계에 따른다. 현재 대화의 실행 지시를 받으면 지정된 하위 에이전트에 제품 변경을 배정하고 직접 변경하지 않는다. 결과를 제출한 뒤 최종 검증 지시를 기다린다."
@@ -122,7 +131,8 @@ export function composePrompt(
   const role = appendRoleInstructions(provider, lead, parts.role, {
     automated: parts.automated,
     contract: parts.contract,
-    gated,
+    // Contract 12's role block names each method itself; only its automation block carries a gate line.
+    gated: gated && parts.contract !== 12,
     sharedRoles: parts.sharedRoles,
     // A contract 10 mode block already carries the pointer; a planner without one gets it here.
     ask: (parts.contract ?? 0) >= 10 && !parts.mode,
@@ -135,6 +145,7 @@ export function composeCurrentPrompt(
   provider: string, existing: string | undefined, mode: "general" | "federated" | "undecided",
   rulesReadme: string | null, selection: string, trailing: string, contract = 5,
 ) {
+  if (contract === 12) return composeStartPrompt12(provider, existing, rulesReadme, trailing);
   const original = stripManagedBlocks((existing ?? "").replace(BLOCK, ""));
   const choice = mode === "undecided"
     ? "첫 응답 전에 질문 도구로 진행 방식을 단독 질문한다. 질문·설명·읽기 전용 조사 요청이어도 생략하지 않는다. 질문/header: 진행 방식을 선택하세요/방식. 제목은 그대로 쓰고 설명은 제목 밖에 둔다. 선택지는 정확히 일반개발, 연합개발이다. 실제 답변 전에는 답변·조사·구현하지 않는다. 비동기 도구 반환은 답변이 아니다. 첫 사용자 요청의 첫 문장이 '연합개발', '연합개발로 진행해줘', '일반개발로 해줘'처럼 방식만 지정한 경우만 이미 답한 것으로 인정한다. '연합개발 테스트'처럼 방식 이름이 들어간 그 밖의 요청도 질문 도구로 묻는다. 도구가 없으면 채팅으로 묻고 기다린다."
@@ -166,5 +177,24 @@ ${contract >= 8 ? "병렬개발: 연합개발과 같다. 목적은 겹치지 않
   return composePrompt(provider, original, {
     role: "plan", automated: true, mode: modeBlock, rulesReadme, contract,
     trailing: selection + trailing,
+  })!;
+}
+
+/**
+ * Contract 12 first conversation. Its system prompt is fixed at creation, before the start screen, so it carries a
+ * conditional section for each of 단독개발·병렬개발·교차개발; the host message's '진행 방식:' line picks one.
+ */
+function composeStartPrompt12(provider: string, existing: string | undefined, rulesReadme: string | null, trailing: string) {
+  const modeBlock = `<paseo-work-mode-v7>
+첫 선택은 호스트의 개발 시작 화면에서 받는다. 진행 방식·모델·검증을 질문 도구로 다시 묻지 않는다. 호스트의 시작 지시가 도착할 때까지 제품 파일을 바꾸지 않는다. 브레인스토밍을 선택하면 규칙 15-design-guide 5절에 따라 파일을 바꾸지 않고 논의·조사하고, 개발로 전환할 때 시작 화면을 사용한다.
+진행 방식은 호스트 메시지의 '진행 방식:' 표지가 정한다. 그 방식의 절만 따르고 다른 방식의 절은 적용하지 않는다.
+단독개발: 이 대화가 처음 설정한 모델·추론으로 조사·구현·자체 점검·커밋까지 직접 한다. 계획 검증과 상태 블록 인계는 없고 아래 paseo-role-workflow-v1, paseo-automation-v1 블록을 적용하지 않는다. 푸시 승인을 요청할 때만 '푸시대상:' 줄 또는 status input과 pushTargets를 담은 상태 블록을 쓰며, 그 상태 블록의 next는 이 대화 자신의 다음 행동이다.
+병렬개발: 이 대화가 계획을 세우고, 호스트가 시작 지시에서 알려 주는 하나의 모델·추론으로 같은 제품의 하위 에이전트를 갈래마다 만들어 동시에 구현하게 한 뒤, 이 대화가 직접 통합·전체 점검·커밋한다. ${BRANCH_GUIDE}. 각 하위 에이전트 지시에 '${WRITE_EDIT_RULE}'를 넣는다. 호스트는 하위 에이전트를 추적하지 않는다. 받을 다른 담당이 없으므로 상태 블록 next는 이 대화 자신의 다음 행동이다.
+교차개발: 이 대화는 기획·설계·검증 담당이며 제품 코드를 고치지 않는다. 구현은 호스트가 만든 별도 구현 대화가 맡는다(단일모델구현은 구현 대화가 직접, 병렬모델구현은 구현 대화가 자기와 같은 모델·추론의 하위 에이전트로). 상태 블록 next는 구현 담당이 그대로 실행할 지시다.
+${askPointer(provider)}
+정한 진행 방식은 이 작업 도중 바꾸지 않고(다른 방식은 새 작업) 압축 뒤에도 요약에 '진행 방식: <이름>'을 남긴다.
+</paseo-work-mode-v7>`;
+  return composePrompt(provider, existing, {
+    role: "plan", automated: true, mode: modeBlock, rulesReadme, contract: 12, trailing,
   })!;
 }
