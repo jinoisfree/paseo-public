@@ -3,9 +3,11 @@
 // Control file: { "mode": "text" | "limit" | "tool", "text": "reply", "command": "shell command" }
 // "tool" asks the agent to run `command` with its Bash tool once, then replies with `text`.
 // "role" replies with the next entry of `plan` or `execute` (by the role in the system prompt) on
-// each main-loop request, repeating the last entry when the list runs out.
+// each main-loop request, repeating the last entry when the list runs out. On the Messages API an entry may be
+// { "command", "text" }: the reply first runs `command` with the Bash tool, then answers `text`.
 // A new `scenario` resets role reply counters so independent cases do not consume each other.
 // usage: node fake-models.mjs <port> <controlFile> <logFile>
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { appendFileSync, readFileSync, existsSync, writeFileSync } from "node:fs";
 
@@ -33,6 +35,10 @@ const textOf = (content) =>
 const replacePlaceholders = (text, request) => text
   .replaceAll("__PLAN_HASH__", /planHash: ([a-f0-9]{64})/.exec(request)?.[1] ?? "")
   .replaceAll("__COORDINATION_DELIVERY__", /전달 ID: ([^\s]+)/.exec(request)?.[1] ?? "");
+// "__HEAD__" becomes the current commit of the control's `headOf` checkout (a disposable e2e clone), so a scripted
+// reply can report the commit its own shell step just made.
+const headPlaceholder = (text, settings) => !settings.headOf || !text.includes("__HEAD__") ? text
+  : text.replaceAll("__HEAD__", execFileSync("git", ["-C", settings.headOf, "rev-parse", "HEAD"], { encoding: "utf8" }).trim());
 const reviewRequest = "후속 계획을 읽기 전용으로 검증하세요";
 
 async function holdResponse(file, res) {
@@ -192,16 +198,23 @@ createServer((req, res) => {
     const coordinationCommand = role === "execute" && settings.coordinationCommands?.[turns.execute];
     const coordinationShell = coordinationCommand && !toolResult && (parsed.tools ?? []).some(tool => tool.name === "Bash");
     if (coordinationCommand) command = coordinationCommand;
+    let scriptedShell = false;
     if (mode === "role" && (parsed.tools ?? []).length) {
       const list = settings[role] ?? [text];
-      text = list[Math.min(submit || coordinationShell ? turns[role] : turns[role]++, list.length - 1)];
+      const entry = list[Math.min(turns[role], list.length - 1)];
+      if (entry && typeof entry === "object") {
+        // A scripted shell step ({ command, text }): run `command` with Bash once, then reply `text` and move on.
+        scriptedShell = !toolResult && (parsed.tools ?? []).some(tool => tool.name === "Bash");
+        if (scriptedShell) command = entry.command;
+        else { text = entry.text; turns[role]++; }
+      } else text = list[Math.min(submit || coordinationShell ? turns[role] : turns[role]++, list.length - 1)];
     }
     const received = coordinationCommand && toolResult && (parsed.messages ?? [])
       .filter(message => message.role === "user").map(message => textOf(message.content))
       .findLast(message => /\n전달 ID: [^\s]+/.test(message));
-    text = replacePlaceholders(text, received || last);
+    text = headPlaceholder(replacePlaceholders(text, received || last), settings);
     const questionCall = mode === "question" && !toolResult && (parsed.tools ?? []).some(tool => tool.name === "AskUserQuestion");
-    const callsTool = !!coordinationShell || questionCall || (mode === "tool" && !toolResult && (parsed.tools ?? []).some((tool) => tool.name === "Bash"));
+    const callsTool = !!coordinationShell || scriptedShell || questionCall || (mode === "tool" && !toolResult && (parsed.tools ?? []).some((tool) => tool.name === "Bash"));
     const attempt = settings.followUpAttempt;
     const wireId = attempt && role === "reviewer" && (parsed.tools ?? []).length && last.includes(reviewRequest) && last.includes(attempt.marker)
       ? /\n전달 ID: ([^\s]+)$/.exec(last)?.[1] : undefined;
@@ -221,6 +234,7 @@ createServer((req, res) => {
         toolResult: toolResult ? JSON.stringify(toolResult.content).slice(0, 4000) : undefined,
         callsTool,
         ...(coordinationShell ? { coordinationCommand } : {}),
+        ...(scriptedShell ? { scriptedCommand: command } : {}),
         ...(submit ? { coordinationCall: submit } : {}),
         ...(settings.coordinationLog ? { coordinationTools: (parsed.tools ?? []).map(tool => tool.name).filter(name => /coordination/.test(name)) } : {}),
       }) + "\n",

@@ -4,7 +4,7 @@ import { gitTestEnvironment } from "../plugin/role-workflow/tests/git-test-envir
 // Manual end-to-end check: an isolated Paseo daemon (temporary PASEO_HOME, random port) loads this
 // checkout's role-workflow and talks to a fake Claude model, so no real account or quota is used.
 // The harness shape follows babo-jeonguk/paseo-usage-auto-resume (MIT).
-// usage: node e2e/run.mjs [--paseo <cli>] [--autorec-only] [--parallel-only] [--follow-up [--follow-up-cases <list>]] [--coordination-only] [--coordination-tools] [--coordination-web] [--coordination-deploy] [--keep]
+// usage: node e2e/run.mjs [--paseo <cli>] [--autorec-only] [--parallel-only] [--follow-up [--follow-up-cases <list>]] [--coordination-only] [--coordination-tools] [--coordination-web] [--coordination-deploy] [--contract12-only] [--keep]
 import { createHash } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { appendFileSync, closeSync, existsSync, openSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -141,10 +141,12 @@ const stop = async (child) => {
   } catch {}
 };
 let daemon;
+// Variables only the isolated daemon receives (the contract 12 steps turn on the start screen enrollment here).
+const daemonEnv = {};
 const startDaemon = async (extraPath) => {
   daemon = detached(paseo, ["daemon", "run", "--home", home], {
     log: daemonLog,
-    env: { ...env, ...(extraPath ? {PATH:extraPath+":"+env.PATH} : {}),
+    env: { ...env, ...daemonEnv, ...(extraPath ? {PATH:extraPath+":"+env.PATH} : {}),
       PASEO_LISTEN: target, PASEO_RELAY_ENABLED: "false", PASEO_WEB_UI_ENABLED: String(coordinationWeb),
       ...(coordinationWeb ? { PASEO_WEB_UI_DIST_DIR: resolve(dirname(paseo), "../app-dist") } : {}) },
   });
@@ -160,10 +162,18 @@ const resultGeneration = w => {
   if (createHash("sha256").update(bytes).digest("hex") !== marker[2]) throw new Error("test read a mismatched delivery generation");
   return JSON.parse(bytes);
 };
+// A started contract 12 task keeps a retired guard row in state.json that points at its development-start checkpoint.
+const startCheckpoint = w => {
+  const marker = /\[development-start:v1:([0-9a-f]{64})\]$/.exec(w.detail);
+  if (!marker) return null;
+  const row = JSON.parse(readFileSync(join(home, "role-workflow", "development-start", w.id, `${marker[1]}.json`), "utf8"));
+  if (createHash("sha256").update(JSON.stringify(row)).digest("hex") !== marker[1]) throw new Error("test read a mismatched development-start checkpoint");
+  return row;
+};
 const state = () => {
   const db = rawState();
   db.workflows = db.workflows.map(row => {
-    const w = resultGeneration(row)?.workflow ?? row;
+    const w = resultGeneration(row)?.workflow ?? startCheckpoint(row) ?? row;
     return { ...w, ...w.planReviewRuntime };
   });
   return db;
@@ -194,8 +204,10 @@ const connectClient = async () => client ??= await waitFor("daemon client connec
     return null;
   }
 });
+const rpcMethods = [];
 const rpc = async (method, input = {}) => {
   rpcCount++;
+  rpcMethods.push(method);
   return (await connectClient()).invokePluginRpc("role-workflow", method, input);
 };
 const workflowBlock = (status, next) =>
@@ -211,6 +223,7 @@ async function step(name, fn) {
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|C10 parallel development|the plugin logged/.test(name)) return;
   if (argv.includes("--coordination-only") && !/plugin installs|COORDINATION:|the plugin logged/.test(name)) return;
+  if (argv.includes("--contract12-only") && !/plugin installs|C12:|the plugin logged/.test(name)) return;
   const started = Date.now();
   try {
     await fn();
@@ -1314,6 +1327,288 @@ try {
       console.log(`observation ${JSON.stringify({ provider, tools, calls, pending: after.map(row => row.itemId), independentArtifacts: secondItem ? 2 : 0, dependentArtifacts: 0, waitingModelCalls: 0, reviewed: 0, web })}`);
     } finally {
       if (flow) await rpc("workflow.control", { id: flow.id, action: "pause" }).catch(() => {});
+      writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
+    }
+  });
+
+  // Contract 12 (design-stage2 F-5): the start screen's one submission (workflow.begin-development) and the push
+  // approval are the only user inputs. The isolated daemon restarts once with the contract 12 enrollment switched on;
+  // every case works in its own disposable clone whose origin is a bare remote inside this fixture.
+  const c12 = { enabled: false, parallel: null };
+  const c12Restart = async () => {
+    await client?.close().catch(() => {});
+    client = null;
+    await stop(daemon);
+    await startDaemon();
+    await waitFor("plugin ready after the contract 12 restart", async () => (await readyCount()) >= 1);
+    await rpc("workflow.status", {});
+  };
+  const useContract12 = async () => {
+    if (c12.enabled) return;
+    daemonEnv.PASEO_ROLE_WORKFLOW_START_CONTRACT = "12";
+    await c12Restart();
+    c12.enabled = true;
+  };
+  const c12Status = body => `<paseo-workflow>${JSON.stringify({ summary: body.status, next: "", handoff: "c12 e2e", checks: [], ...body })}</paseo-workflow>`;
+  const c12Commit = (files, message) =>
+    `${files.map(file => `printf '%s\\n' '${file}' > ${file}`).join(" && ")} && git add ${files.join(" ")} && git -c user.email=e2e@example.invalid -c user.name=e2e -c commit.gpgSign=false commit -q -m '${message}'`;
+  const c12Target = repo => [{ repository: repo.repository, remote: "origin", branch: repo.branch, commit: "__HEAD__" }];
+  const c12Repo = async name => {
+    const repository = join(root, name), bare = join(root, `${name}-remote.git`);
+    assert(bare.startsWith(`${root}/`), "test remote must be inside the disposable fixture");
+    await fixtureGit(root, ["clone", "-q", work, repository]);
+    await fixtureGit(root, ["init", "-q", "--bare", bare]);
+    await fixtureGit(repository, ["remote", "set-url", "origin", bare]);
+    const branch = await fixtureGit(repository, ["branch", "--show-current"]);
+    // Fixture setup only: the disposable bare remote starts at the clone's base commit.
+    await fixtureGit(repository, ["push", "-q", "origin", `HEAD:refs/heads/${branch}`]);
+    return { repository, bare, branch, base: await fixtureGit(repository, ["rev-parse", "HEAD"]) };
+  };
+  const c12Model = async provider => {
+    const models = (await rpc("workflow.models", { provider })).models;
+    const model = models.find(row => row.isDefault) ?? models[0];
+    assert(model, `no ${provider} model in the isolated catalog`);
+    return { provider, model: model.id, thinking: model.thinkingOptions.find(o => o.isDefault)?.id ?? model.thinkingOptions[0]?.id ?? "" };
+  };
+  const c12Summary = id => {
+    const w = state().workflows.find(row => row.id === id);
+    return w ? JSON.stringify({ status: w.status, phase: w.phase, mode: w.mode, detail: w.detail, asker: w.asker,
+      pending: w.pending && { role: w.pending.role, phase: w.pending.phase, prompt: String(w.pending.prompt ?? "").slice(0, 160) },
+      inbox: !!w.inbox, execute: w.execute?.id ?? null, pushTargets: w.pushTargets, pushApprovalPending: w.pushApprovalPending,
+      progress: w.progress, scopeWarning: w.scopeWarning, planReview: w.planReview?.stage }) : "(task not in state)";
+  };
+  const c12Wait = async (what, id, check, ms = 120_000) => {
+    try { return await waitFor(what, async () => { const w = state().workflows.find(row => row.id === id); return w && check(w) ? w : null; }, ms); }
+    catch (error) { throw new Error(`${error.message}; task ${c12Summary(id)}`); }
+  };
+  const c12Enroll = async repo => {
+    writeFileSync(control, JSON.stringify({ mode: "text", text: "시작 화면에서 범위와 방식을 골라 주세요." }));
+    const planner = await runAgent("계약12 시작 화면 시험 작업", "claude", repo.repository);
+    const flow = await waitFor("contract 12 enrollment", async () => state().workflows.find(w => w.plan?.id === planner));
+    assert(flow.contract === 12, `the isolated daemon enrolled contract ${flow.contract}, not 12`);
+    assert(flow.mode === "undecided" && !flow.startChoice, `enrolled as ${flow.mode} with ${JSON.stringify(flow.startChoice)}`);
+    return { planner, flow };
+  };
+  const c12Begin = async (flow, choice) => {
+    const full = { version: 12, build: null, model: null, review: null, placement: "wait", scope: `계약12 e2e ${choice.method} 범위`,
+      requestId: `e2e-${flow.id}`, ...choice };
+    // The first conversation's opening turn may still be settling; a refusal changes nothing, so the same press repeats.
+    let last;
+    await waitFor("begin-development accepted", async () => {
+      last = await rpc("workflow.begin-development", { id: flow.id, choice: full });
+      return last.ok;
+    }, 30_000).catch(error => { throw new Error(`begin-development refused: ${last?.detail ?? error.message}; task ${c12Summary(flow.id)}`); });
+    return full;
+  };
+  const c12Cards = async agentId => (await createPaseoApi(await connectClient()).agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 200 }))
+    .entries.filter(({ item }) => item.type === "plugin" && item.kind === "push-approval").map(({ item }) => item);
+  const c12AwaitApproval = async (flow, agentId, repo) => {
+    const w = await c12Wait("push approval wait", flow.id, w => w.pushApprovalPending && w.pushTargets.length > 0);
+    const head = await fixtureGit(repo.repository, ["rev-parse", "HEAD"]);
+    assert(head !== repo.base, "the fake model did not commit");
+    assert(w.pushTargets.length === 1 && w.pushTargets[0].commit === head, `push targets ${JSON.stringify(w.pushTargets)} differ from the commit ${head}`);
+    assert(w.progress !== "pushed", "the task was pushed before the approval");
+    await waitFor("one push approval card", async () => (await c12Cards(agentId)).length >= 1, 60_000)
+      .catch(error => { throw new Error(`${error.message}; task ${c12Summary(flow.id)}`); });
+    await sleep(3000); // a later save or tick must not post another card
+    const cards = await c12Cards(agentId);
+    assert(cards.length === 1 && cards[0].data?.workflowId === flow.id, `push approval cards ${JSON.stringify(cards.map(card => card.id))}`);
+    assert((await run("git", ["ls-remote", repo.bare, `refs/heads/${repo.branch}`])).stdout.startsWith(repo.base), "the remote moved before the approval");
+    return { w, head };
+  };
+  const c12Approve = async (flow, repo, head) => {
+    const prepared = await rpc("workflow.push-prepare", { id: flow.id });
+    assert(prepared.targets?.some(t => t.commit === head), `prepared targets ${JSON.stringify(prepared.targets)}`);
+    // Test-only approval of the disposable bare remote inside this fixture.
+    const result = await rpc("workflow.push-execute", { id: flow.id, requestId: prepared.id, approved: true });
+    assert(result.state === "pushed", `fixture push failed: ${result.error}`);
+    assert((await run("git", ["ls-remote", repo.bare, `refs/heads/${repo.branch}`])).stdout.startsWith(head), "the approved commit is not on the isolated remote");
+    await c12Wait("pushed progress", flow.id, w => w.progress === "pushed", 30_000);
+  };
+  const userInputs = from => rpcMethods.slice(from).filter(method => !/^workflow\.(status|models|review-options)$/.test(method));
+  const modelRows = () => readFileSync(modelLog, "utf8").trim().split("\n").map(line => JSON.parse(line));
+  const agentsIn = cwd => {
+    const walk = dir => readdirSync(dir).flatMap(name => {
+      const file = join(dir, name);
+      return statSync(file).isDirectory() ? walk(file) : name.endsWith(".json") ? [file] : [];
+    });
+    return walk(join(home, "agents")).filter(file => { try { return JSON.parse(readFileSync(file, "utf8")).cwd === cwd; } catch { return false; } }).length;
+  };
+  const c12Branches = [
+    { id: "A", title: "화면", files: ["c12-par-a.txt"], dependsOn: [], difficulty: "보통" },
+    { id: "B", title: "서버", files: ["c12-par-b.txt"], dependsOn: [], difficulty: "단순" },
+  ];
+  const START = "[병렬개발 · 시작 지시]";
+
+  await step("C12: 단독개발 begins from the start screen, commits, waits for the approval card and pushes to the isolated remote", async () => {
+    await useContract12();
+    const repo = await c12Repo("c12-solo");
+    const { planner, flow } = await c12Enroll(repo);
+    const from = rpcMethods.length;
+    writeFileSync(control, JSON.stringify({ mode: "role", scenario: "c12-solo", headOf: repo.repository, plan: [{
+      command: c12Commit(["c12-solo.txt"], "c12 solo"),
+      text: `구현과 자체 점검을 마쳤습니다.\n푸시대상: ${JSON.stringify(c12Target(repo))}\n푸시 승인을 기다립니다.`,
+    }] }));
+    try {
+      await c12Begin(flow, { method: "solo" });
+      await c12Wait("solo start", flow.id, w => w.mode === "general" && w.startChoice?.method === "solo");
+      const { head } = await c12AwaitApproval(flow, planner, repo);
+      assert(modelRows().some(row => row.role === "plan" && row.last?.includes("단독개발을 시작합니다. 진행 방식: 단독개발.")), "the conversation never received the solo start instruction");
+      assert(state().workflows.find(w => w.id === flow.id).execute == null && agentsIn(repo.repository) === 1, "단독개발 created another conversation");
+      await c12Approve(flow, repo, head);
+      const inputs = userInputs(from);
+      assert(JSON.stringify(inputs) === JSON.stringify(["workflow.begin-development", "workflow.push-prepare", "workflow.push-execute"]), `user inputs ${inputs}`);
+    } finally { writeFileSync(control, JSON.stringify({ mode: "text", text: "2" })); }
+  });
+
+  await step("C12: 병렬개발 without review plans, gets the start instruction in the same conversation and waits for approval with a scope warning", async () => {
+    await useContract12();
+    const repo = await c12Repo("c12-parallel");
+    const { planner, flow } = await c12Enroll(repo);
+    const model = await c12Model("claude");
+    const from = rpcMethods.length;
+    writeFileSync(control, JSON.stringify({ mode: "role", scenario: "c12-parallel", headOf: repo.repository, plan: [
+      c12Status({ status: "plan", next: "갈래별 하위 에이전트로 구현한다", branches: c12Branches }),
+      // c12-outside.txt is outside every branch: the host records a scope warning and still opens the approval.
+      { command: c12Commit(["c12-par-a.txt", "c12-par-b.txt", "c12-outside.txt"], "c12 parallel"),
+        text: c12Status({ status: "input", summary: "구현 완료", next: "푸시 승인을 기다립니다.", pushTargets: c12Target(repo) }) },
+    ] }));
+    try {
+      await c12Begin(flow, { method: "parallel", model });
+      const { w, head } = await c12AwaitApproval(flow, planner, repo);
+      const rows = modelRows().filter(row => row.role === "plan");
+      assert(rows.some(row => row.last?.includes("진행 방식: 병렬개발. 지금은 계획만 작성하세요")), "no plan instruction reached the conversation");
+      assert(rows.some(row => row.last?.includes(START)), "no start instruction reached the same conversation");
+      assert(!modelRows().some(row => row.role === "execute" && row.last?.includes(START)), "the start instruction went to an implementation conversation");
+      assert(w.execute == null && agentsIn(repo.repository) === 1, "병렬개발 created an implementation conversation");
+      assert(w.subagents?.plan?.branches?.length === 2, "the plan branches were not stored");
+      const view = (await rpc("workflow.status", {})).workflows.find(row => row.id === flow.id);
+      assert(view.scopeWarning?.startsWith("범위 경고: ") && view.scopeWarning.includes("c12-outside.txt") && !view.scopeWarning.includes("c12-par-a.txt"),
+        `scope warning ${view.scopeWarning}`);
+      const inputs = userInputs(from);
+      assert(JSON.stringify(inputs) === JSON.stringify(["workflow.begin-development"]), `user inputs before the approval ${inputs}`);
+      c12.parallel = { flow, planner, repo, head, starts: rows.filter(row => row.last?.includes(START)).length, from };
+    } finally { writeFileSync(control, JSON.stringify({ mode: "text", text: "2" })); }
+  });
+
+  await step("C12: a daemon restart during the 병렬개발 approval wait keeps the task, sends nothing again and the approval pushes", async () => {
+    const p = c12.parallel;
+    assert(p, "the 병렬개발 case did not reach the approval wait");
+    await c12Restart();
+    await sleep(6500); // two observation intervals after the restart
+    const w = await c12Wait("approval wait after the restart", p.flow.id, w => w.pushApprovalPending, 30_000);
+    assert(w.pushTargets.some(t => t.commit === p.head), "the restart lost the push target");
+    assert(modelRows().filter(row => row.role === "plan" && row.last?.includes(START)).length === p.starts, "the restart sent the start instruction again");
+    const cards = await c12Cards(p.planner);
+    assert(cards.length === 1, `push approval cards after the restart ${JSON.stringify(cards.map(card => card.id))}`);
+    await c12Approve(p.flow, p.repo, p.head);
+    const inputs = userInputs(p.from);
+    assert(JSON.stringify(inputs) === JSON.stringify(["workflow.begin-development", "workflow.push-prepare", "workflow.push-execute"]), `user inputs ${inputs}`);
+  });
+
+  await step("C12: 병렬개발 with review gets an APPROVED verdict, then the start instruction and the approval wait", async () => {
+    await useContract12();
+    const repo = await c12Repo("c12-parallel-review");
+    const { planner, flow } = await c12Enroll(repo);
+    const model = await c12Model("claude");
+    const reviewers = (await rpc("workflow.review-options", { id: flow.id })).providers.find(p => p.provider === "codex");
+    const reviewerModel = reviewers?.models.find(m => !m.reason);
+    assert(reviewerModel, `no eligible Codex reviewer: ${JSON.stringify(reviewers)}`);
+    const review = { provider: "codex", model: reviewerModel.id, thinking: reviewerModel.thinkingOptions?.find(o => o.isDefault)?.id ?? reviewerModel.thinkingOptions?.[0]?.id ?? "" };
+    const verdict = { status: "result", summary: "계획 검증", next: "", handoff: "읽기 전용 판정", checks: [],
+      planReview: { planHash: "__PLAN_HASH__", verdict: "APPROVED", findings: [] } };
+    const from = rpcMethods.length;
+    writeFileSync(control, JSON.stringify({ mode: "role", scenario: "c12-parallel-review", headOf: repo.repository,
+      plan: [
+        c12Status({ status: "plan", next: "갈래별 하위 에이전트로 구현한다", branches: c12Branches }),
+        workflowBlock("note", ""),
+        { command: c12Commit(["c12-par-a.txt", "c12-par-b.txt"], "c12 parallel review"),
+          text: c12Status({ status: "input", summary: "구현 완료", next: "푸시 승인을 기다립니다.", pushTargets: c12Target(repo) }) },
+      ],
+      reviewer: [`<paseo-workflow>${JSON.stringify(verdict)}</paseo-workflow>`] }));
+    try {
+      await c12Begin(flow, { method: "parallel", model, review });
+      const passed = await c12Wait("plan review passed", flow.id, w => ["passed", "done"].includes(w.planReview?.stage));
+      assert(passed.reviewer?.id, "no reviewer conversation");
+      const { w } = await c12AwaitApproval(flow, planner, repo);
+      assert(w.planReview.verdict?.verdict === "APPROVED", `review verdict ${JSON.stringify(w.planReview.verdict)}`);
+      assert(modelRows().some(row => row.role === "reviewer" && row.api === "responses"), "the Codex reviewer was never called");
+      assert(modelRows().some(row => row.role === "plan" && row.last?.includes(START)), "no start instruction reached the same conversation");
+      assert(w.execute == null, "병렬개발 with review created an implementation conversation");
+      const inputs = userInputs(from);
+      assert(JSON.stringify(inputs) === JSON.stringify(["workflow.begin-development"]), `user inputs before the approval ${inputs}`);
+    } finally { writeFileSync(control, JSON.stringify({ mode: "text", text: "2" })); }
+  });
+
+  await step("C12: 교차개발 · 단일모델구현 plans, creates the chosen implementer, reviews its result and waits for approval", async () => {
+    await useContract12();
+    const repo = await c12Repo("c12-cross-single");
+    const { planner, flow } = await c12Enroll(repo);
+    const model = await c12Model("claude");
+    const verdictFile = join(root, "c12-cross-verdict.md");
+    writeFileSync(verdictFile, "fixture only: 완료 / 교차 모델\n");
+    const from = rpcMethods.length;
+    writeFileSync(control, JSON.stringify({ mode: "role", scenario: "c12-cross-single", headOf: repo.repository,
+      plan: [
+        c12Status({ status: "plan", next: "c12-cross.txt를 추가하고 커밋한다" }),
+        c12Status({ status: "complete", summary: "검토 완료", pushTargets: c12Target(repo),
+          verdict: { path: verdictFile, judgement: "완료", condition: "교차 모델" } }),
+      ],
+      execute: [{ command: c12Commit(["c12-cross.txt"], "c12 cross single"), text: c12Status({ status: "result", summary: "구현 완료" }) }] }));
+    try {
+      await c12Begin(flow, { method: "cross", build: "single", model });
+      const implementing = await c12Wait("implementation conversation", flow.id, w => w.execute?.id && w.execute.workspaceId);
+      const executorFile = await waitFor("implementer agent file", async () => agentFile(implementing.execute.id));
+      assert(JSON.parse(readFileSync(executorFile, "utf8")).cwd === repo.repository, "the implementer works in another folder");
+      const { w } = await c12AwaitApproval(flow, planner, repo);
+      const rows = modelRows();
+      assert(rows.some(row => row.role === "plan" && row.last?.includes("진행 방식: 교차개발 · 단일모델구현")), "no cross plan instruction");
+      assert(rows.some(row => row.role === "execute" && row.last?.includes("진행 방식: 교차개발 · 단일모델구현")), "the implementer instruction lacks the method");
+      assert(w.lastResult, "the planner never reviewed the implementer's result");
+      const inputs = userInputs(from);
+      assert(JSON.stringify(inputs) === JSON.stringify(["workflow.begin-development"]), `user inputs before the approval ${inputs}`);
+    } finally { writeFileSync(control, JSON.stringify({ mode: "text", text: "2" })); }
+  });
+
+  await step("C12: 작업 그만두기 removes a planning 병렬개발 task and a new task in the same folder still starts", async () => {
+    await useContract12();
+    const repo = await c12Repo("c12-abandon");
+    const { planner, flow } = await c12Enroll(repo);
+    const model = await c12Model("claude");
+    const gate = join(root, "c12-abandon-gate");
+    writeFileSync(control, JSON.stringify({ mode: "role", scenario: "c12-abandon-held", followUpGate: { match: "진행 방식: 병렬개발. 지금은 계획만", file: gate },
+      plan: [c12Status({ status: "plan", next: "그만둔 작업", branches: c12Branches })] }));
+    try {
+      const requests = modelRows().length;
+      await c12Begin(flow, { method: "parallel", model });
+      await waitFor("held plan request", async () => modelRows().slice(requests).some(row => row.role === "plan" && row.last?.includes("진행 방식: 병렬개발")), 60_000);
+      const held = state().workflows.find(w => w.id === flow.id);
+      assert(held?.pending && held.startChoice?.method === "parallel", `task is not in progress: ${c12Summary(flow.id)}`);
+      const abandoned = await rpc("workflow.control", { id: flow.id, action: "abandon" });
+      assert(abandoned.ok, abandoned.detail);
+      assert(!state().workflows.some(w => w.id === flow.id), "the abandoned task stayed in the state");
+      const listed = await rpc("workflow.status", {});
+      assert(!listed.workflows.some(w => w.id === flow.id), "the abandoned task stayed in the list");
+      writeFileSync(gate, "release");
+      await waitFor("abandoned conversation idle", async () => {
+        const { agent } = await createPaseoApi(await connectClient()).agents.ref(planner).refresh();
+        return agent.status === "idle" && !agent.activeTurn;
+      }, 60_000);
+      await sleep(3500);
+      assert(!state().workflows.some(w => w.id === flow.id || w.plan?.id === planner), "the held reply brought the abandoned task back");
+
+      const next = await c12Enroll(repo);
+      writeFileSync(control, JSON.stringify({ mode: "role", scenario: "c12-abandon-next", headOf: repo.repository, plan: [
+        c12Status({ status: "plan", next: "갈래별 하위 에이전트로 구현한다", branches: c12Branches }),
+        { command: c12Commit(["c12-par-a.txt", "c12-par-b.txt"], "c12 after abandon"),
+          text: c12Status({ status: "input", summary: "구현 완료", next: "푸시 승인을 기다립니다.", pushTargets: c12Target(repo) }) },
+      ] }));
+      await c12Begin(next.flow, { method: "parallel", model });
+      await c12AwaitApproval(next.flow, next.planner, repo);
+      const again = await rpc("workflow.control", { id: next.flow.id, action: "abandon" });
+      assert(again.ok && !state().workflows.some(w => w.id === next.flow.id), "the approval-wait task could not be abandoned");
+    } finally {
+      if (!existsSync(gate)) writeFileSync(gate, "release");
       writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
     }
   });
