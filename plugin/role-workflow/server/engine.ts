@@ -394,6 +394,12 @@ function resultWaitStopped(check: { reason: string; attempts: number } | null | 
 const UNOWNED_FILE = "어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다";
 const UNOWNED_FILE_ADVICE = "그 변경이 승인된 것이면 계획 담당에게 그 파일을 sharedFiles에 넣은 새 계획을 요청하세요(새 계획이 승인되면 기준을 다시 잡습니다).";
 const DELIVERY_RECOVERY_REFUSAL = "전달 복구 확인 필요: 구현 결과 전달 기록을 복구하지 못해 이 작업을 진행하지 않습니다. 기록은 보존됩니다.";
+const RETIRED_REFUSAL = "지원이 끝난 예전 병렬개발 작업은 이어서 진행할 수 없습니다. 기록과 worktree는 보존됩니다.";
+/** The resume refusal of a development start whose checkpoint could not be restored (control refuses it as retired). */
+const START_CHECKPOINT_REFUSAL = "개발 시작 복구 기록을 확인하지 못해 이 작업을 이어서 진행할 수 없습니다. 기록은 보존됩니다.";
+/** checkResume's refusal when a member conversation is archived or gone; the view repeats it before the user tries. */
+const MEMBER_ARCHIVED_REFUSAL = "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.";
+const ABANDONED = "작업을 그만두었습니다. 파일과 커밋, 대화는 그대로 남고 작업 기록은 보관 목록으로 옮겼습니다.";
 
 function describeExecutionStart(w: Workflow) {
   const placement = w.placement;
@@ -2448,6 +2454,7 @@ export class WorkflowEngine {
         ),
       ),
     );
+    const refusals = new Map(await Promise.all(db.workflows.map(async w => [w.id, await this.resumeRefusal(w)] as const)));
     return {
       settings: db.settings,
       settingsRevision: this.policyState?.policy?.revision ?? null,
@@ -2503,6 +2510,7 @@ export class WorkflowEngine {
         generalTransition: w.generalTransition,
         deliveryUnconfirmed: w.pending?.stage === "sending" && (w.status !== "active" || this.resultDeliveries.has(w.id)),
         quotaWaiting: !!w.quotaPause && (w.status === "paused" || w.status === "error"),
+        ...(refusals.get(w.id) ? { resumeRefusal: refusals.get(w.id) } : {}),
         updatedAt: w.updatedAt,
         progress: w.progress,
         planAgentId: w.plan?.id ?? null,
@@ -4283,12 +4291,14 @@ export class WorkflowEngine {
   generalTimeline(...args: Parameters<GeneralMode["generalTimeline"]>) {
     return this.generalMode.generalTimeline(...args);
   }
-  control(id: string, action: "pause" | "resume" | "general" | "resend" | "retry_compaction", message = "") {
+  control(id: string, action: "pause" | "resume" | "general" | "resend" | "retry_compaction" | "abandon", message = "") {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find((candidate) => candidate.id === id);
       if (!w) throw new Error("자동 작업을 찾을 수 없습니다.");
+      // The user's way out of any unfinished task: none of the refusals below apply to it.
+      if (action === "abandon") return this.abandon(w);
       if (deliveryRecoveryWait(w)) throw new Error(DELIVERY_RECOVERY_REFUSAL);
-      if (retiredParallel(w)) throw new Error("지원이 끝난 예전 병렬개발 작업은 이어서 진행할 수 없습니다. 기록과 worktree는 보존됩니다.");
+      if (retiredParallel(w)) throw new Error(RETIRED_REFUSAL);
       if (capabilities(w).standalone) {
         if (isFinished(w) || w.status === "completed") throw new Error("완료된 작업은 압축 유지보수를 시작하지 않습니다.");
         if (action === "pause") await this.pause(w);
@@ -4332,6 +4342,90 @@ export class WorkflowEngine {
       else await this.resume(w, message.trim());
       return { ok: true as const, status: w.status, detail: w.detail };
     });
+  }
+  /**
+   * '작업 그만두기': the task leaves the active list for the archive list, and everything this plugin kept for it
+   * (child write protection, result delivery, development start, follow-up authority, handoff file, pending and inbox,
+   * reservations) is released. Git, files, worktrees and conversations are left exactly as they are.
+   * Called inside the serial queue.
+   */
+  private async abandon(w: Workflow) {
+    if (w.status === "completed") throw new Error("완료된 작업은 그만둘 수 없습니다. 보관 목록 정리를 사용하세요.");
+    // A push between its approval and its confirmed receipt must keep its record; the result settles it first.
+    const push = w.managedPush;
+    if ((push && (push.state === "running" || push.state === "checking")) ||
+        [...this.managedExecutions.values()].some(record => record.workflowId === w.id) ||
+        (w.managedRetry && this.managedChecking.has(w.managedRetry.requestId)))
+      throw new Error("관리형 푸시가 실행 중이거나 결과를 확인하고 있습니다. 푸시 결과가 확정된 뒤 그만둘 수 있습니다.");
+    const db = await this.db();
+    const previous = { workflows: db.workflows, archives: db.archives, version: db.version,
+      childWriteDeliveries: db.childWriteDeliveries ? { ...db.childWriteDeliveries } : undefined };
+    const delivery = this.resultDeliveries.get(w.id);
+    // A retired parallel parent's branch rows go with it; nothing else names this task.
+    db.workflows = db.workflows.filter(row => row.id !== w.id && row.parentId !== w.id);
+    const entry = this.archives.abandonedEntry(w, new Date(this.now()).toISOString());
+    db.archives = [...db.archives.filter(a => a.id !== w.id), entry]
+      .toSorted((a, b) => b.archivedAt.localeCompare(a.archivedAt))
+      .slice(0, 500);
+    // The same release as releaseSettledWriters: the last protection returns the state to format 1.
+    if (db.childWriteDeliveries?.[w.id]) {
+      const remaining = { ...db.childWriteDeliveries };
+      delete remaining[w.id];
+      if (Object.keys(remaining).length) db.childWriteDeliveries = remaining;
+      else {
+        delete db.childWriteDeliveries;
+        db.version = 1;
+      }
+    }
+    // An unstaged protected delivery must not be written for a task that is no longer listed.
+    this.resultDeliveries.delete(w.id);
+    try {
+      // The save drops the follow-up authority of every task no longer listed, and the start checkpoints it committed.
+      await this.save();
+    } catch (error) {
+      db.workflows = previous.workflows;
+      db.archives = previous.archives;
+      db.version = previous.version;
+      if (previous.childWriteDeliveries) db.childWriteDeliveries = previous.childWriteDeliveries;
+      else delete db.childWriteDeliveries;
+      if (delivery) this.resultDeliveries.set(w.id, delivery);
+      throw error;
+    }
+    // The state no longer names the task. What the save cannot reach is removed here; each removal is idempotent
+    // and a failure only leaves an unreferenced file behind.
+    for (const map of [this.coordinationHistory, this.pushReporters, this.tickFailures, this.scopeAttestations, this.savedHandoffs])
+      map.delete(w.id);
+    this.pendingTitles.delete(w.id);
+    const folder = path.dirname(this.store.file);
+    const files = [this.handoffPath(w)];
+    // Ids are checked before a path is built from them, as the stores do.
+    if (/^[A-Za-z0-9_-]+$/.test(w.id))
+      files.push(
+        // An active delivery and its history; a record that failed to restore is never staged, so no save prunes it.
+        path.join(folder, "result-delivery", w.id),
+        // A checkpoint this process never committed (one that failed to restore) is not known to the save.
+        path.join(folder, "development-start", w.id),
+        // An authority file this process never loaded (a stopped review) is not known to the save.
+        path.join(this.followUpVault(), w.id + ".json"), path.join(this.followUpVault(), w.id));
+    for (const file of files)
+      await rm(file, { recursive: true, force: true }).catch(error => console.error("role-workflow: abandon cleanup:", error));
+    return { ok: true as const, status: w.status, detail: ABANDONED };
+  }
+  /** Why a resume is certain to be refused now; undefined when it may proceed or that cannot be known. */
+  private async resumeRefusal(w: Workflow): Promise<string | undefined> {
+    if (w.status === "completed") return undefined;
+    if (deliveryRecoveryWait(w)) return DELIVERY_RECOVERY_REFUSAL;
+    if (isStartCheckpointGuard(w)) return START_CHECKPOINT_REFUSAL;
+    if (retiredParallel(w)) return RETIRED_REFUSAL;
+    // Only the automatic resume reads its members (checkResume); a running task offers pause instead.
+    if (!automates(w) || capabilities(w).standalone || w.status === "active") return undefined;
+    for (const member of [w.plan, w.execute, w.reviewer]) {
+      if (!member || (member === w.execute && member.workspaceId === null)) continue;
+      const snapshot = await this.port.inspect(member.id).catch(() => undefined);
+      if (snapshot === undefined) return undefined;
+      if (!snapshot || snapshot.archived) return MEMBER_ARCHIVED_REFUSAL;
+    }
+    return undefined;
   }
   requestRecovery(id: string, agentId: string) {
     return this.serial(async () => {

@@ -1,0 +1,243 @@
+// REQ-DS1-01 (server): '작업 그만두기' ends any unfinished task and releases what the plugin kept for it.
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { test } from "node:test";
+import { createRepoProbe } from "../server/git.ts";
+import { block, fixture } from "./brainstorm-fixture.mjs";
+import { answerMain, document, world } from "./follow-up-fixture.mjs";
+import { previousBuild } from "./previous-build.mjs";
+
+const worker = { provider: "claude", model: "builder", thinking: "high" };
+const exists = file => stat(file).then(() => true, () => false);
+const stored = async f => JSON.parse(await readFile(f.file, "utf8"));
+const row = async (f, id = f.id) => (await f.engine.db()).workflows.find(w => w.id === id);
+const view = async (f, id = f.id) => (await f.engine.list()).workflows.find(w => w.id === id);
+
+function git(f, ...args) {
+  return execFileSync("git", ["-C", f.dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
+}
+/** A contract 11 current-conversation delegation whose child assignment was sent: the folder is under child write protection. */
+async function protectedTask(t) {
+  const f = await fixture(t, { mode: "undecided", contract: 11, probe: createRepoProbe() });
+  git(f, "init", "-q", "-b", "main");
+  await writeFile(path.join(f.dir, ".git/info/exclude"), "*\n!A.txt\n");
+  git(f, "commit", "-qm", "Initial", "--allow-empty");
+  const branches = [{ id: "A", files: ["A.txt"], title: "A", dependsOn: [], difficulty: "보통" }];
+  f.port.currentDelegationAvailable = async (id, pick) => id === "A" && (!pick || pick.model === worker.model);
+  f.port.observeDelegatedChildren = async () => ({ kind: "observed", children: [] });
+  assert.equal(await f.engine.currentDelegationSupport(f.id), true);
+  const selection = { scope: "fixture change", workerChoice: worker, location: "current", mode: "single", branchDefault: null,
+    reviewChoice: null, placement: "wait", requestId: "start-1" };
+  assert.equal((await f.engine.startDevelopment(f.id, selection)).ok, true);
+  await answerMain(f, "plan", "plan", { riskLevel: "medium", branches });
+  const w = await row(f);
+  assert.equal(w.phase, "execute", w.detail);
+  assert.equal(w.pending.stage, "sent");
+  const db = await f.engine.db();
+  assert.equal(db.childWriteDeliveries?.[f.id], w.pending.id);
+  assert.equal(db.version, 2);
+  return f;
+}
+/** A second task on the same folder, enrolled from its own conversation. */
+async function neighbour(f) {
+  f.agents.set("B", { ...f.agents.get("A"), id: "B", workspaceId: "ws-b", status: "idle" });
+  await f.engine.enroll(f.agents.get("B"), f.config, {}, "federated", true, 6);
+  return (await f.engine.db()).workflows.find(w => w.plan?.id === "B");
+}
+
+test("AC-01/02/04: a protected, blocked task is abandoned and the folder no longer waits for it", async t => {
+  const f = await protectedTask(t);
+  const w = await row(f);
+  w.delegatedExecution.phase = "blocked";
+  w.status = "needs_input";
+  const other = await neighbour(f);
+  assert.equal((await f.engine.placementBlocker(other))?.id, f.id);
+  assert.equal((await f.engine.busyWriter(other))?.id, f.id);
+  const handoff = path.join(f.dir, "handoffs", `${f.id}.json`);
+  const start = path.join(f.dir, "development-start", f.id);
+  assert.equal(await exists(handoff), true);
+  assert.equal(await exists(start), true);
+  const sent = f.sent.length;
+
+  const reply = await f.engine.control(f.id, "abandon");
+  assert.equal(reply.ok, true);
+  assert.match(reply.detail, /그만두었습니다/);
+  assert.equal(await row(f), undefined);
+  assert.equal(await f.engine.placementBlocker(other), null);
+  assert.equal(await f.engine.busyWriter(other), null);
+  const db = await f.engine.db();
+  assert.equal(db.childWriteDeliveries, undefined);
+  assert.equal(db.version, 1);
+  const disk = await stored(f);
+  assert.equal(disk.version, 1);
+  assert.equal(disk.childWriteDeliveries, undefined);
+  assert.equal(disk.workflows.some(entry => entry.id === f.id), false);
+  const entry = disk.archives.find(a => a.id === f.id);
+  assert.equal(entry.abandoned, true);
+  assert.equal(entry.progress, "no_push");
+  assert.ok(entry.agentIds.includes("A"));
+  assert.equal(await exists(handoff), false);
+  assert.equal(await exists(start), false);
+  // AC-03: nothing was sent, archived or removed in Git.
+  assert.equal(f.sent.length, sent);
+  assert.equal(f.agents.get("A").archived, false);
+  assert.equal(git(f, "rev-list", "--count", "HEAD"), "1");
+
+  // The abandoned task never comes back: not on restart, not from a late reply of its conversation.
+  await f.restart();
+  assert.equal(await row(f), undefined);
+  assert.equal((await f.engine.db()).childWriteDeliveries, undefined);
+  assert.equal((await f.engine.list()).archives.find(a => a.id === f.id)?.abandoned, true);
+  f.agents.get("A").status = "idle";
+  await f.engine.ended("A", "late-turn", block("plan"), null);
+  await f.engine.tick();
+  assert.equal(await row(f), undefined);
+  assert.equal(f.sent.length, sent);
+  const survivor = await row(f, other.id);
+  assert.equal(await f.engine.placementBlocker(survivor), null);
+});
+
+test("AC-02: only the abandoned task's protection is released when another task still holds one", async t => {
+  const f = await protectedTask(t);
+  const db = await f.engine.db();
+  const w = await row(f);
+  // A second protected task on another folder, as validateChildWriteOwners accepts it.
+  const twin = structuredClone(w);
+  twin.id = "twin-task";
+  twin.number = 99;
+  twin.cwd = path.join(f.dir, "elsewhere");
+  db.workflows.push(twin);
+  db.childWriteDeliveries = { ...db.childWriteDeliveries, [twin.id]: twin.delegatedExecution.assignments[0].deliveryId };
+  await f.engine.control(f.id, "abandon");
+  assert.deepEqual(Object.keys((await f.engine.db()).childWriteDeliveries), [twin.id]);
+  const disk = await stored(f);
+  assert.equal(disk.version, 2);
+  assert.deepEqual(Object.keys(disk.childWriteDeliveries), [twin.id]);
+});
+
+test("AC-05: a failed save restores the task, its protection and the archive list", async t => {
+  const f = await protectedTask(t);
+  const before = await stored(f);
+  const write = f.engine.store.write;
+  f.engine.store.write = async () => { throw new Error("disk full"); };
+  await assert.rejects(f.engine.control(f.id, "abandon"), /disk full/);
+  const db = await f.engine.db();
+  assert.ok(await row(f));
+  assert.ok(db.childWriteDeliveries?.[f.id]);
+  assert.equal(db.version, 2);
+  assert.equal(db.archives.some(a => a.id === f.id), false);
+  assert.deepEqual(await stored(f), before);
+  assert.equal(await exists(path.join(f.dir, "handoffs", `${f.id}.json`)), true);
+  f.engine.store.write = write;
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+  assert.equal((await stored(f)).childWriteDeliveries, undefined);
+});
+
+test("AC-01/06: a result delivery safe wait refuses resume, says why, and can be abandoned", async t => {
+  const f = await fixture(t);
+  await f.engine.close();
+  const snapshot = await stored(f);
+  const original = snapshot.workflows[0];
+  snapshot.workflows[0] = { ...original, status: "needs_input", execute: null,
+    plan: { ...original.plan, id: `rollback-guard:${f.id}:plan`, workspaceId: null },
+    detail: `전달 보호 [result-delivery:v1:1:${"d".repeat(64)}]` };
+  const journal = path.join(f.dir, "result-delivery", f.id);
+  await mkdir(journal, { recursive: true });
+  await writeFile(path.join(journal, "1.json"), "{ damaged");
+  await f.restart(snapshot);
+  const shown = await view(f);
+  assert.match(shown.resumeRefusal, /^전달 복구 확인 필요/);
+  await assert.rejects(f.engine.control(f.id, "resume"), /전달 복구 확인 필요/);
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+  assert.equal(await row(f), undefined);
+  assert.equal(await exists(journal), false);
+  await f.restart();
+  assert.equal(await row(f), undefined);
+});
+
+test("AC-01/06: a task whose member conversation is archived says so and can be abandoned", async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  w.status = "paused";
+  assert.equal((await view(f)).resumeRefusal, undefined);
+  f.agents.get("A").archived = true;
+  assert.equal((await view(f)).resumeRefusal, "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.");
+  await assert.rejects(f.engine.control(f.id, "resume"), /보관되어 재개할 수 없습니다/);
+  w.status = "active";
+  assert.equal((await view(f)).resumeRefusal, undefined, "a running task offers pause, not resume");
+  w.status = "needs_input";
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+  assert.equal(await row(f), undefined);
+  assert.equal(f.agents.get("A").archived, true);
+});
+
+for (const [name, options] of [
+  ["an undecided contract 11 task", { mode: "undecided", contract: 11 }],
+  ["a single-conversation general task", { mode: "general", contract: 6 }],
+]) test(`AC-01: ${name} can be abandoned`, async t => {
+  const f = await fixture(t, options);
+  assert.ok(await row(f));
+  assert.equal((await view(f)).resumeRefusal, undefined);
+  const reply = await f.engine.control(f.id, "abandon");
+  assert.equal(reply.ok, true);
+  assert.equal(await row(f), undefined);
+  assert.equal((await stored(f)).archives.find(a => a.id === f.id)?.abandoned, true);
+});
+
+test("AC-01/06: a retired parallel task says it is retired and can be abandoned", async t => {
+  const f = await fixture(t);
+  await f.engine.close();
+  const snapshot = await stored(f);
+  snapshot.workflows.push({ ...structuredClone(snapshot.workflows[0]), id: "parallel-task", number: 90, parallel: { enabled: true } });
+  await f.restart(snapshot);
+  assert.match((await view(f, "parallel-task")).resumeRefusal, /지원이 끝난 예전 병렬개발/);
+  await assert.rejects(f.engine.control("parallel-task", "resume"), /지원이 끝난 예전 병렬개발/);
+  assert.equal((await f.engine.control("parallel-task", "abandon")).ok, true);
+  assert.equal(await row(f, "parallel-task"), undefined);
+  assert.ok(await row(f), "the other task stays");
+});
+
+test("AC-01: a task whose follow-up review is running is abandoned with its authority file", async t => {
+  const x = await world("general", t), { f } = x;
+  await x.submit([await document(f, "b.md", "b-본문")], "B 지시");
+  assert.ok((await x.follow()).stage);
+  const authority = path.join(f.dir, "follow-up", `${f.id}.json`);
+  assert.equal(await exists(authority), true);
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+  assert.equal(await exists(authority), false);
+  await f.restart();
+  assert.equal(await row(f), undefined);
+});
+
+test("the state an abandon writes is read by the previous build", async t => {
+  const f = await fixture(t);
+  const other = await neighbour(f);
+  await f.engine.control(f.id, "abandon");
+  const previous = await previousBuild("ed6d0d45ac31b837ec50cc6cf674e3558634ab29");
+  t.after(() => previous.dispose());
+  await f.restart(undefined, previous.WorkflowEngine);
+  const listed = await f.engine.list();
+  assert.deepEqual(listed.workflows.map(w => w.id), [other.id]);
+  assert.equal(listed.archives.find(a => a.id === f.id)?.progress, "no_push");
+});
+
+test("AC-01: a completed task is refused", async t => {
+  const f = await fixture(t);
+  (await row(f)).status = "completed";
+  await assert.rejects(f.engine.control(f.id, "abandon"), /완료된 작업은 그만둘 수 없습니다/);
+  assert.ok(await row(f));
+});
+
+for (const state of ["running", "checking"]) test(`AC-03: a managed push that is ${state} refuses abandon`, async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  w.managedPush = { id: randomUUID(), workflowId: f.id, epoch: 0, state, createdAt: "", updatedAt: "", approvedAt: null, targets: [], error: "" };
+  await assert.rejects(f.engine.control(f.id, "abandon"), /관리형 푸시가 실행 중/);
+  assert.ok(await row(f));
+  w.managedPush = { ...w.managedPush, state: "prepared" };
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true, "a prepared push does not hold the task");
+});

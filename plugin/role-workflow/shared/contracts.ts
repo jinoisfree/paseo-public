@@ -75,6 +75,8 @@ export const archiveEntrySchema = z.object({
   workspaceIds: z.array(z.string()),
   agentIds: z.array(z.string()),
   archivedAt: z.string(),
+  /** Set only on a task the user ended unfinished with '작업 그만두기'; older entries omit it. */
+  abandoned: z.literal(true).optional(),
 });
 export type ArchiveEntry = z.infer<typeof archiveEntrySchema>;
 export const archiveCandidateSchema = archiveEntrySchema.omit({ archivedAt: true }).extend({
@@ -200,6 +202,8 @@ export const workflowViewSchema = recoveryViewSchema.extend({
   generalTransition: z.boolean().default(false),
   deliveryUnconfirmed: z.boolean().default(false),
   quotaWaiting: z.boolean().default(false),
+  /** Why a resume is certain to be refused now (protected safe wait, archived member conversation, retired task); omitted otherwise. */
+  resumeRefusal: z.string().optional(),
 });
 const runtimeCopyStatusSchema = z.object({
   state: z.enum(["ok", "drift", "unknown"]),
@@ -302,7 +306,8 @@ export const control = defineRpc({
   name: "workflow.control",
   input: z.object({
     id: z.string(),
-    action: z.enum(["pause", "resume", "general", "resend", "retry_compaction"]),
+    /** "abandon" ends any unfinished task: its records and protections are released, files and conversations stay. */
+    action: z.enum(["pause", "resume", "general", "resend", "retry_compaction", "abandon"]),
     message: z.string().max(30000).default(""),
   }),
   output: z.object({

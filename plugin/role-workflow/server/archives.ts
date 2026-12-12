@@ -83,6 +83,14 @@ export class Archives {
       archivedAt,
     };
   }
+  /**
+   * The archive row of a task the user ended unfinished. The stored progress keeps the values every
+   * build reads (an unfinished task is recorded as "no_push"); `abandoned` tells the two apart.
+   */
+  abandonedEntry(w: Workflow, archivedAt: string): ArchiveEntry {
+    const progress = w.progress === "done" || w.progress === "pushed" ? w.progress : "no_push";
+    return { ...this.archiveEntry(w, archivedAt), progress, abandoned: true };
+  }
   async collectArchived(w: Workflow): Promise<boolean> {
     const members = [w.plan, w.execute, w.reviewer].filter((m) => m !== null);
     if (!isFinished(w) || !members.length) return false;
