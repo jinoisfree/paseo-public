@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
+import type { RpcOutput } from "@getpaseo/plugin";
 import {
   status,
   configure,
@@ -53,14 +53,8 @@ const recoveryMetrics = [
   ["manuallyRedelivered", "수동 재전달"],
 ] as const;
 
-const ABANDON_WARNING = "파일과 커밋은 그대로 남습니다. 이 작업 기록은 보관되고 되살릴 수 없습니다.";
-// TEMP(dev-structure-v2 AS): remove once shared/contracts.ts has the "abandon" action and `resumeRefusal` (use act / w.resumeRefusal directly).
-type ControlInput = RpcInput<typeof control>;
-type ControlCall = (input: Omit<ControlInput, "action"> & { action: ControlInput["action"] | "abandon" }) => Promise<RpcOutput<typeof control>>;
-const resumeRefusalOf = (w: object) => {
-  const value = (w as { resumeRefusal?: unknown }).resumeRefusal;
-  return typeof value === "string" && value ? value : undefined;
-};
+const ABANDON_WARNING =
+  "파일과 커밋은 그대로 남습니다. 이 작업 기록은 보관되고 되살릴 수 없습니다. 이 작업의 대화나 하위 에이전트가 아직 실행 중이면 먼저 멈춘 뒤 그만두세요.";
 
 /** An empty or non-numeric entry stays invalid instead of silently becoming 0. */
 const typedNumber = (value: string) => (value.trim() === "" ? NaN : Number(value));
@@ -304,7 +298,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   async function abandon(id: string) {
     setPending(true);
     try {
-      const result = await (act as ControlCall)({ id, action: "abandon", message: "" });
+      const result = await act({ id, action: "abandon", message: "" });
       setAbandoning((previous) => ({ ...previous, [id]: { text: result.detail, failed: false } }));
       // The row leaves the active list once the server archives it, so the answer is kept as the notice too.
       if (result.detail) setNotice(result.detail);
@@ -857,7 +851,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
       )}
       {visibleWorkflows.map((w) => {
         // The server says when a resume is certain to be refused; then the row explains why instead of offering it.
-        const refusal = resumeRefusalOf(w);
+        const refusal = w.resumeRefusal;
         return (
         <View key={w.id} testID={`workflow-${w.id}`} style={s.card}>
           <Text style={s.title}>

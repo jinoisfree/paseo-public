@@ -7,7 +7,8 @@ import { chromium } from "playwright";
 
 // REQ-DS1-01.AC-07/AC-08: every unfinished task row offers '작업 그만두기' behind one confirmation, and a resume the
 // server is certain to refuse is replaced by its reason. Observes the real dashboard screen with fake RPCs.
-const WARNING = "파일과 커밋은 그대로 남습니다. 이 작업 기록은 보관되고 되살릴 수 없습니다.";
+const WARNING =
+  "파일과 커밋은 그대로 남습니다. 이 작업 기록은 보관되고 되살릴 수 없습니다. 이 작업의 대화나 하위 에이전트가 아직 실행 중이면 먼저 멈춘 뒤 그만두세요.";
 
 let server, browser;
 before(async () => {
@@ -25,11 +26,9 @@ import { settingsSchema, workflowViewSchema } from './shared/contracts';
 const base = { number: 1, title: '작업', cwd: '/example/repo', status: 'paused', phase: 'plan', cycles: 0, turns: 0,
   detail: '멈춤', updatedAt: '2026-12-11', planAgentId: 'planner', executeAgentId: null, planGeneration: 1,
   executeGeneration: 1, planCompactions: 0, executeCompactions: 0, planUsage: null, executeUsage: null };
-// resumeRefusal is kept beside the parsed view so the screen sees it whether or not the schema knows it yet.
 window.setState = rows => {
   window.state = { settings: settingsSchema.parse({}), settingsRevision: 0, federation: { available: true, reason: null },
-    workflows: rows.map(row => ({ ...workflowViewSchema.parse({ ...base, ...row }),
-      ...(row.resumeRefusal ? { resumeRefusal: row.resumeRefusal } : {}) })),
+    workflows: rows.map(row => workflowViewSchema.parse({ ...base, ...row })),
     error: null, devices: 0,
     runtimeCopy: { state: 'ok', root: null, branch: null, dirty: 0, ahead: 0, worktrees: 0, reasons: [] } };
 };
