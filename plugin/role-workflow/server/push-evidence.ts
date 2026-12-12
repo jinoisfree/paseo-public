@@ -15,6 +15,8 @@ export interface TurnEvidence {
   report: string;
   changed: boolean;
   pushes: PushExecution[];
+  /** A file edit or commit came after the turn's last assistant message (its report). */
+  changedAfterReport?: boolean;
 }
 
 /** Tokenize quoted arguments and simple command lists, without executing shell syntax. */
@@ -395,23 +397,34 @@ export function turnEvidence(
   const known = new Map<string, RemoteRef>();
   const deferred = new Map<PushExecution, number>();
   let preflight: PushPreflight | null = null;
+  let reportAt = -1;
+  let changedAt = -1;
   for (const [index, item] of items.entries()) {
-    if (item.type === "assistant_message") evidence.report = item.text;
+    if (item.type === "assistant_message") {
+      evidence.report = item.text;
+      reportAt = index;
+    }
     if (item.type !== "tool_call") continue;
     const previous = preflight;
     preflight = pushPreflight(item, index, defaultCwd);
     // Only the immediately following tool may consume this observation. It never
     // enters known/deferred, so later queries cannot retroactively prove a push.
+    const changedBefore = evidence.changed;
+    evidence.changed = false;
     shellEvidence(evidence, item, known, deferred, index, defaultCwd, previous);
+    if (evidence.changed) changedAt = index;
+    evidence.changed ||= changedBefore;
     const attempt = rejectedPush(item, defaultCwd);
     if (attempt) evidence.pushes.push(attempt);
     if (item.status !== "completed" || item.error) continue;
     if (item.detail.type === "edit" || item.detail.type === "write") {
       evidence.changed = true;
+      changedAt = index;
       evidence.pushes = [];
       known.clear();
     }
   }
+  if (changedAt > reportAt) evidence.changedAfterReport = true;
   // A separate verification command often follows an already-current or first branch push.
   // Resolve only from a later observation in this turn, never the current checkout's HEAD.
   for (const execution of evidence.pushes) {

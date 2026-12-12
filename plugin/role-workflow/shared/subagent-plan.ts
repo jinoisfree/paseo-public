@@ -99,7 +99,8 @@ const legacySubagentRunSchema = z.object({
   effort: z.string().trim().max(40).default(""),
   files: z.array(fileSchema).max(200),
 }).strict();
-const MAX_REPORTED_RUNS = 60;
+/** One run per stored branch (MAX_STORED_BRANCHES); a longer report is compared up to this count. */
+export const MAX_REPORTED_RUNS = 60;
 export const legacySubagentRunReportSchema = z.array(legacySubagentRunSchema).max(MAX_REPORTED_RUNS);
 export const subagentRunSchema = legacySubagentRunSchema.extend({
   // One run can own all paths from the Git evidence collector (server/git.ts).

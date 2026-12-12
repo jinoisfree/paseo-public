@@ -180,6 +180,8 @@ export const workflowViewSchema = recoveryViewSchema.extend({
   detail: z.string(),
   updatedAt: z.string(),
   progress: z.enum(["plan", "active", "done", "pushed", "no_push"]).default("active"),
+  /** Present (true) only while the task waits for the user's push approval; a finished task can still be abandoned then. */
+  pushApprovalPending: z.boolean().optional(),
   planAgentId: z.string().nullable(),
   executeAgentId: z.string().nullable(),
   planGeneration: z.number(),

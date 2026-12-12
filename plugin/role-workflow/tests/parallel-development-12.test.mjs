@@ -10,6 +10,8 @@ import { WorkflowEngine } from "../server/engine.ts";
 import { applySelectionBatch } from "../server/executor-selection.ts";
 import { createRepoProbe } from "../server/git.ts";
 import { PARALLEL_PLAN, SELF_RESULT_NUDGE } from "../server/start-instructions.ts";
+import { capabilities } from "../shared/capabilities.ts";
+import { parseDecision } from "../shared/decision.ts";
 import { executorSelectionSchema } from "../shared/executor-selection.ts";
 import { reviewSelectionSchema } from "../shared/plan-review.ts";
 import { subagentStateSchema } from "../shared/subagent-plan.ts";
@@ -395,4 +397,221 @@ test("(k) after a restart the run continues from the same point", async t => {
   assert.equal(w.pushApprovalPending, true);
   assert.equal(w.status, "needs_input");
   assert.equal(w.scopeWarning, undefined);
+});
+
+// Stage 2 fixes (independent review): nothing below may leave the task in a wait it cannot leave or drop a report.
+const FOLLOW_UP_SKIPPED = "병렬개발에서는 후속 계획 검증을 하지 않습니다. 재계획은 바로 시작 지시로 이어집니다.";
+const RESULT_STOP = "병렬개발 결과에 푸시 대상이 없습니다. 대화에서 커밋과 푸시 대상을 보고하게 하거나 재개하세요.";
+/** Ends the planning conversation's turn with `text`, answering the sent message when there is one. */
+async function reply(f, text, evidence) {
+  const w = await f.live();
+  f.agents.get("A").status = "idle";
+  const key = `reply-${f.sent.length}-${Math.random()}`, messageId = w.pending?.stage === "sent" ? w.pending.id : undefined;
+  f.histories.set("A", { text, key, failed: null, messageIds: messageId ? [messageId] : [], evidence });
+  await f.engine.ended("A", key, text, null, "", false, "", false, messageId ? [messageId] : [], evidence);
+  await f.settle();
+}
+/** A turn of the planning conversation that neither its lifecycle event nor its history links to the sent message. */
+async function aside(f, status, extra = {}) {
+  f.agents.get("A").status = "idle";
+  const key = `aside-${f.sent.length}-${Math.random()}`, text = block(status, extra);
+  f.histories.set("A", { text, key, failed: null, messageIds: [] });
+  // The user typed this turn's request: an empty one would be read as the in-flight message's own turn (carries).
+  await f.engine.ended("A", key, text, null, "", false, "사용자가 대화에 직접 입력한 요청", false, []);
+  await f.settle();
+}
+
+test("fix 1: a re-plan with followUpReview is an ordinary new start that says so, never a follow-up review wait", async t => {
+  for (const review of [true, false]) {
+    const { f } = await started(t, { count: 2, review });
+    const before = f.sent.length;
+    await answerMain(f, "plan", "plan", { branches: branches(3, "C"), next: "작업 ID: fixture\n재계획 구현",
+      followUpReview: { documents: [], scope: "within" } });
+    const w = await f.live();
+    assert.equal(capabilities(w).followUpReview, false);
+    assert.equal(w.followUp ?? null, null, "no follow-up generation");
+    noMismatch(w);
+    assert.equal(w.status, "active", w.detail);
+    assert.equal(f.sent.length, before + 1, "one new start instruction");
+    assert.equal(f.sent.at(-1).id, "A");
+    assert.ok(f.sent.at(-1).prompt.includes(START));
+    assert.ok(f.sent.at(-1).prompt.includes("재계획 구현"));
+    assert.equal(w.pending.instruction, true);
+    assert.equal(w.subagents.plan.branches[0].id, "C0");
+    assert.ok(w.detail.includes(FOLLOW_UP_SKIPPED), w.detail);
+    await f.engine.tick();
+    await f.settle();
+    assert.equal(f.sent.length, before + 1, "the start is not repeated");
+  }
+  // Earlier contracts and 교차개발 keep the follow-up review.
+  assert.equal(capabilities({ contract: 11, mode: "federated" }).followUpReview, true);
+  assert.equal(capabilities({ contract: 12, mode: "federated", startChoice: { method: "cross" } }).followUpReview, true);
+  assert.equal(capabilities({ contract: 12, mode: "federated", startChoice: null }).followUpReview, true);
+});
+
+test("fix 2: decisions while the start instruction is still queued replace it instead of being absorbed", async t => {
+  const { f } = await prepared(t);
+  f.agents.set("B", { ...f.agents.get("A"), id: "B", workspaceId: "ws-b", status: "idle" });
+  const other = await f.engine.enroll(f.agents.get("B"), f.config, {}, "federated", true, 12, "두 번째 요청");
+  await begin(f);
+  await begin(f, { id: other });
+  await answer(f, other, "plan", { branches: branches(2, "E") });
+  await answer(f, f.id, "plan", { branches: branches(2) });
+  let a = await byId(f, f.id);
+  assert.equal(a.pending.stage, "queued", "B holds the folder");
+  // A new plan from A's own conversation while its start waits: the waiting start becomes the new plan's.
+  await answer(f, f.id, "plan", { branches: branches(3, "C"), next: "작업 ID: fixture\n대기 중 새 계획" });
+  a = await byId(f, f.id);
+  noMismatch(a);
+  assert.equal(a.pending?.stage, "queued", a.detail);
+  assert.equal(a.pending.instruction, true);
+  assert.ok(a.pending.prompt.includes("대기 중 새 계획"), a.pending.prompt);
+  assert.equal(a.subagents.plan.branches[0].id, "C0");
+  // A question while the start waits stops for the user; the old start never goes out later.
+  await answer(f, f.id, "input", { summary: "질문", next: "범위를 확인해 주세요" });
+  a = await byId(f, f.id);
+  assert.equal(a.status, "needs_input");
+  assert.equal(a.pending, null);
+  assert.equal(a.detail, "범위를 확인해 주세요");
+  await answer(f, other, "input", { summary: "질문", next: "확인해 주세요" });
+  await f.engine.tick();
+  await f.settle();
+  assert.ok(!f.sent.some(row => row.id === "A" && row.prompt.includes(START)), "no start went to A");
+});
+
+test("fix 2: a decision whose turn does not carry the sent message is the current decision, never a preserved plan issue", async t => {
+  const { f } = await started(t, { count: 2 });
+  await aside(f, "plan", { branches: branches(3, "C"), next: "작업 ID: fixture\n수신 기록 없는 새 계획" });
+  let w = await f.live();
+  assert.equal(w.planIssue, null);
+  assert.equal(w.status, "active", w.detail);
+  assert.ok(f.sent.at(-1).prompt.includes(START));
+  assert.ok(f.sent.at(-1).prompt.includes("수신 기록 없는 새 계획"));
+  assert.equal(w.subagents.plan.branches[0].id, "C0");
+  const sends = f.sent.length;
+  await aside(f, "result", { summary: "결과" });
+  w = await f.live();
+  assert.equal(f.sent.length, sends + 1);
+  assert.ok(f.sent.at(-1).prompt.includes(SELF_RESULT_NUDGE));
+  assert.equal(w.planIssue, null);
+});
+
+test("fix 3: a complete whose push targets were not taken is corrected once, then waits with the reason; it never completes", async t => {
+  const { f } = await started(t, { count: 2 });
+  const invalid = `구현을 마쳤습니다.\n푸시대상: [잘못된 형식]\n${block("complete", { summary: "완료" })}`;
+  await reply(f, invalid);
+  let w = await f.live();
+  assert.equal(w.status, "active", w.detail);
+  const correction = f.sent.at(-1);
+  assert.equal(correction.id, "A");
+  assert.ok(correction.prompt.includes("푸시 대상을 받지 못했습니다: 푸시대상 형식이 올바르지 않습니다. 고쳐서 다시 보고하세요."), correction.prompt);
+  assert.ok(!correction.prompt.includes("참고(푸시 대상)"), "the correction carries the reason; no second note");
+  const sends = f.sent.length;
+  await reply(f, invalid);
+  w = await f.live();
+  assert.notEqual(w.status, "completed");
+  assert.equal(w.status, "needs_input");
+  assert.equal(w.asker, null, "a plain resume is a way out");
+  assert.match(w.detail, /푸시 대상을 받지 못했습니다: 푸시대상 형식이 올바르지 않습니다/);
+  assert.equal(f.sent.length, sends, "no second correction");
+  // The ways out: a resume asks the conversation again, and a valid report then waits for the approval.
+  await f.engine.control(f.id, "resume");
+  await f.settle();
+  w = await f.live();
+  assert.equal(w.selfRepair, undefined);
+  assert.equal(f.sent.length, sends + 1);
+  const head = await commit(f, { "B0.txt": "B0" });
+  await answerMain(f, "plan", "complete", { summary: "완료", pushTargets: [{ repository: f.dir, remote: "origin", branch: "main", commit: head }] });
+  w = await f.live();
+  assert.equal(w.pushApprovalPending, true);
+  assert.equal(w.status, "needs_input");
+});
+
+test("fix 3: valid targets kept from a lowered wait reopen the approval instead of completing without the push", async t => {
+  const { f } = await started(t, { count: 2 });
+  const head = await commit(f, { "B0.txt": "B0" });
+  await answerMain(f, "plan", "result", { summary: "커밋", pushTargets: [{ repository: f.dir, remote: "origin", branch: "main", commit: head }] });
+  let w = await f.live();
+  assert.equal(w.pushApprovalPending, true);
+  // The user carries on in the conversation: the structured wait gives way to the queued message, the targets stay.
+  await f.engine.control(f.id, "resume", "통합 시험을 한 번 더 돌리세요");
+  await f.settle();
+  w = await f.live();
+  assert.equal(w.pushApprovalPending, false, w.detail);
+  assert.deepEqual(w.pushTargets.map(row => row.commit), [head]);
+  await answerMain(f, "plan", "complete", { summary: "완료" });
+  w = await f.live();
+  assert.notEqual(w.status, "completed");
+  assert.equal(w.pushApprovalPending, true);
+  assert.equal(w.status, "needs_input");
+});
+
+test("fix 4: a second result in a row without targets stops for the user; another decision and a resume reset the count", async t => {
+  const { f } = await started(t, { count: 2 });
+  await answerMain(f, "plan", "result", { summary: "1" });
+  assert.ok(f.sent.at(-1).prompt.includes(SELF_RESULT_NUDGE));
+  let sends = f.sent.length;
+  await answerMain(f, "plan", "result", { summary: "2" });
+  let w = await f.live();
+  assert.equal(f.sent.length, sends, "no second nudge");
+  assert.equal(w.status, "needs_input");
+  assert.equal(w.asker, null);
+  assert.ok(w.detail.startsWith(RESULT_STOP), w.detail);
+  await f.engine.control(f.id, "resume");
+  await f.settle();
+  sends = f.sent.length;
+  await answerMain(f, "plan", "result", { summary: "3" });
+  assert.equal(f.sent.length, sends + 1);
+  assert.ok(f.sent.at(-1).prompt.includes(SELF_RESULT_NUDGE), "the resume reset the count");
+  await answerMain(f, "plan", "continue", { next: "이어서" });
+  sends = f.sent.length;
+  await answerMain(f, "plan", "result", { summary: "4" });
+  w = await f.live();
+  assert.equal(f.sent.length, sends + 1);
+  assert.ok(f.sent.at(-1).prompt.includes(SELF_RESULT_NUDGE), "the continue reset the count");
+  assert.equal(w.status, "active");
+});
+
+test("fix 5: thirteen and sixty branches start; sixty-one is a plan error the planner is asked once to correct", async t => {
+  assert.equal(parseDecision(block("plan", { branches: branches(61) })).branches.length, 61, "the parser never refuses a count");
+  for (const count of [13, 60]) {
+    const { f } = await started(t, { count });
+    assert.equal((await f.live()).subagents.plan.branches.length, count);
+  }
+  const { f } = await prepared(t);
+  await begin(f);
+  await answerMain(f, "plan", "plan", { branches: branches(61) });
+  let w = await f.live();
+  assert.equal(w.status, "active", w.detail);
+  assert.equal(w.pending?.role, "plan");
+  assert.match(w.pending.prompt, /병렬개발 갈래 계획 오류/);
+  assert.doesNotMatch(w.pending.prompt, /필드 오류/);
+  await answerMain(f, "plan", "plan", { branches: branches(61) });
+  w = await f.live();
+  assert.equal(w.status, "needs_input");
+  assert.match(w.detail, /병렬개발 갈래 계획 오류/);
+});
+
+test("fix 6: the catalog warning written while the start is prepared stays with the start and its scope comparison", async t => {
+  const { f } = await prepared(t);
+  await begin(f);
+  const models = f.port.models;
+  let broken = false;
+  f.port.models = async (...args) => { if (broken) throw new Error("catalog down"); return models(...args); };
+  const check = f.engine.checkedSubagentChoices.bind(f.engine);
+  f.engine.checkedSubagentChoices = async (...args) => {
+    broken = true;
+    try { return await check(...args); } finally { broken = false; }
+  };
+  await answerMain(f, "plan", "plan", { branches: branches(2) });
+  let w = await f.live();
+  assert.equal(w.phase, "execute", w.detail);
+  assert.match(w.scopeWarning ?? "", /^범위 경고: 갈래 B0, B1의 모델·추론을 카탈로그에서 확인하지 못해/);
+  assert.equal((await f.engine.list()).workflows[0].scopeWarning, w.scopeWarning);
+  const head = await commit(f, { "B0.txt": "B0", "X.txt": "outside" });
+  await answerMain(f, "plan", "input", { summary: "구현 완료", pushTargets: [{ repository: f.dir, remote: "origin", branch: "main", commit: head }] });
+  w = await f.live();
+  assert.match(w.scopeWarning, /^범위 경고: 갈래 B0, B1의 모델·추론/);
+  assert.match(w.scopeWarning, /X\.txt/);
+  assert.equal(w.pushApprovalPending, true);
 });

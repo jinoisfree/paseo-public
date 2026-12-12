@@ -10,14 +10,15 @@ export function contract11(w: { contract?: number }) {
 }
 
 /** Persisted contracts are capabilities, never a reason to migrate an existing conversation. */
-export function capabilities(w: { contract?: number; mode: string }) {
+export function capabilities(w: { contract?: number; mode: string; startChoice?: { method?: string } | null }) {
   const current = (w.contract ?? 1) >= 4;
   const splitGeneral = w.contract === 3 && w.mode === "general";
   return {
     current,
     planReview: (w.contract ?? 1) >= 7 && w.mode === "federated",
     // Contract 9 reviews the planner's later plans with the stored reviewer before the executor sees them.
-    followUpReview: (w.contract ?? 1) >= 9 && w.mode === "federated",
+    // Contract 12 병렬개발 has no executor to protect: a later plan is its own new start instruction.
+    followUpReview: (w.contract ?? 1) >= 9 && w.mode === "federated" && !(w.contract === 12 && w.startChoice?.method === "parallel"),
     brainstorm: (w.contract ?? 1) >= 6 && w.mode === "undecided",
     firstPlanGate: (w.contract ?? 1) >= 6 && w.mode === "federated",
     splitGeneral,

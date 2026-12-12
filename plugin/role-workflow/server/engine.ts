@@ -95,6 +95,8 @@ import { coordinationAckSchema, coordinationAnswerSchema, coordinationSubmitSche
 import { authorizeCoordinationEvent, completeCoordinationEffect, emptyCoordination, hasPendingCoordination, sameCoordinationKey, transitionCoordination, type CoordinationCaller } from "./executor-coordination";
 import { SELF_RESULT_NUDGE, parallelRun } from "./start-instructions";
 import { scopeWarnings } from "../shared/subagent-plan";
+import { MAX_REPORTED_RUNS } from "../shared/subagent-plan";
+import { abandonable } from "../shared/workflow-list";
 
 // Older engines strip evidence when saving. The marker blocks HEAD comparison
 // in older engines and distinguishes the lost baseline from a legacy task.
@@ -181,6 +183,17 @@ const workflowSchema = z.object({
   startChoice: startChoiceSchema.optional(),
   /** Contract 12 병렬개발: changed files outside the plan, recorded as a warning that never blocks. */
   scopeWarning: z.string().optional(),
+  /**
+   * Contract 12: the start screen's model the catalog could not confirm at this plan's delivery. It never stops the
+   * task; it is shown first in scopeWarning and carried to 교차개발's review. Cleared when the next plan is delivered.
+   */
+  catalogWarning: z.string().optional(),
+  /**
+   * Contract 12 병렬개발: the host's last correction of a report ("targets": a complete whose push targets were not
+   * taken, "result": a result without targets). The same report once more stops for the user instead of another
+   * message; any other decision and a manual resume clear it.
+   */
+  selfRepair: z.object({ kind: z.enum(["targets", "result"]), reason: z.string() }).optional(),
   delegatedExecution: delegatedExecutionSchema.optional(),
   selection: executorSelectionSchema.nullable().default(null),
   planIssue: z.object({ response: inboxSchema, pendingId: z.string(), reason: z.string() }).nullable().default(null),
@@ -414,6 +427,17 @@ const SCOPE_WARNING = "범위 경고: ";
 const SCOPE_UNKNOWN = "범위 확인 불가: 시작 지시 때의 Git 기준과 비교하지 못했습니다.";
 const SELF_EARLY_RESULT = "병렬개발 시작 지시 전에 결과 보고가 왔습니다. 계획을 branches가 있는 plan 상태 블록으로 내면 시작 지시를 보냅니다. 대화에서 이어가세요.";
 const SELF_PUSH_WAIT = "병렬개발 결과의 푸시 대상 확인에서 승인하세요. 승인 전에는 완료로 처리하지 않습니다.";
+/** 병렬개발 never runs a follow-up plan review: the field is not dropped silently (design-stage2 fix 1). */
+const SELF_FOLLOW_UP_SKIPPED = "병렬개발에서는 후속 계획 검증을 하지 않습니다. 재계획은 바로 시작 지시로 이어집니다.";
+const SELF_RESULT_STOP = "병렬개발 결과에 푸시 대상이 없습니다. 대화에서 커밋과 푸시 대상을 보고하게 하거나 재개하세요.";
+/** The correction sent once (and the stop after it) for push targets the host could not take. */
+const targetsRefused = (reason: string) => `푸시 대상을 받지 못했습니다: ${reason.replace(/[.\s]+$/, "")}. 고쳐서 다시 보고하세요.`;
+/** The response reports push targets, in a '푸시대상:' line or its state block, readable or not. */
+function reportsTargets(text: string) {
+  const prose = proseArtifacts(text);
+  if (prose.invalidTargets || prose.pushTargets) return true;
+  try { return !!parseDecision(text).pushTargets; } catch { return false; }
+}
 const DELIVERY_RECOVERY_REFUSAL = "전달 복구 확인 필요: 구현 결과 전달 기록을 복구하지 못해 이 작업을 진행하지 않습니다. 기록은 보존됩니다.";
 const RETIRED_REFUSAL = "지원이 끝난 예전 병렬개발 작업은 이어서 진행할 수 없습니다. 기록과 worktree는 보존됩니다.";
 /** The resume refusal of a development start whose checkpoint could not be restored (control refuses it as retired). */
@@ -962,6 +986,11 @@ export class WorkflowEngine {
    * the review instruction queued in the same step. Never stored: the queued prompt and the detail carry the note.
    */
   private readonly scopeAttestations = new Map<string, string[]>();
+  /**
+   * 병렬개발 start instructions (by task, the pending id) queued from a re-plan whose followUpReview was ignored: the
+   * start's detail says so once. Never stored; the detail set when the plan arrived says it too.
+   */
+  private readonly skippedFollowUps = new Map<string, string>();
   private readonly scopeCache = new Map<string, Promise<string>>();
   private readonly managedRunner: ManagedPushRunner;
   private readonly managedExecutions = new Map<string, ManagedPush>();
@@ -1065,6 +1094,7 @@ export class WorkflowEngine {
     save: () => this.save(),
     touch: (w, detail) => this.touch(w, detail),
     settings: () => this.settings(),
+    catalogWarning: (w, warning) => this.noteCatalogWarning(w, warning),
   });
   private readonly compaction = new Compaction({
     port: () => this.port,
@@ -1174,7 +1204,8 @@ export class WorkflowEngine {
     if (!marker || !screenStart(guard) || guard.plan?.id !== guardId(guard.id, "plan"))
       throw new Error("개발 시작 복구 작업 표지가 다릅니다.");
     const restored = workflowSchema.parse(await this.startCheckpoints.read(guard.id, marker[1]));
-    if (restored.id !== guard.id || restored.contract !== guard.contract || !started(restored) ||
+    // Contract 12 rows are kept here from enrollment on (save), so an undecided one restores as it was.
+    if (restored.id !== guard.id || restored.contract !== guard.contract || !(started(restored) || restored.contract === 12) ||
         restored.projectId !== guard.projectId || restored.cwd !== guard.cwd || inertRecord(restored))
       throw new Error("개발 시작 복구 기록의 작업이 다릅니다.");
     return restored;
@@ -1373,7 +1404,8 @@ export class WorkflowEngine {
   /** Hands the passed plan to the flow's own path; true only when the executor's instruction is really queued. */
   private async followUpEnact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean> {
     await this.plan(w, d, `${d.summary}\n${d.handoff}\n검증:\n${d.checks.join("\n")}`, inbox, false);
-    const queued = directsChildren(w)
+    // A start the planning conversation runs itself (contract 11 direction, 병렬개발) is queued to the planner.
+    const queued = directsChildren(w) || selfBuilds(w)
       ? w.pending?.role === "plan" && w.pending.instruction && w.pending.prompt.includes(d.next)
       : w.pending?.role === "execute" && w.pending.prompt.startsWith(d.next);
     // The executor's text carries the fixed copies; the flow still compares against the planner's own instruction.
@@ -1536,7 +1568,9 @@ export class WorkflowEngine {
       if (inertRecord(w)) return w;
       const delivery = this.resultDeliveries.get(w.id);
       let startGuard: Workflow | undefined;
-      if (screenStart(w) && started(w)) {
+      // A contract 12 row is protected before its start too: an earlier build would otherwise offer it the contract 10
+      // method card or drive its undecided row as federated work.
+      if (screenStart(w) && (started(w) || w.contract === 12)) {
         const hash = await this.startCheckpoints.stage(withoutEmptyOptionals(w));
         stagedStarts.set(w.id, hash);
         const marker = `[development-start:v1:${hash}]`;
@@ -1548,6 +1582,8 @@ export class WorkflowEngine {
           delete startGuard.startChoice;
           delete startGuard.subagents;
           delete startGuard.scopeWarning;
+          delete startGuard.catalogWarning;
+          delete startGuard.selfRepair;
         }
       }
       if (delivery) {
@@ -2345,8 +2381,11 @@ export class WorkflowEngine {
       const accepted = reported && !w.invalidTargets && w.pushTargets.length > 0;
       // A structured report waiting for the user is an approval request whatever its wording.
       // 병렬개발 has no reviewer between its result and the user, so a result with targets asks for approval too.
-      const requested = accepted && !!decision?.pushTargets?.length &&
-        (decision.status === "input" || decision.status === "complete" || selfBuilds(w) && decision.status === "result") &&
+      // Contract 12 단독개발: valid targets in the turn's last response ask for approval whatever the wording, unless the
+      // turn changed files after that response (the user's approval stays the gate).
+      const soloRequest = startMethod(w) === "solo" && !evidence?.changedAfterReport;
+      const requested = accepted && (soloRequest || !!decision?.pushTargets?.length &&
+        (decision.status === "input" || decision.status === "complete" || selfBuilds(w) && decision.status === "result")) &&
         this.approvalOpen(w);
       const prior = w.progress === "plan" ? "plan" : "active";
       await this.capturePushEvidence(
@@ -2689,6 +2728,7 @@ export class WorkflowEngine {
         ...(refusals.get(w.id) ? { resumeRefusal: refusals.get(w.id) } : {}),
         updatedAt: w.updatedAt,
         progress: w.progress,
+        ...(w.pushApprovalPending ? { pushApprovalPending: true } : {}),
         planAgentId: w.plan?.id ?? null,
         executeAgentId: w.execute?.id ?? null,
         planGeneration: w.plan?.generation ?? 0,
@@ -4602,7 +4642,8 @@ export class WorkflowEngine {
    * Called inside the serial queue.
    */
   private async abandon(w: Workflow) {
-    if (w.status === "completed") throw new Error("완료된 작업은 그만둘 수 없습니다. 보관 목록 정리를 사용하세요.");
+    // A finished task still waiting for its push approval is not over yet: the user can leave that wait too.
+    if (!abandonable(w)) throw new Error("완료된 작업은 그만둘 수 없습니다. 보관 목록 정리를 사용하세요.");
     // A push this process is running or confirming must keep its record; the result settles it first. A stored
     // running, checking or unknown state with nothing behind it in this process (it died mid-push) does not hold the task.
     // A recheck is registered under its request: the automatic one under managedRetry, the user's under managedPush.
@@ -4800,6 +4841,8 @@ export class WorkflowEngine {
       w.transientPause = null;
       w.planFingerprint = "";
       w.repeatedPlans = 0;
+      // 병렬개발's repeated-report stop: the user's resume allows one more correction.
+      delete w.selfRepair;
       // The user's resume also grants fresh report repairs; automatic recovery keeps what it has used.
       // High risk always needs an independent final review, so a correction could never pass and none is granted.
       if (w.delegatedExecution?.riskLevel !== "high") {
@@ -6359,11 +6402,13 @@ export class WorkflowEngine {
       simpleStart ? (w.contract === 12 ? "현재 대화에서 단독개발을 시작했습니다." : "현재 대화에서 단순 개발을 시작했습니다.") :
         standalone ? "같은 대화에서 사용 한도로 중단된 작업을 이어가고 있습니다." :
         childAssignment ? "현재 계획 대화가 하위 에이전트의 구현을 지휘하고 있습니다." :
-        selfStart ? "현재 대화가 하위 에이전트로 병렬개발 구현을 시작했습니다." :
+        selfStart ? "현재 대화가 하위 에이전트로 병렬개발 구현을 시작했습니다." +
+          (this.skippedFollowUps.get(w.id) === pending.id ? `\n${SELF_FOLLOW_UP_SKIPPED}` : "") :
         selfBuilds(w) && answering ? "현재 대화가 병렬개발 구현·통합·점검을 이어가고 있습니다." :
         pending.role === "reviewer" ? `${w.planReview.error ? w.planReview.error + "\n" : ""}계획 검증 중 (${w.planReview.round}/${w.planReview.maxRounds})` : answering ? "계획 담당이 답변을 처리하고 있습니다." :
         pending.phase === "review" && directsChildren(w) ? reviewDetail(pending.prompt) : descriptions[pending.phase],
     );
+    if (this.skippedFollowUps.get(w.id) === pending.id) this.skippedFollowUps.delete(w.id);
     await this.save();
   }
   /**
@@ -6798,6 +6843,10 @@ export class WorkflowEngine {
       w.status = "active";
       this.touch(w, "대화에 새 응답이 도착해 한도 재개 대기를 마쳤습니다.");
     }
+    // 단독개발 reads no state block for its flow and the host sends it nothing to carry a note: push targets this turn
+    // reported but the host could not take are said on the screen, never dropped silently.
+    if (startMethod(w) === "solo" && inbox.failed === null && w.invalidTargets && reportsTargets(inbox.text))
+      this.touch(w, targetsRefused(w.artifactNotice.trim() || "푸시 대상 형식이 올바르지 않습니다."));
   }
   /** The reply to a delivered instruction. Whatever it says, that instruction is over. */
   private async answered(w: Workflow, role: Role, inbox: Inbox) {
@@ -6881,6 +6930,21 @@ export class WorkflowEngine {
     if (contract11(w) && role === "plan" && pending.role !== "plan" && d?.status === "complete") {
       this.setAside(w, inbox);
       this.touch(w, "실행 중인 담당의 응답을 기다립니다. 최종 검증 전에는 완료할 수 없습니다.");
+      return;
+    }
+    // 병렬개발 has no counterpart whose reply this turn could be: whatever the planning conversation decides is the current
+    // decision. The message still waiting for it (queued, or out without a matching receipt) is replaced, as `overrule`
+    // replaces the executor's queued instruction, instead of the decision being absorbed and the old start going out.
+    if (selfBuilds(w) && role === "plan" && pending.role === "plan" && d && d.status !== "note") {
+      w.pending = null;
+      if (w.planIssue) this.seen(w, w.planIssue.response.key);
+      w.planIssue = null;
+      w.asker = null;
+      if (pending.retry) w.transientPause = null;
+      if (w.quotaPause?.role === "plan") w.quotaPause = null;
+      if (w.status === "paused" && !w.quotaPause && !w.transientPause) w.status = "active";
+      const decided = this.read(w, role, inbox, true);
+      if (decided) await this.act(w, role, decided, this.record(w, role, decided, inbox), inbox);
       return;
     }
     // A plan submitted while the executor runs still goes to review; the running instruction stands.
@@ -7122,10 +7186,28 @@ export class WorkflowEngine {
       }
       choices[branch.id] = choice;
     }
-    if (unconfirmed.length && fixed)
-      w.scopeWarning = `범위 경고: 갈래 ${unconfirmed.join(", ")}의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 ` +
-        `${fixed.model} · 추론 ${fixed.thinking || "기본"}으로 진행합니다. ${reason}`;
+    if (unconfirmed.length && fixed) {
+      this.noteCatalogWarning(w, `범위 경고: 갈래 ${unconfirmed.join(", ")}의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 ` +
+        `${fixed.model} · 추론 ${fixed.thinking || "기본"}으로 진행합니다. ${reason}`);
+    }
     return choices;
+  }
+  /** Keeps a contract 12 catalog warning for this delivery (once per text) and shows it first in the scope warning. */
+  private noteCatalogWarning(w: Workflow, warning: string) {
+    const previous = w.catalogWarning ?? "";
+    // What the scope warning shows beside the previous catalog text is the comparison's part.
+    const shown = w.scopeWarning ?? "";
+    const comparison = !previous ? shown : shown.startsWith(previous) ? shown.slice(previous.length).replace(/^\n/, "") : "";
+    const lines = previous ? previous.split("\n") : [];
+    if (!lines.includes(warning)) lines.push(warning);
+    w.catalogWarning = lines.join("\n");
+    this.showScopeWarning(w, comparison);
+  }
+  /** Contract 12's shown warning: this delivery's catalog warning first, then the scope comparison's (never a stop). */
+  private showScopeWarning(w: Workflow, comparison: string) {
+    const text = [w.catalogWarning, comparison].filter(Boolean).join("\n");
+    if (text) w.scopeWarning = text;
+    else delete w.scopeWarning;
   }
   private async checkDelegatedChildren(w: Workflow, runs: ReturnType<typeof subagentRuns>, final: boolean) {
     return (await this.inspectDelegatedChildren(w, runs, final)).problems;
@@ -7264,12 +7346,15 @@ export class WorkflowEngine {
         : null
       : state.base ? await this.probe?.changedFiles?.(folder, state.base) ?? null : null;
     const reportSchema = exact ? subagentRunReportSchema : legacySubagentRunReportSchema;
-    const reported = d.subagentRuns === undefined ? undefined : reportSchema.safeParse(d.subagentRuns);
+    // 교차개발 compares a report longer than the stored bound up to that bound and warns about the rest.
+    const overflow = startMethod(w) === "cross" && (d.subagentRuns?.length ?? 0) > MAX_REPORTED_RUNS;
+    const reportedRuns = overflow ? d.subagentRuns!.slice(0, MAX_REPORTED_RUNS) : d.subagentRuns;
+    const reported = reportedRuns === undefined ? undefined : reportSchema.safeParse(reportedRuns);
     const previous = subagentRuns(state);
     const merged = reported?.success ? replaceSubagentRuns(previous, reported.data) : previous;
     const root = (await this.probe?.identity?.(folder))?.root ?? folder;
     const problems = subagentRunProblems({ plan, choices: state.choices, provider,
-      runs: reported && !reported.success ? d.subagentRuns : merged.length || reported ? merged : undefined,
+      runs: reported && !reported.success ? reportedRuns : merged.length || reported ? merged : undefined,
       changed, exact, allowed: this.subagentDocumentPaths(w, root) });
     if (reported?.success) {
       const valid = reportSchema.safeParse(merged.filter(run => plan.branches.some(branch => branch.id === run.branch)));
@@ -7298,10 +7383,11 @@ export class WorkflowEngine {
       : "기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다. 작업 폴더의 Git 상태를 확인하세요.");
     if (startMethod(w) === "cross") {
       // The planner judges the comparison in its review; no return, no repair count, no stop.
+      if (overflow)
+        problems.push(`subagentRuns ${d.subagentRuns!.length}개 중 상한 ${MAX_REPORTED_RUNS}개까지만 대조했습니다. 나머지 실행 기록은 직접 확인하세요.`);
       state.issue = problems.join("\n");
       state.repairs = 0;
-      if (problems.length) w.scopeWarning = `범위 경고: ${state.issue}`;
-      else delete w.scopeWarning;
+      this.showScopeWarning(w, problems.length ? `범위 경고: ${state.issue}` : "");
       if (evidence && !problems.length) {
         evidence.comparison = "matched";
         evidence.timing = observeSubagentTiming(plan.branches);
@@ -7357,6 +7443,9 @@ export class WorkflowEngine {
     }
     // A later plan from the planner is judged by the follow-up review before any flow can deliver it.
     if (role === "plan" && d.status === "plan" && await this.planReviewGate.holdFollowUp(w, inbox, d)) return;
+    // 병렬개발 has no follow-up review (capabilities): a re-plan asking for one is an ordinary new start, and says so.
+    const skippedFollowUp = selfBuilds(w) && role === "plan" && d.status === "plan" && !!d.followUpReview && !!w.lastInstruction;
+    if (skippedFollowUp) this.touch(w, SELF_FOLLOW_UP_SKIPPED);
     if (await this.planReviewGate.receive(w, role, d)) return;
     if (selfBuilds(w) && role === "plan" && await this.selfAct(w, d, inbox)) return;
     if (childResult && w.delegatedExecution?.phase === "executing")
@@ -7408,7 +7497,10 @@ export class WorkflowEngine {
       this.lowerRequestedApproval(w);
     }
     else if (d.status === "continue") this.queue(w, role, d.next, w.phase);
-    else if (d.status === "plan") await this.plan(w, d, report, inbox, !!held?.instruction);
+    else if (d.status === "plan") {
+      await this.plan(w, d, report, inbox, !!held?.instruction);
+      if (skippedFollowUp && w.pending?.role === "plan" && w.pending.instruction) this.skippedFollowUps.set(w.id, w.pending.id);
+    }
     else if (w.plan) await this.reviewConflict(w);
     else w.status = "completed";
   }
@@ -7419,6 +7511,9 @@ export class WorkflowEngine {
    * continue, note and a complete without a pending approval).
    */
   private async selfAct(w: Workflow, d: Decision, inbox: Inbox): Promise<boolean> {
+    // Only the same report repeated stops; any other decision clears the last correction.
+    const kind = d.status === "complete" ? "targets" : d.status === "result" ? "result" : null;
+    if (w.selfRepair && w.selfRepair.kind !== kind) delete w.selfRepair;
     if (!w.lastInstruction) {
       if (d.status !== "result") return false;
       // Before any start nobody asked for an implementation; the conversation's next turn continues the flow.
@@ -7429,18 +7524,51 @@ export class WorkflowEngine {
     }
     if (d.status === "input" || d.status === "complete" || d.status === "result" || d.pushTargets?.length)
       await this.recordScopeWarning(w);
-    const awaiting = w.pushApprovalPending && w.progress !== "pushed";
-    if (awaiting && (d.status === "complete" || d.status === "result")) {
+    const reports = d.status === "complete" || d.status === "result";
+    let awaiting = w.pushApprovalPending && w.progress !== "pushed";
+    // Valid targets still stored from a wait a later step lowered owe their push: the report waits for it again.
+    if (reports && !awaiting && w.pushTargets.length && !w.invalidTargets && w.progress !== "pushed" && w.progress !== "no_push" &&
+        !(d.status === "complete" && parseProgress(`${d.summary}\n${d.handoff}`) === "no_push") && this.approvalOpen(w)) {
+      this.awaitPushApproval(w, inbox.agentId, "done");
+      awaiting = true;
+    }
+    if (awaiting && reports) {
       // captureArtifacts opened the approval for the reported targets: a complete or result waits there (U3).
+      delete w.selfRepair;
       w.status = "needs_input";
       w.asker = "plan";
       this.touch(w, SELF_PUSH_WAIT + (w.scopeWarning ? `\n${w.scopeWarning}` : ""));
       return true;
     }
+    if (d.status === "complete" && w.invalidTargets) {
+      // Targets the host could not take never complete the task: the reason goes back once, the same reason again stops.
+      const reason = w.artifactNotice.trim() || "푸시 대상 형식이 올바르지 않습니다.";
+      w.asker = null;
+      if (w.selfRepair?.kind === "targets" && w.selfRepair.reason === reason) {
+        w.status = "needs_input";
+        this.touch(w, `${targetsRefused(reason)} 대화에서 다시 보고하게 하거나 재개하세요.`);
+        return true;
+      }
+      w.selfRepair = { kind: "targets", reason };
+      // The correction itself carries the reason; the next message does not note it again.
+      this.settlePushNote(w, inbox.agentId, [reason]);
+      this.queue(w, "plan", targetsRefused(reason), w.phase);
+      this.touch(w, `푸시 대상을 받지 못해 완료하지 않고 정정을 한 번 요청했습니다: ${reason}`);
+      return true;
+    }
     if (d.status === "result") {
+      // A second result in a row without targets would only repeat the nudge: the user decides instead.
+      if (w.selfRepair?.kind === "result") {
+        w.status = "needs_input";
+        w.asker = null;
+        this.touch(w, SELF_RESULT_STOP + (w.scopeWarning ? `\n${w.scopeWarning}` : ""));
+        return true;
+      }
+      w.selfRepair = { kind: "result", reason: "" };
       this.queue(w, "plan", SELF_RESULT_NUDGE, "execute");
       return true;
     }
+    if (d.status === "complete") delete w.selfRepair;
     return false;
   }
   /** 병렬개발's start instruction head: the one sub-agent model the user picked, for the planner's own product. */
@@ -7461,8 +7589,7 @@ export class WorkflowEngine {
     const root = typeof baseline?.root === "string" ? baseline.root : workFolder(w);
     const warnings = plan && changed ? scopeWarnings(plan, changed, this.subagentDocumentPaths(w, root)) : [];
     const warning = !plan || changed === null ? SCOPE_UNKNOWN : warnings.length ? SCOPE_WARNING + warnings.join(" ") : "";
-    if (warning) w.scopeWarning = warning;
-    else delete w.scopeWarning;
+    this.showScopeWarning(w, warning);
     if (state) state.issue = warning;
   }
   /** Queues the planner's review, carrying any plan held back while the result was pending. */
@@ -7498,6 +7625,8 @@ export class WorkflowEngine {
           "\n판정 문서에 위 갈래는 변경 범위만 대조(바이트 대조 생략)했다고 적으세요.";
     }
     this.scopeAttestations.delete(w.id);
+    // 교차개발: the start model the catalog could not confirm for this delivery is judged in the same review.
+    if (startMethod(w) === "cross" && w.catalogWarning) parallel += `\n\n${w.catalogWarning}`;
     const verification = directsChildren(w)
       ? "\n현재 대화가 지휘한 구현입니다. 승인된 변경과 시험을 확인하고 판정 문서를 작성하세요. 아직 커밋 전이면 수락한 변경을 한 번 커밋하세요. 셸 조회·시험·커밋은 가능한 경우 각각 독립된 포그라운드 호출로 실행하세요. 그 커밋을 verification에 실제 로그와 함께 연결하고 condition은 자체 점검으로 기록하세요." +
         (w.delegatedExecution?.riskLevel === "high" ? " 고위험은 독립 최종 검증 전까지 부분 완료로 기록하고 input으로 대기하세요." : "")
@@ -7627,6 +7756,12 @@ export class WorkflowEngine {
       w.heldApproval = { id: ++w.holdSeq, inboxKey: inbox.key, decisionHash: decisionHash(d), summary: d.summary, handoff: d.handoff, at: new Date().toISOString() };
     }
     if (await this.planReviewGate.hold(w, inbox, d)) return;
+    // A new delivery is compared with its own baseline and catalog, so the previous run's warnings go before this plan's
+    // catalog checks below can write their own.
+    if (startMethod(w) === "parallel" || startMethod(w) === "cross") {
+      delete w.scopeWarning;
+      delete w.catalogWarning;
+    }
     // 병렬개발 has no executor to pick again: after its first start the stored choice stands without another catalog read.
     if (capabilities(w).executorSelection && !(selfBuilds(w) && w.lastInstruction) && !(await this.executorChoice.selectionReady(w))) {
       if (capabilities(w).screenSelection) {
@@ -7749,8 +7884,6 @@ export class WorkflowEngine {
       }
       w.resumeNote = "";
       const self = selfBuilds(w) && w.subagents?.plan ? this.selfRun(w, w.subagents.plan, subagentChoices) : "";
-      // A new start is compared with its own baseline; the previous run's warning no longer applies.
-      if (selfBuilds(w)) delete w.scopeWarning;
       const instruction = (directsChildren(w)
         ? "이 계획 대화가 지금부터 배정된 자식의 구현을 지휘합니다. 자식이 담당 파일을 수정하게 하고 부모는 제품 파일을 직접 쓰지 마세요. 자식 완료 후 전체 diff와 시험을 확인하고 result로 보고하세요. 호스트가 결과를 대조하면 최종 검증 지시가 도착합니다.\n"
         : self ? self + "\n" : "") + d.next;

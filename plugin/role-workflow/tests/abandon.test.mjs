@@ -316,6 +316,29 @@ test("AC-01: a completed task is refused", async t => {
   assert.ok(await row(f));
 });
 
+test("fix 9: a completed task still waiting for its push approval can be abandoned, on any contract; once pushed it cannot", async t => {
+  for (const contract of [9, 12]) {
+    const f = await fixture(t, { contract });
+    Object.assign(await row(f), { status: "completed", progress: "done", pushApprovalPending: true });
+    await f.engine.save();
+    assert.equal((await view(f)).pushApprovalPending, true, "the view tells the screen to offer it");
+    const reply = await f.engine.control(f.id, "abandon");
+    assert.equal(reply.ok, true, reply.detail);
+    assert.equal(await row(f), undefined);
+    assert.ok((await stored(f)).archives.some(a => a.id === f.id));
+  }
+  for (const progress of ["pushed", "no_push"]) {
+    const g = await fixture(t, { contract: 9 });
+    Object.assign(await row(g), { status: "completed", progress, pushApprovalPending: true });
+    await assert.rejects(g.engine.control(g.id, "abandon"), /완료된 작업은 그만둘 수 없습니다/);
+    assert.ok(await row(g));
+  }
+  const h = await fixture(t, { contract: 9 });
+  Object.assign(await row(h), { status: "completed", progress: "done", pushApprovalPending: false });
+  assert.equal((await view(h)).pushApprovalPending, undefined);
+  await assert.rejects(h.engine.control(h.id, "abandon"), /완료된 작업은 그만둘 수 없습니다/);
+});
+
 const UNCONFIRMED_PUSH = "확인되지 않은 푸시 기록이 있었습니다. 원격 상태는 직접 확인하세요.";
 const managedPush = (f, state) =>
   ({ id: randomUUID(), workflowId: f.id, epoch: 0, state, createdAt: "", updatedAt: "", approvedAt: null, targets: [], error: "" });

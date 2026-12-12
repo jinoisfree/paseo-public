@@ -11,6 +11,7 @@ import { beginDevelopment } from "../shared/contracts.ts";
 import { branchLimit, fixedBranchChoice, selfBuilds, soloStart, startMethod, started } from "../server/engine.ts";
 import { CROSS_PLAN, PARALLEL_PLAN, SELF_RESULT_NUDGE, SOLO_START, parallelRun } from "../server/start-instructions.ts";
 import { fixture } from "./brainstorm-fixture.mjs";
+import { answerMain } from "./follow-up-fixture.mjs";
 import { isolateOwnerHome } from "./owner-fixture.mjs";
 import { previousBuild } from "./previous-build.mjs";
 
@@ -194,6 +195,79 @@ test("C12-06 the previous build reads a state file holding a started contract 12
   const back = await f.live();
   assert.equal(back.plan.id, "A");
   assert.equal(back.subagents.plan.branches.length, 8);
+});
+
+test("fix 8: an undecided contract 12 row is stored as a guard with a checkpoint, restored as it was, and never driven by the previous build", async t => {
+  const f = await fixture(t, { mode: "federated", contract: 12, deferEnrollment: true });
+  const id = await f.enroll("첫 요청");
+  const before = structuredClone(await f.live());
+  assert.equal(before.mode, "undecided");
+  const guard = JSON.parse(await readFile(f.file, "utf8")).workflows.find(w => w.id === id);
+  assert.equal(guard.plan.id, `rollback-guard:${id}:plan`, "the stored row is the guard, not the planner");
+  assert.equal(guard.status, "needs_input");
+  assert.equal(guard.pending, null);
+  const hash = /\[development-start:v1:([0-9a-f]{64})\]$/.exec(guard.detail)?.[1];
+  assert.ok(hash, guard.detail);
+  const checkpoint = JSON.parse(await readFile(path.join(f.dir, "development-start", id, hash + ".json"), "utf8"));
+  assert.equal(checkpoint.plan.id, "A");
+  assert.equal(checkpoint.mode, "undecided");
+
+  // This build restores it exactly, with every field the start screen reads.
+  await f.restart();
+  let w = await f.live();
+  assert.equal(w.plan.id, "A");
+  assert.equal(w.mode, "undecided");
+  assert.equal(w.status, before.status);
+  assert.equal(w.goal, "첫 요청");
+  assert.equal(w.startChoice, undefined);
+  let view = (await f.engine.list()).workflows[0];
+  assert.equal(view.startChoice, null);
+  assert.equal(view.startScope, "첫 요청");
+  assert.equal(view.plannerAgent?.provider, "claude");
+  assert.equal(view.retired, false);
+  assert.equal(view.resumeRefusal, undefined);
+
+  // The previous build sees a read-only row: no method card, no message, no flow.
+  const sent = f.sent.length, cards = f.modeCards.length, pickers = f.pickers.length;
+  const previous = await previousBuild(BASE_COMMIT);
+  t.after(() => previous.dispose());
+  await f.restart(undefined, previous.WorkflowEngine);
+  const listed = await f.engine.list();
+  assert.equal(listed.error ?? null, null);
+  assert.equal(listed.workflows.find(row => row.id === id).retired, true, "read-only in the earlier build");
+  f.agents.get("A").status = "idle";
+  f.histories.set("A", { text: "안녕하세요", key: "old-build-turn", failed: null, messageIds: [] });
+  await f.engine.ended("A", "old-build-turn", "안녕하세요", null, "새 요청", false, "새 요청");
+  await f.engine.tick();
+  await f.settle();
+  assert.equal(f.sent.length, sent);
+  assert.equal(f.modeCards.length, cards);
+  assert.equal(f.pickers.length, pickers);
+
+  // Back on this build the row is still undecided and the start screen's submission begins it.
+  await f.restart();
+  w = await f.live();
+  assert.equal(w.plan.id, "A");
+  assert.equal(w.mode, "undecided");
+  const reply = await f.engine.beginDevelopment(id, choice());
+  assert.equal(reply.ok, true, reply.detail);
+  await f.settle();
+  view = (await f.engine.list()).workflows[0];
+  assert.equal(view.startChoice.method, "solo");
+});
+
+test("fix 5: before contract 12 thirteen branches are a plan error the planner is asked once to correct, not an unreadable block", async t => {
+  const f = await fixture(t, { contract: 10, mode: "undecided" });
+  assert.equal((await f.engine.selectMode(f.id, "parallel")).ok, true);
+  const w0 = await f.live();
+  if (w0.pending?.role === "plan") await answerMain(f, "plan", "plan", { branches: branches(13) });
+  else await f.say("", "plan", { branches: branches(13) });
+  const w = await f.live();
+  assert.equal(w.pending?.role, "plan", w.detail);
+  // The wording moved from the block reader ("필드 오류: branches …") to the plan check; both are one repair request.
+  assert.match(w.pending.prompt, /직전 응답 끝에서 작업 상태 블록을 읽지 못했습니다\(병렬개발 갈래 계획 오류: /);
+  assert.doesNotMatch(w.pending.prompt, /필드 오류/);
+  assert.equal(w.repairs, 1);
 });
 
 test("C12-07 the begin-development RPC is registered and answers that it is not ready", async t => {

@@ -36,6 +36,7 @@ import { ManagedPushPanel, useManagedPushFocus } from "./managed-push-panel";
 import { executorDefaults, type WorkflowProvider } from "../shared/assignment";
 import { selectedModel, selectExecutorModel } from "../shared/model-selection";
 import {
+  abandonable,
   visibleWorkflows as selectWorkflows,
   workflowLabel,
   type WorkflowFilter,
@@ -964,7 +965,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           {recoveryControls(w)}
           {w.mode === "federated" && !capabilities(w).current && !w.generalTransition && generalButton(w.id)}
           {/* Last and apart from the rest: the server takes it from every unfinished task, retired ones included. */}
-          {w.status !== "completed" && abandonControls(w.id)}
+          {abandonable(w) && abandonControls(w.id)}
         </View>
         );
       })}

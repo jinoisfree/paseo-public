@@ -31,3 +31,10 @@ export function visibleWorkflows(workflows: readonly WorkflowView[], filter: Wor
     .filter((w) => filter === "all" || w.mode === filter)
     .toSorted((a, b) => rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt));
 }
+/**
+ * '작업 그만두기' is the way out of every unfinished task, and of a finished one that still waits for its push approval
+ * (교차개발's planner completes before the user approves the push). The server and the screen share this judgement.
+ */
+export function abandonable(w: { status: string; progress?: string; pushApprovalPending?: boolean }) {
+  return w.status !== "completed" || !!w.pushApprovalPending && w.progress !== "pushed" && w.progress !== "no_push";
+}

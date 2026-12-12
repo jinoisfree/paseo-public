@@ -12,6 +12,8 @@ export interface ExecutorChoiceHost {
   save(): Promise<void>;
   touch(w: Workflow, detail: string): void;
   settings(): Promise<Settings>;
+  /** Contract 12: records a catalog check that failed as a warning beside the run instead of a stop. */
+  catalogWarning(w: Workflow, warning: string): void;
 }
 
 /**
@@ -79,6 +81,18 @@ export class ExecutorChoice {
       this.host.touch(w, "계획이 나오면 그 계획을 확인하고 구현 담당을 고르면 전달합니다. 계획 메시지나 자동 작업 화면에서 현재 계획을 확인하세요.");
       await this.host.save();
       return false;
+    }
+    // Contract 12 has no executor card: the start screen's choice stands. A catalog that cannot confirm it again is a
+    // warning, never a stop that points at a card the start screen replaced (the stored choice is left unchanged).
+    if (w.contract === 12 && state.stage === "ready" && !state.pending && state.provider && state.thinking !== null) {
+      const checked = structuredClone(state);
+      let confirmed = false;
+      try { confirmed = await validateSelection(checked, provider => this.catalog(w, provider)); }
+      catch (error) { checked.error = error instanceof Error ? error.message : String(error); }
+      if (!confirmed)
+        this.host.catalogWarning(w, `범위 경고: 시작 화면에서 고른 ${state.provider}/${state.model} · 추론 ${state.thinking || "기본"}을 ` +
+          `카탈로그에서 확인하지 못해 그대로 진행합니다. ${checked.error || "선택한 모델을 확인하지 못했습니다."}`);
+      return true;
     }
     try {
       if (!state.pending && await validateSelection(state, provider => this.catalog(w, provider))) return true;

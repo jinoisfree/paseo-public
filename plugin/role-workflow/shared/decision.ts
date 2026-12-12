@@ -33,11 +33,15 @@ export const decisionSchema = z
     verdict: verdictSchema.optional(),
     planReview: planReviewVerdictSchema.optional(),
     followUpReview: followUpRequestSchema.optional(),
-    /** Contract 10 parallel plan: the branches the executor runs with sub-agents; validated by shared/subagent-plan.ts. */
-    branches: z.array(z.json()).max(12).optional(),
+    /**
+     * Contract 10 parallel plan: the branches the executor runs with sub-agents. The count is judged by
+     * shared/subagent-plan.ts (six before contract 12, the stored bound of sixty on it), so too many branches is a plan
+     * error the planner is asked to correct, never an unreadable block.
+     */
+    branches: z.array(z.json()).optional(),
     sharedFiles: z.array(z.json()).max(30).optional(),
-    /** Contract 10 parallel result: what each sub-agent ran; compared by shared/subagent-plan.ts. */
-    subagentRuns: z.array(z.json()).max(60).optional(),
+    /** Contract 10 parallel result: what each sub-agent ran; compared (and its count bounded) by shared/subagent-plan.ts. */
+    subagentRuns: z.array(z.json()).optional(),
     /** Tool fallback for interactive coordination, authorized by the current host turn. */
     coordination: z.discriminatedUnion("kind", [
       z.object({ kind: z.literal("register"), submit: coordinationSubmitSchema, continueIndependent: z.boolean().optional() }).strict(),

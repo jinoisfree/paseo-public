@@ -120,13 +120,16 @@ const rows = [
   { id: "undecided11", contract: 11, mode: "undecided", status: "active" },
   { id: "retired", contract: 9, mode: "federated", status: "paused", retired: true, automatic: true },
   { id: "done", contract: 9, mode: "federated", status: "completed", automatic: true },
+  // Finished but its push approval still waits (교차개발's planner completes first): still a way out (fix 9).
+  { id: "awaitingPush", contract: 12, mode: "federated", status: "completed", progress: "done", pushApprovalPending: true, automatic: true },
+  { id: "pushed", contract: 12, mode: "federated", status: "completed", progress: "pushed", pushApprovalPending: true, automatic: true },
 ];
 
 test("REQ-DS1-01.AC-07-T1 every unfinished row offers abandon, a completed one does not", { timeout: 60_000 }, () => each(async (page, open) => {
   await open(rows);
   for (const row of rows) {
     const count = await page.getByTestId(`workflow-${row.id}`).getByTestId("workflow-abandon").count();
-    assert.equal(count, row.status === "completed" ? 0 : 1, row.id);
+    assert.equal(count, row.status === "completed" && row.id !== "awaitingPush" ? 0 : 1, row.id);
   }
   const abandon = page.getByTestId("workflow-retired").getByTestId("workflow-abandon");
   assert.equal(await abandon.innerText(), "작업 그만두기");

@@ -300,6 +300,70 @@ test("X3 the planner's push targets after the cross review are stored and open a
   assert.equal(calls.observe, 0);
 });
 
+/** Makes the model catalog fail only inside the branch catalog check. */
+function breakBranchCatalog(f) {
+  const models = f.port.models;
+  let broken = false;
+  f.port.models = async (...args) => { if (broken) throw new Error("catalog down"); return models(...args); };
+  const check = f.engine.checkedSubagentChoices.bind(f.engine);
+  f.engine.checkedSubagentChoices = async (...args) => {
+    broken = true;
+    try { return await check(...args); } finally { broken = false; }
+  };
+}
+
+test("fix 6: a new plan clears the previous run's scope warning when it is delivered", async t => {
+  const { f } = await crossTask(t);
+  const executor = await planned(f, "parallel", { branches: branchList(2) });
+  await answerMain(f, "execute", "result", { summary: "보고 없음" });
+  let w = await inReview(f, executor);
+  assert.match(w.scopeWarning, /subagentRuns가 없습니다/);
+  await answerMain(f, "plan", "plan", { branches: branchList(2), next: "작업 ID: fixture\n다시 구현" });
+  w = await f.live();
+  assert.equal(w.pending?.role, "execute", w.detail);
+  assert.equal(w.scopeWarning, undefined, "the earlier run's warning left with the new delivery");
+  assert.equal((await f.engine.list()).workflows[0].scopeWarning, undefined);
+});
+
+test("fix 6: the branch catalog warning reaches the planner's review even when the report matches", async t => {
+  const { f, repository } = await crossTask(t);
+  breakBranchCatalog(f);
+  const executor = await planned(f, "parallel", { branches: branchList(2) });
+  await writeFile(path.join(repository, "src/b1/one.ts"), "changed\n");
+  await answerMain(f, "execute", "result", { subagentRuns: [run("B0"), run("B1", ["src/b1/one.ts"])] });
+  const w = await inReview(f, executor);
+  assert.equal(w.subagents.evidence.comparison, "matched");
+  assert.match(w.pending.prompt, /갈래 B0, B1의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 builder · 추론 high으로 진행합니다/);
+  assert.match(w.pending.prompt, /병렬모델구현 파일 대조: 승인된 계획의 시작 기준과 일치/);
+  assert.match(w.scopeWarning, /^범위 경고: 갈래 B0, B1의 모델·추론/);
+});
+
+test("fix 7: a catalog that cannot confirm the start model at the first delivery warns instead of pointing at an executor card", async t => {
+  const { f } = await crossTask(t);
+  await begin(f, "single");
+  f.port.models = async () => { throw new Error("catalog down"); };
+  await answerMain(f, "plan", "plan");
+  const w = await f.live();
+  assert.equal(w.status, "active", w.detail);
+  assert.doesNotMatch(w.detail, /구현 담당 선택 카드/);
+  assert.ok(w.execute, w.detail);
+  assert.equal(w.pending?.role, "execute");
+  assert.equal(w.execute.config.provider, "codex/builder");
+  assert.equal(w.execute.config.thinkingOptionId, "high");
+  assert.equal(w.selection.model, "builder", "the stored start choice is left as it was");
+  assert.equal(w.selection.thinking, "high");
+  assert.match(w.scopeWarning, /시작 화면에서 고른 codex\/builder · 추론 high을 카탈로그에서 확인하지 못해 그대로 진행합니다/);
+});
+
+test("fix 5: a report of more than sixty runs is compared up to sixty and warns about the rest instead of being unreadable", async t => {
+  const { f } = await crossTask(t);
+  const executor = await planned(f, "parallel", { branches: branchList(2) });
+  await answerMain(f, "execute", "result", { subagentRuns: Array.from({ length: 61 }, (_, i) => run(i % 2 ? "B1" : "B0")) });
+  const w = await inReview(f, executor);
+  assert.match(w.scopeWarning, /subagentRuns 61개 중 상한 60개까지만 대조했습니다/);
+  assert.ok(w.pending.prompt.includes(WARNING));
+});
+
 test("X2 the executor instruction carries the advisory sub-agent assignment", async t => {
   const { f } = await crossTask(t);
   const executor = await planned(f, "parallel", { branches: branchList(2) });

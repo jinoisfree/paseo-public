@@ -8,6 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { WorkflowEngine } from "../server/engine.ts";
 import { createRepoProbe } from "../server/git.ts";
+import { turnEvidence } from "../server/push-evidence.ts";
 import { CROSS_PLAN, PARALLEL_PLAN, SELF_RESULT_NUDGE, SOLO_START } from "../server/start-instructions.ts";
 import { workflowViewSchema } from "../shared/contracts.ts";
 import { block, fixture, flush } from "./brainstorm-fixture.mjs";
@@ -380,6 +381,20 @@ test("(h) abandon succeeds at every unfinished contract 12 stage", async t => {
       await answerMain(x.f, "execute", "result", { summary: "구현" });
       assert.equal((await x.f.live()).pending?.phase, "review");
     },
+    // The planner completed and the push approval still waits: the task is finished but not over (fix 9).
+    crossCompletedAwaitingApproval: async x => {
+      await x.user.begin(CROSS_SINGLE);
+      await answerMain(x.f, "plan", "plan");
+      const head = await commit(x.f, { "impl.txt": "impl" });
+      await answerMain(x.f, "execute", "result", { summary: "구현" });
+      await writeFile(path.join(x.f.dir, "verdict.md"), "완료\n");
+      await answerMain(x.f, "plan", "complete", { summary: "완료", pushTargets: [targetOf(x.f, head)],
+        verdict: { path: "verdict.md", judgement: "완료", condition: "교차 모델" } });
+      const w = await x.f.live();
+      assert.equal(w.status, "completed", w.detail);
+      assert.equal(w.pushApprovalPending, true);
+      assert.equal((await view(x.f)).pushApprovalPending, true);
+    },
   };
   for (const [name, reach] of Object.entries(stages)) {
     const x = await prepared(t);
@@ -428,4 +443,50 @@ test("(b) 병렬개발: a result without targets is nudged once in the same conv
   assert.equal(f.sent.at(-1).id, "A");
   assert.ok(f.sent.at(-1).prompt.includes(SELF_RESULT_NUDGE));
   noChildTracking(w, x);
+});
+
+test("fix 10: 단독개발's last response with a valid '푸시대상:' line opens the approval whatever its wording", async t => {
+  const x = await prepared(t);
+  const { f } = x;
+  assert.equal((await x.user.begin(SOLO)).ok, true);
+  const head = await commit(f, { "solo.txt": "solo" });
+  await soloTurn(f, `구현과 자체 점검을 마쳤습니다.\n푸시대상: ${JSON.stringify([targetOf(f, head)])}`);
+  const w = await awaitingApproval(x, head);
+  assert.equal(w.progress, "done");
+  assert.equal(f.sent.length, 1, "the host sends nothing more");
+  await approved(x);
+  assert.deepEqual(x.calls, ["beginDevelopment", "pushApproval"]);
+});
+
+test("fix 10: a file change after that response in the same turn keeps the targets without opening the approval", async t => {
+  const x = await prepared(t);
+  const { f } = x;
+  assert.equal((await x.user.begin(SOLO)).ok, true);
+  const head = await commit(f, { "solo.txt": "solo" });
+  const text = `구현을 마쳤습니다.\n푸시대상: ${JSON.stringify([targetOf(f, head)])}`;
+  f.agents.get("A").status = "idle";
+  const evidence = { report: text, changed: true, pushes: [], changedAfterReport: true };
+  f.histories.set("A", { text, key: "solo-late-edit", failed: null, messageIds: [], evidence });
+  await f.engine.ended("A", "solo-late-edit", text, null, "", false, "", false, [], evidence);
+  await settled(f);
+  const w = await f.live();
+  assert.equal(w.pushApprovalPending, false);
+  assert.deepEqual(x.cards(), []);
+  // The evidence reader marks exactly that order.
+  const edit = { type: "tool_call", callId: "e", name: "edit", status: "completed", error: null, detail: { type: "edit" } };
+  const said = { type: "assistant_message", text };
+  assert.equal(turnEvidence([edit, said]).changedAfterReport, undefined);
+  assert.equal(turnEvidence([said, edit]).changedAfterReport, true);
+});
+
+test("fix 3: 단독개발 push targets the host could not take are said on the screen with the reason", async t => {
+  const x = await prepared(t);
+  const { f } = x;
+  assert.equal((await x.user.begin(SOLO)).ok, true);
+  await soloTurn(f, "구현을 마쳤습니다.\n푸시대상: [잘못된 형식]");
+  const w = await f.live();
+  assert.equal(w.invalidTargets, true);
+  assert.equal(w.pushApprovalPending, false);
+  assert.equal(w.detail, "푸시 대상을 받지 못했습니다: 푸시대상 형식이 올바르지 않습니다. 고쳐서 다시 보고하세요.");
+  assert.equal(f.sent.length, 1, "단독개발 gets no host message");
 });
