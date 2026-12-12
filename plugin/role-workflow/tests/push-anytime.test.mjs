@@ -226,6 +226,42 @@ test("AC-05: the reason rides once on the host's next message to the reporter an
   assert.equal(w.status, "active");
 });
 
+test("AC-05: a note whose send failed rides on the next attempt, and once sent it is not noted again, not even after a restart", async (t) => {
+  const f = await federated(t, { review: false });
+  const planner = (await f.live()).plan.id;
+  const toPlanner = () => f.sent.filter((row) => row.id === planner);
+  const send = f.port.send;
+  let failures = 1;
+  f.port.send = async (...args) => {
+    if (failures-- > 0) throw new Error("transport down");
+    return send(...args);
+  };
+  const before = toPlanner().length;
+  await answerText(f, "plan", BAD + block("continue", { summary: "계속", next: "작업 ID: x\n시험을 더 확인하세요." }));
+  let w = await f.live();
+  assert.equal(toPlanner().length, before, "the failed send delivered nothing");
+  assert.equal(w.pending?.stage, "sending", w.detail);
+  assert.deepEqual(w.pushReplies.queued?.reasons, [FORMAT], "the note stays queued after the failed send");
+  assert.deepEqual(w.pushReplies.sent, []);
+  const disk = JSON.parse(await readFile(f.file, "utf8")).workflows.find((row) => row.id === f.id);
+  assert.deepEqual(disk.pushReplies.queued?.reasons, [FORMAT], "the save before the send keeps it queued on disk");
+  assert.deepEqual(disk.pushReplies.sent, []);
+  // The next attempt of the same message carries it.
+  await f.engine.control(f.id, "resend");
+  w = await f.live();
+  assert.equal(toPlanner().length, before + 1, w.detail);
+  assert.ok(toPlanner().at(-1).prompt.endsWith(`\n\n${NOTE}${FORMAT}`), toPlanner().at(-1).prompt.slice(-200));
+  assert.equal(w.pushReplies.queued, null);
+  assert.deepEqual(w.pushReplies.sent, [FORMAT]);
+  const saved = JSON.parse(await readFile(f.file, "utf8")).workflows.find((row) => row.id === f.id);
+  assert.equal(saved.pushReplies.queued, null, "the save after the send records the note as sent");
+  assert.deepEqual(saved.pushReplies.sent, [FORMAT]);
+  await f.restart();
+  await answerMain(f, "plan", "continue", { summary: "계속", next: "작업 ID: x\n마무리하세요." });
+  assert.equal(toPlanner().length, before + 2);
+  assert.ok(!toPlanner().at(-1).prompt.includes(NOTE), "a sent note does not ride again after a restart");
+});
+
 test("B: a complete with targets before the final check gives way to the correction that follows it", async (t) => {
   const f = await federated(t, { review: false });
   f.engine.probe = { repository: async (dir) => dir };
@@ -259,7 +295,13 @@ test("AC-05: a refusal kept from the executing phase does not hold the final wai
   let w = await f.live();
   assert.equal(w.delegatedExecution.phase, "verifying", w.detail);
   assert.equal(w.pushReplies?.queued?.agentId, w.plan.id, "the refusal is kept for the planner");
-  assert.ok(!w.pending || !f.sent.at(-1).prompt.includes(NOTE), "a fingerprinted review delivery carries no note");
+  const reason = w.pushReplies.queued.reasons[0];
+  assert.ok(reason);
+  assert.equal(w.pending?.stage, "sent", "the final review instruction went out");
+  const review = f.sent.at(-1);
+  assert.equal(review.id, w.plan.id);
+  assert.equal(review.messageId, w.pending.id);
+  assert.ok(!review.prompt.includes(NOTE), "a fingerprinted review delivery carries no note");
   const logPath = "final-check.log";
   await writeFile(path.join(f.dir, logPath), git(f, "show", "HEAD:A.txt") + "\n");
   await writeFile(path.join(f.dir, "verdict.md"), "자체 점검");
@@ -276,9 +318,11 @@ test("AC-05: a refusal kept from the executing phase does not hold the final wai
   await f.engine.tick();
   await f.engine.tick();
   assert.equal(f.sent.length, sends, "no message for the kept reason");
+  w = await f.live();
+  assert.deepEqual(w.pushReplies.queued, { agentId: w.plan.id, reasons: [reason] }, "the reason is still kept at the final wait");
   const disk = JSON.parse(await readFile(f.file, "utf8"));
   assert.equal(disk.childWriteDeliveries, undefined, "the writer protection is released");
-  assert.ok((await f.live()).delegatedExecution.settledWriteDelivery);
+  assert.ok(w.delegatedExecution.settledWriteDelivery);
 });
 
 test("AC-03: a structured input with targets opens the card although its wording asks for nothing", async (t) => {

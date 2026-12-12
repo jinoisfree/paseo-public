@@ -212,10 +212,25 @@ export class ManagedPushes {
     }
   }
   async recheckManagedPush(id: string, requestId: string) {
-    await this.host.serial(async () => this.managedRequest(id, requestId));
-    const result = await this.host.runner().recheck(requestId);
-    await this.host.serial(async () => this.applyManagedPush(await this.pushWorkflow(id), result));
-    return result;
+    // Registered as checking in the same queue turn that validated the request, so abandon refuses until it settles.
+    // An automatic recheck already registered under the same request keeps its own registration.
+    const owned = await this.host.serial(async () => {
+      await this.managedRequest(id, requestId);
+      if (this.host.checking().has(requestId)) return false;
+      this.host.checking().add(requestId);
+      return true;
+    });
+    try {
+      const result = await this.host.runner().recheck(requestId);
+      await this.host.serial(async () => {
+        // A task that left the list meanwhile keeps its result in history only.
+        const w = (await this.host.db()).workflows.find((entry) => entry.id === id);
+        if (w) await this.applyManagedPush(w, result);
+      });
+      return result;
+    } finally {
+      if (owned) this.host.checking().delete(requestId);
+    }
   }
   async applyManagedPush(w: Workflow, record: ManagedPush) {
     // After a reload the new engine reads the durable record; a stale copy must not save over it.

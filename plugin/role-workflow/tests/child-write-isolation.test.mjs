@@ -158,24 +158,37 @@ test("a delivery recovery wait with a mismatched entry is written back unchanged
   assert.ok(logs.some(line => line.includes(f.id)));
 });
 
-test("a save that isolates a running task stops its send", async t => {
+test("a save that isolates a running task stops its send and keeps its push note queued", async t => {
   await silenced(t);
   const f = await fixture(t);
+  // The mismatched entry comes from the state file. Its load isolates the task at once, so no running task reaches a
+  // send through the real path; the task is set running again in memory to reach the save before transport.
   await withEntry(f, { [f.id]: "delivery-without-assignment" });
   const w = await f.live();
-  // A request is about to go out while the task runs; the save before transport finds the entry unmatched.
+  assert.equal(w.status, "needs_input", "the load isolates the task");
+  assert.ok(w.detail.includes(UNVERIFIED), w.detail);
   w.status = "active";
   w.detail = "실행 중";
   w.asker = null;
   w.inbox = null;
   w.pending = { id: "next-1", role: "plan", phase: "plan", stage: "queued", retry: false, prompt: "다음 지시" };
+  w.pushReplies = { sent: [], queued: { agentId: "A", reasons: ["푸시대상 형식이 올바르지 않습니다."] } };
   f.agents.get("A").status = "idle";
   const sent = f.sent.length;
+  const writes = f.writes.length;
   await f.engine.serial(() => f.engine.deliver(w));
   assert.equal(f.sent.length, sent, "nothing is sent once the task is isolated");
   assert.equal(w.status, "needs_input");
   assert.notEqual(w.pending.stage, "sent");
   assert.ok(w.detail.includes(UNVERIFIED), w.detail);
+  // The isolation happened in the save right before transport, and that save kept the note for a later message.
+  assert.ok(f.writes.length > writes, "the delivery saved before it would send");
+  const disk = (await reads(f)).workflows.find(row => row.id === f.id);
+  assert.equal(disk.status, "needs_input");
+  assert.ok(disk.detail.includes(UNVERIFIED), disk.detail);
+  assert.equal(disk.pending.stage, "sending");
+  assert.deepEqual(disk.pushReplies, { sent: [], queued: { agentId: "A", reasons: ["푸시대상 형식이 올바르지 않습니다."] } });
+  assert.deepEqual(w.pushReplies, disk.pushReplies, "the stopped send did not take the note");
 });
 
 test("an entry whose task is gone is dropped at load with one error line", async t => {

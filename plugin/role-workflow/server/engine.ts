@@ -2105,16 +2105,28 @@ export class WorkflowEngine {
     w.pushReplies = { sent, queued: { agentId, reasons: [...kept, ...fresh].slice(-8) } };
   }
   /**
-   * Takes the kept reasons for one line at the end of the host's next ordinary message to their reporter. The host never sends
-   * a message for them alone: such a turn would be read as an answer, revive a finished task or break the writer release.
+   * Reads the kept reasons for one line at the end of the host's next ordinary message to their reporter, without taking
+   * them: settlePushNote records them once the message went out. The host never sends a message for them alone: such a
+   * turn would be read as an answer, revive a finished task or break the writer release.
    */
-  private takePushNote(w: Workflow, agentId: string) {
+  private pushNote(w: Workflow, agentId: string) {
     const replies = w.pushReplies, queued = replies?.queued;
-    if (!replies || queued?.agentId !== agentId) return "";
+    if (!replies || queued?.agentId !== agentId) return { reasons: [] as string[], text: "" };
     const reasons = queued.reasons.filter(reason => !replies.sent.includes(reason));
-    replies.sent = [...replies.sent, ...reasons].slice(-30);
-    replies.queued = null;
-    return reasons.length ? `\n\n참고(푸시 대상): ${reasons.join(" / ")}` : "";
+    return { reasons, text: reasons.length ? `\n\n참고(푸시 대상): ${reasons.join(" / ")}` : "" };
+  }
+  /**
+   * After a successful send: the noted reasons leave the queue for this push phase's noted list. A failed or stopped send
+   * leaves them queued for the next message; a restart before the following save may note them once more, never lose them.
+   */
+  private settlePushNote(w: Workflow, agentId: string, reasons: string[]) {
+    const replies = w.pushReplies;
+    if (!replies || !reasons.length) return;
+    replies.sent = [...replies.sent.filter(reason => !reasons.includes(reason)), ...reasons].slice(-30);
+    const queued = replies.queued;
+    if (queued?.agentId !== agentId) return;
+    const left = queued.reasons.filter(reason => !reasons.includes(reason));
+    replies.queued = left.length ? { agentId, reasons: left } : null;
   }
   /**
    * A wait opened by a structured report does not stay beside the automatic step that follows it: the targets stay stored
@@ -4463,8 +4475,10 @@ export class WorkflowEngine {
     if (w.status === "completed") throw new Error("완료된 작업은 그만둘 수 없습니다. 보관 목록 정리를 사용하세요.");
     // A push this process is running or confirming must keep its record; the result settles it first. A stored
     // running, checking or unknown state with nothing behind it in this process (it died mid-push) does not hold the task.
+    // A recheck is registered under its request: the automatic one under managedRetry, the user's under managedPush.
     if ([...this.managedExecutions.values()].some(record => record.workflowId === w.id) ||
-        (w.managedRetry && this.managedChecking.has(w.managedRetry.requestId)))
+        (w.managedRetry && this.managedChecking.has(w.managedRetry.requestId)) ||
+        (w.managedPush && this.managedChecking.has(w.managedPush.id)))
       throw new Error("관리형 푸시가 실행 중이거나 결과를 확인하고 있습니다. 푸시 결과가 확정된 뒤 그만둘 수 있습니다.");
     const unconfirmedPush = !!w.managedPush && ["running", "checking", "unknown"].includes(w.managedPush.state);
     const db = await this.db();
@@ -4550,6 +4564,23 @@ export class WorkflowEngine {
     if (archived && [w.plan, w.execute, w.reviewer].some(member => member?.id === archived &&
         !(member === w.execute && member.workspaceId === null))) return MEMBER_ARCHIVED_REFUSAL;
     return undefined;
+  }
+  /**
+   * The periodic check's second look at members it remembered archived: one read each, as observe reads them. A member
+   * seen back, or no longer one of its task's members, clears the reason, so the view offers resume again; a failed or
+   * empty read keeps it until the next tick.
+   */
+  private async recheckArchivedMembers() {
+    const workflows = (await this.db()).workflows;
+    for (const [id, agentId] of [...this.archivedMembers]) {
+      const w = workflows.find(row => row.id === id);
+      if (!w || ![w.plan, w.execute, w.reviewer].some(member => member?.id === agentId)) {
+        this.archivedMembers.delete(id);
+        continue;
+      }
+      const snapshot = await this.port.inspect(agentId).catch(() => null);
+      if (snapshot && !snapshot.archived) this.noteMember(w, agentId, false);
+    }
   }
   private noteMember(w: Workflow, agentId: string, gone: boolean) {
     if (gone) this.archivedMembers.set(w.id, agentId);
@@ -4822,6 +4853,7 @@ export class WorkflowEngine {
       await this.archives.checkArchives().catch((error) =>
         console.error("role-workflow: archive check failed; will retry:", error),
       );
+      await this.recheckArchivedMembers();
       const workflows = (await this.db()).workflows;
       const due = workflows.flatMap(w => {
         const at = this.recovery.due(w);
@@ -6105,8 +6137,9 @@ export class WorkflowEngine {
       : "각 자식에게 배정한 지시에 자기 갈래의 paseo-assignment 줄을 그대로 넣으세요.";
     const writeDelivery = (childAssignment || finalDirectedReview) && w.delegatedExecution?.assignments[0]?.deliveryId;
     const tracked = !!channel || guarded || childAssignment || !!writeDelivery;
-    // Refused push targets ride on an unfingerprinted host message to their reporter; the save below records them as noted.
-    const pushNote = tracked || standalone || pending.role === "reviewer" ? "" : this.takePushNote(w, member.id);
+    // Refused push targets ride on an unfingerprinted host message to their reporter; they stay queued until the send
+    // succeeds, and the save after it records them as noted.
+    const pushNote = tracked || standalone || pending.role === "reviewer" ? { reasons: [], text: "" } : this.pushNote(w, member.id);
     if (!tracked) await this.save();
     const continuation = "현재 대화의 상태와 이미 끝낸 작업을 확인하고 사용 한도에 막힌 지점부터 이어가세요. 완료한 명령·변경·푸시를 반복하지 말고, 새 질문이나 승인이 필요하면 기다리세요.";
     const simpleStart = standalone && w.startSelection?.mode === "simple" && !pending.retry;
@@ -6120,7 +6153,7 @@ export class WorkflowEngine {
             w.delegatedExecution?.assignments.map(a => `paseo-assignment ${a.deliveryId} ${a.branch}`).join("\n") +
             (claudeChildren ? "\n" + CHILD_RULE : "") : "") : "") +
       (primaryExecute && w.contract >= 4 ? `\n조정 대상 작업 ID: ${this.coordinationScope(w, pending.id).targets.join(", ")}. 사용자 제품 결정은 coordination_submit으로 질문을 등록하고, 독립 작업을 계속하세요. 작업 경계에서 coordination_checkpoint를 확인하고 실제 수신과 반영을 coordination_ack로 각각 기록하세요.` : "");
-    const delivery = tracked ? prompt + "\n전달 ID: " + pending.id : prompt + pushNote;
+    const delivery = tracked ? prompt + "\n전달 ID: " + pending.id : prompt + pushNote.text;
     if (tracked) {
       pending.deliveryHash = createHash("sha256").update(delivery).digest("hex");
       if (writeDelivery && w.delegatedExecution) {
@@ -6151,6 +6184,8 @@ export class WorkflowEngine {
       await this.save();
       return;
     }
+    // Only an untracked delivery carries a note; the save at the end of this delivery records it.
+    this.settlePushNote(w, member.id, pushNote.reasons);
     if (primaryReview) {
       await this.confirmDelivery(pending, member, { workflow: w, delivery: resultDelivery });
       return;

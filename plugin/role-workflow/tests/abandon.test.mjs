@@ -202,6 +202,46 @@ test("AC-06: a remembered archive is cleared once a resume finds the member back
   assert.equal((await view(f)).resumeRefusal, undefined);
 });
 
+test("AC-06: the periodic check clears a remembered archive once the conversation is unarchived", async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  f.agents.get("A").archived = true;
+  await f.engine.tick();
+  assert.equal(w.status, "paused", w.detail);
+  assert.equal((await view(f)).resumeRefusal, ARCHIVED_REFUSAL);
+  f.agents.get("A").archived = false;
+  // A failed or empty read keeps the reason for the next tick.
+  const inspect = f.port.inspect;
+  f.port.inspect = async () => { throw new Error("read failed"); };
+  await f.engine.tick();
+  f.port.inspect = async () => null;
+  await f.engine.tick();
+  assert.equal((await view(f)).resumeRefusal, ARCHIVED_REFUSAL);
+  f.port.inspect = inspect;
+  const calls = countInspects(f);
+  await f.engine.tick();
+  assert.equal(calls.count, 1, "one read of the remembered member");
+  assert.equal(w.status, "paused", "the check changes nothing but the remembered reason");
+  calls.count = 0;
+  assert.equal((await view(f)).resumeRefusal, undefined);
+  assert.equal(calls.count, 0, "the status read still inspects nothing");
+  assert.equal((await f.engine.control(f.id, "resume")).ok, true);
+});
+
+test("AC-06: a remembered member that is no longer the task's member is forgotten by the periodic check", async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  f.agents.get("A").archived = true;
+  await f.engine.tick();
+  assert.equal(f.engine.archivedMembers.get(f.id), "A");
+  f.engine.archivedMembers.set(f.id, "replaced-member");
+  const calls = countInspects(f);
+  await f.engine.tick();
+  assert.equal(calls.count, 0);
+  assert.equal(f.engine.archivedMembers.has(f.id), false);
+  assert.equal(w.status, "paused");
+});
+
 test("AC-06: a paused task's status read does not inspect its members", async t => {
   const f = await fixture(t);
   (await row(f)).status = "paused";
@@ -304,6 +344,58 @@ test("AC-03: a managed push this process is checking refuses abandon", async t =
   assert.ok(await row(f));
   f.engine.managedChecking.delete("retry-1");
   assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+});
+
+/** A runner whose recheck answers only when the test releases it. */
+function heldRecheck(f, record) {
+  const held = { release: null };
+  f.engine.managedRunner = {
+    read: async () => structuredClone(record),
+    history: async () => [],
+    recheck: () => new Promise(resolve => { held.release = () => resolve({ ...structuredClone(record), state: "failed", error: "rejected" }); }),
+  };
+  return held;
+}
+async function until(check) {
+  for (let i = 0; i < 100 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 5));
+  assert.ok(check());
+}
+
+test("AC-03: the user's push recheck refuses abandon until it settles", async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  w.managedPush = { ...managedPush(f, "checking"), epoch: w.pushEpoch };
+  assert.equal(w.managedRetry ?? null, null, "no automatic retry holds the request");
+  const held = heldRecheck(f, w.managedPush);
+  const recheck = f.engine.recheckManagedPush(f.id, w.managedPush.id);
+  await until(() => held.release);
+  assert.equal(f.engine.managedChecking.has(w.managedPush.id), true);
+  await assert.rejects(f.engine.control(f.id, "abandon"), /관리형 푸시가 실행 중/);
+  assert.ok(await row(f));
+  held.release();
+  assert.equal((await recheck).state, "failed");
+  assert.equal(f.engine.managedChecking.size, 0, "a settled recheck leaves the checking set");
+  assert.equal((await row(f)).managedPush.state, "failed");
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+});
+
+test("AC-03: a failed user recheck leaves the checking set, and a result for a task gone meanwhile ends quietly", async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  w.managedPush = { ...managedPush(f, "checking"), epoch: w.pushEpoch };
+  f.engine.managedRunner = { read: async () => structuredClone(w.managedPush), history: async () => [],
+    recheck: async () => { throw new Error("remote unreachable"); } };
+  await assert.rejects(f.engine.recheckManagedPush(f.id, w.managedPush.id), /remote unreachable/);
+  assert.equal(f.engine.managedChecking.size, 0);
+  const held = heldRecheck(f, w.managedPush);
+  const recheck = f.engine.recheckManagedPush(f.id, w.managedPush.id);
+  await until(() => held.release);
+  // The task leaves the list by another way than abandon (which this recheck refuses).
+  const db = await f.engine.db();
+  db.workflows = db.workflows.filter(entry => entry.id !== f.id);
+  held.release();
+  assert.equal((await recheck).state, "failed");
+  assert.equal(f.engine.managedChecking.size, 0);
 });
 
 for (const state of ["running", "checking", "unknown"])
