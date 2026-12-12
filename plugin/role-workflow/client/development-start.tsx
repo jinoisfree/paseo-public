@@ -7,6 +7,7 @@ import { currentDelegationSupport, models, selectMode, startDevelopment, type Ex
 import type { StartSelection } from "../shared/development-start";
 import { generalAgentLabel } from "../shared/general-agent";
 import { pickerThinking } from "../shared/executor-picker";
+import { startFocus, startMissing, type StartFocusInput, type StartPick } from "../shared/development-start-focus";
 import { PlanReviewPicker, usePickerOptions, type ReviewChoice } from "./executor-picker";
 
 type Workflow = z.input<typeof workflowViewSchema>;
@@ -70,7 +71,6 @@ function StartForm({ workflow, theme, onChanged }: Props) {
   const [transition, setTransition] = useState(false);
   const [catalog, setCatalog] = useState<{ provider: Provider; models: ExecutorModel[]; error: string | null } | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const { styles, line, option, action } = usePickerOptions(theme, busy);
   const plannerProvider = workflow.plannerAgent?.provider;
   const readSupport = useRpc(currentDelegationSupport);
   const [support, setSupport] = useState<"checking" | "yes" | "no">("checking");
@@ -103,6 +103,27 @@ function StartForm({ workflow, theme, onChanged }: Props) {
     !!mode && !!location && (location !== "current" || supported) && validWorker(worker) &&
     (mode !== "parallel" || validWorker(branch)) && !!placement && reviewReady
   ));
+  // Display only: which row to emphasize next and what is still missing, recomputed from the form on every render.
+  const startPick = (pick: WorkerDraft | null): StartPick | null => {
+    if (!pick) return null;
+    const listed = pick.provider === activeProvider && !currentCatalog?.error ? currentCatalog?.models.find(m => m.id === pick.model) : undefined;
+    return { model: pick.model, thinking: pick.thinking, modelListed: !!listed,
+      thinkingListed: pickerThinking(listed).some(t => t.id === pick.thinking) };
+  };
+  const focusInput: StartFocusInput = {
+    busy, mode, scopeOk: !!scope.trim() && scope.trim().length <= 16000, location,
+    // Without a planner provider the support is never read, and the form already says the current conversation is unavailable.
+    support: support === "checking" && !plannerProvider ? "no" : support,
+    provider,
+    catalog: !location || !activeProvider || (location === "current" && !supported) ? "idle"
+      : !currentCatalog ? "loading" : currentCatalog.error || !currentCatalog.models.length ? "error" : "ready",
+    worker: startPick(worker), branch: startPick(branch),
+    review: { enabled: review.enabled, provider: review.provider, model: review.model, thinking: review.thinking, complete: reviewReady },
+    placement,
+  };
+  const missing = startMissing(focusInput);
+  const { styles, line, option, zone, action, emphasize } = usePickerOptions(theme, busy, startFocus(focusInput));
+  const scopeEmphasis = emphasize("start-scope", false, busy);
 
   const select = (value: Mode | null) => {
     setMode(value); setMessage(""); setLocation(null); setDraftScope(null); setProvider(null);
@@ -139,13 +160,16 @@ function StartForm({ workflow, theme, onChanged }: Props) {
   };
   const modelFields = (label: string, pick: WorkerDraft | null, change: (pick: WorkerDraft) => void) => {
     const selected = currentCatalog?.models.find(m => m.id === pick?.model);
-    return <View style={styles.box} testID={label === "구현 담당" ? "development-worker" : "development-branch-default"}>
-      <Text style={styles.text}>{label}</Text>
+    const worker = label === "구현 담당";
+    const done = validWorker(pick);
+    return zone(worker ? "development-worker" : "development-branch-default", label, done, <>
       {line("모델", currentCatalog?.models.map(m => option(m.label, pick?.model === m.id,
-        () => change({ provider: activeProvider!, model: m.id, thinking: m.thinkingOptions.length ? null : "" }), m.id)))}
+        () => change({ provider: activeProvider!, model: m.id, thinking: m.thinkingOptions.length ? null : "" }), m.id, false,
+        worker ? "worker-model" : "branch-model")))}
       {selected && line("추론", pickerThinking(selected).map(t => option(t.label, pick?.thinking === t.id,
-        () => change({ provider: activeProvider!, model: selected.id, thinking: t.id }), t.id || "none")))}
-    </View>;
+        () => change({ provider: activeProvider!, model: selected.id, thinking: t.id }), t.id || "none", false,
+        worker ? "worker-thinking" : "branch-thinking")))}
+    </>, done ? "선택됨" : "선택 필요");
   };
 
   if (saved) return <Started selection={saved} theme={theme} />;
@@ -158,39 +182,41 @@ function StartForm({ workflow, theme, onChanged }: Props) {
     {!mode && <>
       <Text style={styles.text}>진행 방식을 선택하세요</Text>
       <View style={styles.row}>
-        {!discussion && option("브레인스토밍", false, () => void submit(null))}
-        {(["simple", "single", "parallel"] as const).map(m => option(modeNames[m], false, () => select(m)))}
+        {!discussion && option("브레인스토밍", false, () => void submit(null), "브레인스토밍", false, "start-mode")}
+        {(["simple", "single", "parallel"] as const).map(m => option(modeNames[m], false, () => select(m), modeNames[m], false, "start-mode"))}
       </View>
     </>}
     {mode && <>
       <Text style={styles.text}>{modeNames[mode]}</Text>
       <Text style={styles.text}>요청 범위</Text>
       <TextInput multiline accessibilityLabel="요청 범위" editable={!busy} value={scope} onChangeText={setDraftScope}
-        style={[styles.choice, styles.text, { minHeight: 72, textAlignVertical: "top" }]} />
+        testID={scopeEmphasis.testID}
+        style={[styles.choice, styles.text, { minHeight: 72, textAlignVertical: "top" }, scopeEmphasis.style]} />
       {scope.trim().length > 16000 && <Text style={styles.todo}>요청 범위를 16,000자 이내로 줄여 주세요.</Text>}
       {mode === "simple" ? <Text style={styles.muted}>현재 대화의 담당자가 직접 구현하고 점검합니다.</Text> : <>
         {line("실행 위치", (["current", "separate"] as const).map(value => option(value === "current" ? "현재 대화" : "별도 구현 대화",
-          value === location, () => { setLocation(value); setWorker(null); setBranch(null); }, value, value === "current" && !supported)))}
+          value === location, () => { setLocation(value); setWorker(null); setBranch(null); }, value, value === "current" && !supported, "start-location")))}
         {!supported && <Text style={styles.muted}>{support === "checking" && plannerProvider ? "현재 대화의 실행 권한을 확인하는 중…" : "현재 대화를 사용하려면 이 작업 폴더에 쓸 수 있는 권한과 제공자의 실행 기록을 모두 확인할 수 있어야 합니다."}</Text>}
         {location === "current" && <Text style={styles.muted}>고위험 작업은 구현에 참여하지 않은 다른 모델의 최종 검증을 받아야 완료할 수 있습니다.</Text>}
         {location === "separate" && mode === "parallel" && <Text style={styles.todo}>호스트가 구현 담당의 자식 실행 기록에서 갈래별 모델·추론과 변경 파일을 확인합니다. 실행 기록을 확인할 수 없으면 결과 검증에서 대기합니다.</Text>}
         {location === "separate" && line("구현 제품", (["codex", "claude"] as const).map(p => option(providerNames[p], p === provider,
-          () => { setProvider(p); setWorker(null); setBranch(null); }, p)))}
+          () => { setProvider(p); setWorker(null); setBranch(null); }, p, false, "start-provider")))}
         {location && activeProvider && <>
           {!currentCatalog && <Text style={styles.muted}>모델 목록을 불러오는 중…</Text>}
           {currentCatalog && (currentCatalog.error || !currentCatalog.models.length) && <View style={styles.box}>
             <Text style={styles.muted}>{currentCatalog.error ?? "선택할 수 있는 모델이 없습니다."}</Text>
-            {option("목록 다시 읽기", false, () => setAttempt(n => n + 1))}
+            {option("목록 다시 읽기", false, () => setAttempt(n => n + 1), "목록 다시 읽기", false, "start-catalog-retry")}
           </View>}
           {modelFields("구현 담당", worker, setWorker)}
           {mode === "parallel" && modelFields("모든 갈래의 하위 에이전트", branch, setBranch)}
         </>}
         <PlanReviewPicker workflow={workflow} theme={theme} approval={null} choice={review} onChoice={setReview}
-          onComplete={setReviewReady} locked={false} disabled={busy} title="구현 전 계획 검증" />
-        {line("다른 작업과 겹칠 때", (["worktree", "wait"] as const).map(p => option(placementNames[p], p === placement, () => setPlacement(p), p)))}
+          onComplete={setReviewReady} locked={false} disabled={busy} title="구현 전 계획 검증" emphasize={emphasize} />
+        {line("다른 작업과 겹칠 때", (["worktree", "wait"] as const).map(p => option(placementNames[p], p === placement, () => setPlacement(p), p, false, "placement")))}
       </>}
+      {!busy && !ready && missing.length > 0 && <Text style={styles.todo} testID="start-missing">{`먼저 고를 것: ${missing.join(", ")}`}</Text>}
       <View style={styles.row}>
-        {action(busy ? "확인 중…" : "개발 시작", busy || !ready, confirm)}
+        {action(busy ? "확인 중…" : "개발 시작", busy || !ready, confirm, "primary")}
         {option("취소", false, () => { select(null); setTransition(false); })}
       </View>
     </>}

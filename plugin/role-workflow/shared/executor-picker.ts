@@ -88,7 +88,9 @@ export function pickerBlockers(input: { contract: number; firstPlan?: boolean; a
 
 export const BLINK_MS = 600;
 export type FocusTarget = "review-toggle" | "review-provider" | "review-model" | "review-thinking" | "review-limit"
-  | "executor-model" | "executor-thinking" | "placement" | "primary";
+  | "executor-model" | "executor-thinking" | "placement" | "primary"
+  | "start-mode" | "start-scope" | "start-location" | "start-provider" | "start-catalog-retry"
+  | "worker-model" | "worker-thinking" | "branch-model" | "branch-thinking";
 export type PickerFocusInput = {
   busy: boolean; stage?: string; reviewRequired: boolean;
   localReview: boolean | null; reviewProvider: string | null; reviewModel: string; reviewThinking: string | null;
