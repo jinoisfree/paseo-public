@@ -8,12 +8,21 @@ import { fixture } from "./brainstorm-fixture.mjs";
 import { answerMain } from "./follow-up-fixture.mjs";
 
 const worker = { provider: "claude", model: "builder", thinking: "high" };
+const claudeWorker = worker;
+const CHILD_RULE = "paseo-child-rule 파일 변경은 Write/Edit 도구로만 한다. 셸 명령(perl·python·sed·cp·mv·리다이렉션·git checkout/restore)으로 파일을 만들거나 고치거나 되돌리지 않는다.";
+const CHILD_FOLLOW_UP = "자식 완료 뒤 담당 파일 보완이 필요하면 새 자식을 만들지 말고 같은 자식을 재개해 고치게 하고, 그 자식이 끝난 뒤 시험·커밋한다.";
 function git(f, ...args) {
   return execFileSync("git", ["-C", f.dir, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
     "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args], { encoding: "utf8" }).trim();
 }
-async function prepared(t, ids) {
+async function prepared(t, ids, worker = claudeWorker) {
   const f = await fixture(t, { mode: "undecided", contract: 11, probe: createRepoProbe() });
+  if (worker.provider !== "claude") {
+    // A current-conversation delegation runs children of the planner's own product.
+    const config = { ...f.config, provider: worker.provider + "/planner", modeId: "full-access" };
+    (await f.live()).plan.config = config;
+    f.agents.get("A").config = config;
+  }
   git(f, "init", "-q", "-b", "main");
   await writeFile(path.join(f.dir, ".git/info/exclude"), "*\n!A.txt\n!B.txt\n");
   git(f, "commit", "-qm", "Initial", "--allow-empty");
@@ -67,6 +76,18 @@ for (const ids of [["A"], ["A", "B"]]) test("current " + ids.join("+") + " pins 
   assert.equal(w.delegatedExecution.implementationCommit, git(f, "rev-parse", "HEAD"));
   assert.deepEqual(w.pushTargets, []);
   assert.deepEqual(f.created, []);
+});
+for (const provider of ["claude", "codex"]) test("T-E1 the first " + provider + " child assignment carries the verbatim lines and the follow-up guide", async t => {
+  const { f, branches } = await prepared(t, ["A", "B"], { ...worker, provider });
+  await answerMain(f, "plan", "plan", { riskLevel: "medium", branches });
+  const w = await f.live();
+  assert.equal(w.phase, "execute", w.detail);
+  const lines = f.sent.at(-1).prompt.split("\n");
+  for (const id of ["A", "B"]) assert.equal(lines.filter(line => line === `paseo-assignment ${w.pending.id} ${id}`).length, 1);
+  const rules = lines.filter(line => line.startsWith("paseo-child-rule"));
+  assert.deepEqual(rules, provider === "claude" ? [CHILD_RULE] : []);
+  assert.match(f.sent.at(-1).prompt, provider === "claude" ? /동기 Agent 도구 호출/ : /spawn_agent/);
+  assert.ok(f.sent.at(-1).prompt.includes(CHILD_FOLLOW_UP));
 });
 test("a parent report cannot replace provider evidence; three repair deliveries retain the original assignment", async t => {
   const { f, runs, deliveryId } = await started(t, ["A"]);

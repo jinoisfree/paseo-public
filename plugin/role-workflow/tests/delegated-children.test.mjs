@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -364,6 +364,256 @@ for (const provider of ["claude", "codex"]) {
     }
     f.query.branches[0].childId = "unrelated-child";
     assert.equal(await check(rows(cmd)), false, "fixed branch child ID differs");
+  });
+}
+
+// --- delegation-evidence-exit (REQ-DEE-02·03·04): scope evidence, resumption, failure stages ---
+
+const childB = "12345678-1111-4222-8111-0123456789ad", claudeB = "bcbcbcb";
+const save = (file, rows) => writeFileSync(file, rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+const shellCall = (id, command) => ({ type: "tool_use", name: "Bash", id, input: { command } });
+const codexShell = (call_id, cmd) => ({ type: "response_item",
+  payload: { type: "function_call", name: "exec_command", call_id, arguments: JSON.stringify({ cmd }) } });
+const codexActivity = (id, kind, thread = child) => ({ type: "event_msg", payload: { type: "item_completed", thread_id: parent,
+  turn_id: "p", item: { type: "SubAgentActivity", id, kind, agent_thread_id: thread, model: "chosen", reasoning_effort: "high" } } });
+
+/** Replace branch A's recorded Write/Edit with a shell call that has no file receipt. */
+function shellOnly(f, provider) {
+  if (provider === "codex") f.childRows[2] = codexShell("shell", "perl -pi -e s/one/two/ a.txt");
+  else {
+    f.childRows[0].message.content = [shellCall("shell", "perl -pi -e s/one/two/ a.txt")];
+    f.childRows[1].message.content = [result("shell", "")];
+  }
+  f.persist();
+}
+
+/** Add branch B owning b.txt; its child created b.txt with a shell call only. */
+function addShellBranch(f, provider) {
+  const cwd = f.query.cwd, dir = path.dirname(f.childFile);
+  f.query.branches.push({ id: "B", model: "chosen", thinking: "high", files: ["b.txt"] });
+  writeFileSync(path.join(cwd, "b.txt"), "bee\n");
+  const prompt = "Implement B.\npaseo-assignment delivery B";
+  if (provider === "codex") {
+    const file = path.join(dir, "rollout-2026-" + childB + ".jsonl");
+    execFileSync("sqlite3", [path.join(f.home, "state_5.sqlite"),
+      `insert into thread_spawn_edges values('${parent}','${childB}'); insert into threads values('${childB}','${file}');`]);
+    f.parentRows.push({ type: "response_item", payload: { type: "function_call", name: "spawn_agent", call_id: "spawnB",
+      arguments: JSON.stringify({ message: prompt }) } }, codexActivity("spawnB", "started", childB),
+    codexActivity("subagent-completed-cB", "completed", childB));
+    save(file, [{ type: "session_meta", payload: { id: childB, cwd, parent_thread_id: parent } },
+      { type: "turn_context", payload: { turn_id: "cB", cwd, model: "chosen", effort: "high" } },
+      codexShell("shellB", "printf 'bee\\n' > b.txt"), { type: "event_msg", payload: { turn_id: "cB", type: "task_complete" } }]);
+  } else {
+    f.parentRows.push({ type: "assistant", sessionId: parent, cwd, message: { content: [{ type: "tool_use", name: "Agent",
+      id: "spawnB", input: { prompt, subagent_type: "general-purpose" } }] } },
+    { type: "user", sessionId: parent, toolUseResult: { status: "completed", agentId: claudeB, resolvedModel: "chosen" },
+      message: { content: [result("spawnB", "complete")] } });
+    writeFileSync(path.join(dir, "agent-" + claudeB + ".meta.json"), JSON.stringify({
+      finished: true, spawnDepth: 1, agentType: "general-purpose", toolUseId: "spawnB" }));
+    save(path.join(dir, "agent-" + claudeB + ".jsonl"), [
+      { type: "assistant", effort: "high", message: { model: "chosen", content: [shellCall("shellB", "printf 'bee\\n' > b.txt")] } },
+      { type: "user", message: { content: [result("shellB", "")] } },
+      { type: "assistant", message: { stop_reason: "end_turn" } },
+    ].map(r => ({ ...r, cwd, sessionId: parent, agentId: claudeB, isSidechain: true })));
+  }
+  f.persist();
+}
+
+/** The parent resumes branch A's finished child after its receipt; the child edits two -> three and, if `ends`, finishes again. */
+function resumeChild(f, provider, { target, ends = true } = {}) {
+  const cwd = f.query.cwd;
+  if (provider === "codex") {
+    f.parentRows.push({ type: "response_item", payload: { type: "function_call", name: "followup_task",
+      arguments: JSON.stringify({ target: target ?? child, message: "fix the remaining test" }) } });
+    f.childRows.push({ type: "turn_context", payload: { turn_id: "d", cwd, model: "chosen", effort: "high" } },
+      { type: "event_msg", payload: { turn_id: "d", type: "task_started" } });
+    if (ends) {
+      f.childRows.push({ type: "event_msg", payload: { type: "item_completed", thread_id: child, turn_id: "d",
+        item: { type: "FileChange", id: "write-2", status: "completed", changes: {
+          [f.file]: { type: "update", unified_diff: "@@ -1 +1 @@\n-two\n+three\n" } } } } },
+      { type: "event_msg", payload: { turn_id: "d", type: "task_complete" } });
+      f.parentRows.push(codexActivity("subagent-completed-d", "completed"));
+    }
+  } else {
+    f.parentRows.push({ type: "assistant", sessionId: parent, cwd, message: { content: [{ type: "tool_use", name: "SendMessage",
+      id: "resume", input: { to: target ?? "acaccab", message: "fix the remaining test" } }] } });
+    const rows = [
+      { type: "user", isMeta: true, message: { role: "user", content: "The coordinator sent a message: fix the remaining test" } },
+      { type: "assistant", effort: "high", message: { model: "chosen", content: [{ type: "tool_use", name: "Edit", id: "edit-2",
+        input: { file_path: f.file, old_string: "two", new_string: "three" } }] } },
+      { type: "user", message: { content: [result("edit-2", "The file " + f.file + " has been updated successfully.")] } },
+    ];
+    if (ends) rows.push({ type: "assistant", message: { stop_reason: "end_turn" } });
+    f.childRows.push(...rows.map(r => ({ ...r, cwd, sessionId: parent, agentId: "acaccab", isSidechain: true })));
+  }
+  // The unfinished Codex turn recorded no file change, so the worktree keeps the first run's bytes.
+  if (provider === "claude" || ends) writeFileSync(f.file, "three\n");
+  f.persist();
+}
+
+function duplicateMarker(f, provider) {
+  f.parentRows.push(provider === "codex" ? { type: "response_item", payload: { type: "function_call", name: "spawn_agent",
+    call_id: "spawn-2", arguments: JSON.stringify({ message: assignment }) } } : { type: "assistant", sessionId: parent,
+    cwd: f.query.cwd, message: { content: [{ type: "tool_use", name: "Agent", id: "spawn-2", input: { prompt: assignment } }] } });
+  f.persist();
+}
+
+function parentWrite(f, provider, file) {
+  if (provider === "codex") f.parentRows.push({ type: "event_msg", payload: { thread_id: parent, type: "item_completed",
+    item: { type: "FileChange", status: "completed", changes: { [file]: { type: "add", content: "parent\n" } } } } });
+  else f.parentRows.push({ type: "assistant", sessionId: parent, cwd: f.query.cwd,
+    message: { content: [{ type: "tool_use", id: "parent-write", name: "Write", input: { file_path: file, content: "parent\n" } }] } });
+  f.persist();
+}
+
+for (const provider of ["claude", "codex"]) {
+  test(provider + " T-P1 attests each branch separately: replayed bytes or the changed owned scope", async t => {
+    const f = fixture(t, provider);
+    addShellBranch(f, provider);
+    writeFileSync(path.join(f.query.cwd, "unowned.txt"), "not B's file\n");
+    const observed = await observeDelegatedChildren(f.api, f.query);
+    assert.equal(observed.kind, "observed", observed.reason);
+    assert.deepEqual(observed.children.map(c => [c.branch, c.attestation, c.files]),
+      [["A", "bytes", ["a.txt"]], ["B", "scope", ["b.txt"]]]);
+    assert.deepEqual(observed.children.map(c => [c.model, c.effort]), [["chosen", "high"], ["chosen", "high"]]);
+  });
+
+  test(provider + " T-P1 accepts a shell-modified tracked file as scope evidence", async t => {
+    const f = fixture(t, provider);
+    shellOnly(f, provider);
+    const observed = await observeDelegatedChildren(f.api, f.query);
+    assert.equal(observed.kind, "observed", observed.reason);
+    assert.deepEqual(observed.children.map(c => [c.branch, c.attestation, c.files]), [["A", "scope", ["a.txt"]]]);
+  });
+
+  test(provider + " T-P2 scope evidence never covers parent writes, unrecorded differences or unchanged files", async t => {
+    const owned = fixture(t, provider);
+    addShellBranch(owned, provider);
+    parentWrite(owned, provider, path.join(owned.query.cwd, "b.txt"));
+    const ownership = await observeDelegatedChildren(owned.api, owned.query);
+    assert.equal(ownership.kind, "unavailable");
+    assert.equal(ownership.stage, "ownership");
+    assert.equal(ownership.branch, "B");
+    assert.equal(ownership.file, "b.txt");
+
+    const differs = fixture(t, provider);
+    writeFileSync(differs.file, "changed outside the child's records\n");
+    const files = await observeDelegatedChildren(differs.api, differs.query);
+    assert.equal(files.kind, "unavailable");
+    assert.equal(files.stage, "files");
+    assert.equal(files.branch, "A");
+    assert.equal(files.file, "a.txt");
+    assert.match(files.reason, /갈래 A: `a\.txt`/);
+
+    const unchanged = fixture(t, provider);
+    shellOnly(unchanged, provider);
+    writeFileSync(unchanged.file, "one\n");
+    const none = await observeDelegatedChildren(unchanged.api, unchanged.query);
+    assert.equal(none.kind, "unavailable");
+    assert.equal(none.stage, "files");
+    assert.equal(none.branch, "A");
+
+    const outside = fixture(t, provider);
+    shellOnly(outside, provider);
+    const other = path.join(outside.query.cwd, "other.txt");
+    writeFileSync(other, "outside\n");
+    if (provider === "codex") outside.childRows.splice(2, 0, { type: "event_msg", payload: { type: "item_completed",
+      thread_id: child, turn_id: "c", item: { type: "FileChange", id: "w", status: "completed",
+        changes: { [other]: { type: "add", content: "outside\n" } } } } });
+    else outside.childRows.splice(2, 0, ...[
+      { type: "assistant", effort: "high", message: { model: "chosen", content: [{ type: "tool_use", name: "Write", id: "w",
+        input: { file_path: other, content: "outside\n" } }] } },
+      { type: "user", message: { content: [result("w", "File created successfully at: " + other)] } },
+    ].map(r => ({ ...r, cwd: outside.query.cwd, sessionId: parent, agentId: "acaccab", isSidechain: true })));
+    outside.persist();
+    const escaped = await observeDelegatedChildren(outside.api, outside.query);
+    assert.equal(escaped.kind, "unavailable", "a Write/Edit outside the branch never falls back to scope");
+    assert.equal(escaped.stage, "files");
+    assert.equal(escaped.file, "other.txt");
+  });
+
+  test(provider + " T-P3 accepts resuming the same finished child and replays its later changes", async t => {
+    const f = fixture(t, provider);
+    resumeChild(f, provider);
+    const observed = await observeDelegatedChildren(f.api, f.query);
+    assert.equal(observed.kind, "observed", observed.reason);
+    assert.deepEqual(observed.children.map(c => [c.branch, c.attestation, c.files]), [["A", "bytes", ["a.txt"]]]);
+    writeFileSync(f.file, "two\n");
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable", "final bytes include the resumed edit");
+    if (provider === "codex") {
+      // A resumed turn without a file change leaves the first receipt as the last write receipt;
+      // the later native end and its receipt still prove the child finished after the resumption.
+      const quiet = fixture(t, provider);
+      quiet.parentRows.push({ type: "response_item", payload: { type: "function_call", name: "followup_task",
+        arguments: JSON.stringify({ target: child, message: "explain the change" }) } }, codexActivity("subagent-completed-d", "completed"));
+      quiet.childRows.push({ type: "turn_context", payload: { turn_id: "d", cwd: quiet.query.cwd, model: "chosen", effort: "high" } },
+        { type: "event_msg", payload: { turn_id: "d", type: "task_complete" } });
+      quiet.persist();
+      const answered = await observeDelegatedChildren(quiet.api, quiet.query);
+      assert.equal(answered.kind, "observed", answered.reason);
+      quiet.parentRows.pop();
+      quiet.persist();
+      assert.equal((await observeDelegatedChildren(quiet.api, quiet.query)).stage, "completion", "no receipt after the resumption");
+    }
+  });
+
+  test(provider + " T-P4 rejects an unfinished resumption, an unassigned target and a second launch", async t => {
+    const open = fixture(t, provider);
+    resumeChild(open, provider, { ends: false });
+    const unfinished = await observeDelegatedChildren(open.api, open.query);
+    assert.equal(unfinished.kind, "unavailable");
+    assert.equal(unfinished.stage, "completion");
+
+    const stranger = fixture(t, provider);
+    resumeChild(stranger, provider, { target: "someone-else" });
+    const unassigned = await observeDelegatedChildren(stranger.api, stranger.query);
+    assert.equal(unassigned.kind, "unavailable");
+    assert.equal(unassigned.stage, "completion");
+
+    const twice = fixture(t, provider);
+    duplicateMarker(twice, provider);
+    const launched = await observeDelegatedChildren(twice.api, twice.query);
+    assert.equal(launched.kind, "unavailable");
+    assert.equal(launched.stage, "assignment");
+  });
+
+  test(provider + " T-P5 reports each failure stage without absolute paths", async t => {
+    const cases = {
+      session: f => { f.agent.archivedAt = "2026-01-02T00:00:00Z"; },
+      assignment: f => duplicateMarker(f, provider),
+      completion: f => { f.query.branches[0].thinking = "low"; },
+      files: f => writeFileSync(f.file, "changed outside the child's records\n"),
+      ownership: f => { parentWrite(f, provider, f.file); },
+      opaque: f => {
+        if (provider === "codex") f.parentRows.splice(3, 0, codexShell("early", "arbitrary code"));
+        else f.parentRows.splice(1, 0, { type: "assistant", sessionId: parent, cwd: f.query.cwd,
+          message: { content: [shellCall("early", "arbitrary command")] } });
+        f.persist();
+      },
+      unknown: f => writeFileSync(f.childFile, readFileSync(f.childFile, "utf8") + "{not json\n"),
+    };
+    for (const [stage, breakIt] of Object.entries(cases)) {
+      const f = fixture(t, provider);
+      breakIt(f);
+      const observed = await observeDelegatedChildren(f.api, f.query);
+      assert.equal(observed.kind, "unavailable", stage);
+      assert.equal(observed.stage, stage);
+      assert.equal(typeof observed.reason, "string");
+      assert.doesNotMatch(observed.reason, /기존 실행을 보존하세요/);
+      const temp = path.dirname(f.query.cwd);
+      for (const hidden of [temp, realpathSync(temp), f.query.cwd, f.home])
+        assert.equal(JSON.stringify(observed).includes(hidden), false, stage + " leaks " + hidden);
+      if (observed.file !== undefined) assert.equal(path.isAbsolute(observed.file), false);
+    }
+  });
+
+  test(provider + " T-P6 a resumed child still blocks writer release", async t => {
+    const f = fixture(t, provider);
+    f.query.deliveryHash = createHash("sha256").update(f.dispatch).digest("hex");
+    assert.equal(await delegatedWritersSettled(f.api, f.query), true, "the same record without a resumption releases");
+    resumeChild(f, provider);
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "observed");
+    assert.equal(await delegatedWritersSettled(f.api, f.query), false);
   });
 }
 

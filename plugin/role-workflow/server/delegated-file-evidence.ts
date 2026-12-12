@@ -4,17 +4,48 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { within } from "../shared/subagent-plan";
 import { gitEnvironment } from "./git-environment";
+import type { DelegatedEvidenceStage } from "./delegated-children";
 
 const run = promisify(execFile);
 const maxBytes = 16 * 1024 * 1024;
 
+/**
+ * Why a file comparison failed. `outside` (a Write/Edit outside the branch) never falls back to
+ * scope evidence; the others may when the child record shows an opaque write-capable tool.
+ */
+export type FilesFailureKind = "differs" | "noRecord" | "noChange" | "outside";
+export type EvidenceDetail = { branch?: string; file?: string; kind?: FilesFailureKind };
+
 export class EvidenceFailure extends Error {
-  constructor(readonly stage: "session" | "assignment" | "completion" | "files" | "ownership" | "opaque") {
+  constructor(readonly stage: Exclude<DelegatedEvidenceStage, "unknown">, readonly detail: EvidenceDetail = {}) {
     super(stage);
   }
 }
-export function requireEvidence(value: unknown, stage: EvidenceFailure["stage"] = "files"): asserts value {
-  if (!value) throw new EvidenceFailure(stage);
+export function requireEvidence(value: unknown, stage: EvidenceFailure["stage"] = "files",
+  detail?: EvidenceDetail): asserts value {
+  if (!value) throw new EvidenceFailure(stage, detail);
+}
+
+/** Only repository-relative paths inside the worktree may be shown; never absolute or escaping paths. */
+export function shownPath(relative: unknown): string | undefined {
+  return typeof relative === "string" && relative && !path.isAbsolute(relative) &&
+    !relative.split(/[\\/]/).includes("..") ? relative : undefined;
+}
+
+/**
+ * Paths under the branch's owned entries whose worktree state differs from the base commit,
+ * including untracked (not ignored) files. Used only when byte replay cannot attest a branch.
+ */
+export async function changedOwnedFiles(root: string, base: string, owned: string[]): Promise<string[]> {
+  requireEvidence(/^(?:[\da-f]{40}|[\da-f]{64})$/.test(base) && owned.length > 0 &&
+    owned.every(entry => shownPath(entry.replace(/\/+$/, ""))));
+  const git = async (...args: string[]) => (await run("git", ["--literal-pathspecs", "-C", root, ...args],
+    { env: gitEnvironment(), encoding: "utf8", timeout: 10_000, maxBuffer: maxBytes })).stdout.split("\0").filter(Boolean);
+  const changed = [
+    ...await git("diff", "--name-only", "--relative", "--no-renames", "-z", base, "--", ...owned),
+    ...await git("ls-files", "--others", "--exclude-standard", "-z", "--", ...owned),
+  ];
+  return [...new Set(changed)].filter(file => shownPath(file) && owned.some(owner => within(owner, file))).sort();
 }
 
 type Change = { kind: "write"; text: string } | { kind: "delete" }
@@ -90,7 +121,8 @@ export class DelegatedFiles {
     const directory = await realpath(path.dirname(absolute));
     const relative = path.relative(root, path.join(directory, path.basename(absolute)));
     requireEvidence(relative && !relative.split(path.sep).some(p => p === ".." || p.toLowerCase() === ".git") &&
-      !path.isAbsolute(relative) && this.owned.some(owner => within(owner, relative)));
+      !path.isAbsolute(relative) && this.owned.some(owner => within(owner, relative)), "files",
+    { kind: "outside", file: shownPath(relative) });
     let state = this.states.get(relative);
     if (!state) {
       const initial = await this.baseFile(relative);
@@ -116,6 +148,7 @@ export class DelegatedFiles {
   }
 
   async verify() {
+    requireEvidence(this.states.size > 0, "files", { kind: "noRecord" });
     const files: string[] = [];
     for (const [relative, state] of this.states) {
       const full = path.join(this.root, relative);
@@ -123,13 +156,14 @@ export class DelegatedFiles {
         if (error.code !== "ENOENT") throw error;
         return null;
       });
-      if (state.value === null) requireEvidence(stat === null);
+      const detail = { kind: "differs", file: shownPath(relative) } as const;
+      if (state.value === null) requireEvidence(stat === null, "files", detail);
       else requireEvidence(stat?.isFile() && stat.size <= maxBytes &&
         await realpath(full) === path.join(await realpath(this.root), relative) &&
-        (await readFile(full)).equals(Buffer.from(state.value)));
+        (await readFile(full)).equals(Buffer.from(state.value)), "files", detail);
       if (state.initial !== state.value) files.push(relative);
     }
-    requireEvidence(files.length > 0);
+    requireEvidence(files.length > 0, "files", { kind: "noChange" });
     return files.sort();
   }
 }

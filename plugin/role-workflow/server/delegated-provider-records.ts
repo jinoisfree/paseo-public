@@ -8,7 +8,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { within } from "../shared/subagent-plan";
 import type { DelegatedChildQuery } from "./delegated-children";
-import { DelegatedFiles, EvidenceFailure, requireEvidence } from "./delegated-file-evidence";
+import { changedOwnedFiles, DelegatedFiles, EvidenceFailure, requireEvidence, shownPath } from "./delegated-file-evidence";
 import { ParentReadCommands } from "./delegated-read-commands";
 import { paseoHome } from "./paths";
 
@@ -301,7 +301,8 @@ export async function parentOwnership(provider: Provider, rows: Row[], query: De
     const resolved = path.resolve(cwd, file);
     const dir = await realpath(path.dirname(resolved));
     const relative = path.relative(root, path.join(dir, path.basename(resolved)));
-    requireEvidence(!query.branches.some(b => b.files.some(owner => within(owner, relative))), "ownership");
+    const owner = query.branches.find(b => b.files.some(owned => within(owned, relative)));
+    requireEvidence(!owner, "ownership", { branch: owner?.id, file: shownPath(relative) });
   }
 }
 
@@ -332,43 +333,84 @@ function codexSpawn(parent: Row[], id: string,
   return { start, activities, childId, taskName: JSON.parse(spawn.arguments).task_name };
 }
 
+/**
+ * Byte replay is the primary evidence. Only when it cannot attest the worktree and the child itself
+ * ran a write-capable tool without a file receipt (shell and similar) do the branch's changed owned
+ * paths stand in as scope evidence. A Write/Edit outside the branch never falls back.
+ */
+async function attest(q: DelegatedChildQuery, branch: Branch, opaqueCalls: number, scopeChecks: () => void,
+  replay: () => Promise<string[]>): Promise<{ files: string[]; attestation: "bytes" | "scope" }> {
+  try {
+    return { files: await replay(), attestation: "bytes" };
+  } catch (error) {
+    if (!(error instanceof EvidenceFailure) || error.stage !== "files" || error.detail.kind === "outside" || opaqueCalls === 0)
+      throw error;
+  }
+  scopeChecks();
+  const files = await changedOwnedFiles(q.cwd, q.baseCommit, branch.files);
+  requireEvidence(files.length > 0, "files", { kind: "noChange" });
+  return { files, attestation: "scope" };
+}
+
+const codexTaskStates = ["task_started", "task_complete", "turn_aborted"];
+
 export async function readCodexChild(root: string, parent: Row[], id: string,
   q: DelegatedChildQuery, branch: Branch) {
   const { start, activities, childId, taskName } = codexSpawn(parent, id, q, branch);
   requireEvidence(start.item.model === branch.model && start.item.reasoning_effort === branch.thinking, "completion");
   const rows = await codexRecords(root, childId, r => r.type === "session_meta" && r.payload?.id === childId ||
-    r.type === "turn_context" || r.type === "event_msg" && (r.payload?.type === "task_complete" ||
-      r.payload?.item?.type === "FileChange"));
+    r.type === "turn_context" || r.type === "event_msg" && (codexTaskStates.includes(r.payload?.type) ||
+      r.payload?.item?.type === "FileChange") || opaqueParentCall("codex", r));
   requireEvidence(meta(rows, childId).parent_thread_id === id && childId !== id, "session");
-  const writer = new DelegatedFiles(q.cwd, q.baseCommit, branch.files);
+  const opaqueCalls = rows.filter(r => opaqueParentCall("codex", r)).length;
+  // The child's last native state and the parent's last receipt for it. A reactivated child must end again here.
+  const end = rows.filter(r => r.type === "event_msg" && codexTaskStates.includes(r.payload?.type)).at(-1)?.payload;
+  const last = activities.filter(a => a.item.agent_thread_id === childId).at(-1);
+  const endedAt = end?.type === "task_complete" && typeof end.turn_id === "string" && end.turn_id &&
+    last?.item.kind === "completed" && last.item.id === "subagent-completed-" + end.turn_id &&
+    last.logOrdinal > start.logOrdinal ? last.logOrdinal as number : 0;
+  const selected = (contexts: Row[]) => contexts.length > 0 && contexts.every(r => r.payload.model === branch.model &&
+    r.payload.effort === branch.thinking);
   const writes = completed(rows, childId).filter(p => p.item?.type === "FileChange" && p.item.status === "completed");
-  requireEvidence(writes.length > 0);
+  const turns = [...new Set(writes.map(w => w.turn_id))];
+  const contextsOf = (turn: unknown) => rows.filter(r => r.type === "turn_context" && r.payload?.turn_id === turn);
   let receivedAt = 0;
-  for (const turn of new Set(writes.map(w => w.turn_id))) {
+  // Model, completion and receipt checks precede replay so a scope fallback never skips them.
+  for (const turn of turns) {
     requireEvidence(typeof turn === "string" && turn.length);
-    const contexts = rows.filter(r => r.type === "turn_context" && r.payload?.turn_id === turn);
-    requireEvidence(contexts.length && contexts.every(r => r.payload.model === branch.model && r.payload.effort === branch.thinking &&
-      r.payload.cwd === contexts[0].payload.cwd), "completion");
+    const contexts = contextsOf(turn);
+    requireEvidence(selected(contexts) && contexts.every(r => r.payload.cwd === contexts[0].payload.cwd), "completion");
     requireEvidence(rows.some(r => r.type === "event_msg" && r.payload?.type === "task_complete" && r.payload.turn_id === turn), "completion");
     const receipt = one(activities.filter(p => p.item.kind === "completed" && p.item.agent_thread_id === childId &&
       p.item.id === "subagent-completed-" + turn));
     requireEvidence(receipt.logOrdinal > start.logOrdinal, "completion");
     receivedAt = Math.max(receivedAt, receipt.logOrdinal);
-    for (const write of writes.filter(w => w.turn_id === turn)) {
-      for (const [file, detail] of Object.entries(write.item.changes)) {
-        const change = detail as Row;
-        const cwd = contexts[0].payload.cwd;
-        if (change.type === "add") await writer.apply(file, cwd, { kind: "write", text: change.content });
-        else if (change.type === "delete") await writer.apply(file, cwd, { kind: "delete" });
-        else {
-          requireEvidence(change.type === "update" && !change.move_path);
-          await writer.apply(file, cwd, { kind: "patch", diff: change.unified_diff });
+  }
+  const writer = new DelegatedFiles(q.cwd, q.baseCommit, branch.files);
+  const evidence = await attest(q, branch, opaqueCalls, () => {
+    requireEvidence(selected(rows.filter(r => r.type === "turn_context")) && endedAt > 0, "completion");
+    receivedAt = Math.max(receivedAt, endedAt);
+  }, async () => {
+    requireEvidence(writes.length > 0, "files", { kind: "noRecord" });
+    for (const turn of turns) {
+      const cwd = contextsOf(turn)[0].payload.cwd;
+      for (const write of writes.filter(w => w.turn_id === turn)) {
+        for (const [file, detail] of Object.entries(write.item.changes)) {
+          const change = detail as Row;
+          if (change.type === "add") await writer.apply(file, cwd, { kind: "write", text: change.content });
+          else if (change.type === "delete") await writer.apply(file, cwd, { kind: "delete" });
+          else {
+            requireEvidence(change.type === "update" && !change.move_path);
+            await writer.apply(file, cwd, { kind: "patch", diff: change.unified_diff });
+          }
         }
       }
     }
-  }
-  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(),
-    receivedAt, targets: [childId, taskName, start.item.agent_path] };
+    return writer.verify();
+  });
+  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, ...evidence,
+    receivedAt, targets: [childId, taskName, start.item.agent_path],
+    endedAfter: (calls: number[]) => endedAt > Math.max(...calls) };
 }
 
 function blocks(row: Row): Row[] {
@@ -399,11 +441,18 @@ export async function readClaudeChild(root: string, parent: Row[], id: string,
   q: DelegatedChildQuery, branch: Branch) {
   const { base, childId, receivedAt, receipt, targetName } = await claudeSpawn(root, parent, id, q, branch);
   requireEvidence(receipt.resolvedModel === branch.model, "completion");
+  // A resumed child appends its later prompt, changes and end to the same transcript.
   const rows = await records(root, base + ".jsonl", r => r.sessionId === id && r.agentId === childId && r.isSidechain === true &&
-    (r.type === "assistant" && (r.message?.stop_reason === "end_turn" || blocks(r).some(b => b.type === "tool_use" &&
-      (b.name === "Write" || b.name === "Edit"))) || r.type === "user" && blocks(r).some(b => b.type === "tool_result")));
-  requireEvidence(rows.some(r => r.type === "assistant" && r.message?.stop_reason === "end_turn"), "completion");
-  const writer = new DelegatedFiles(q.cwd, q.baseCommit, branch.files);
+    (r.type === "assistant" || r.type === "user"));
+  const isEnd = (r: Row | undefined) => r?.type === "assistant" && r.message?.stop_reason === "end_turn";
+  requireEvidence(rows.some(r => isEnd(r)), "completion");
+  const ended = isEnd(rows.at(-1));
+  // A prompt row directly after an end is a resumption (SendMessage) of this finished child.
+  const resumptions = rows.filter((r, i) => i > 0 && r.type === "user" &&
+    !blocks(r).some(b => b.type === "tool_result") && isEnd(rows[i - 1])).length;
+  const opaqueRows = rows.filter(r => opaqueParentCall("claude", r));
+  const edits: { row: Row; b: Row; result: Row }[] = [];
+  // Model checks of every successful Write/Edit precede replay so a scope fallback never skips them.
   for (const [index, row] of rows.entries()) {
     if (row.type !== "assistant") continue;
     for (const b of blocks(row).filter(b => b.type === "tool_use" && (b.name === "Write" || b.name === "Edit"))) {
@@ -411,6 +460,13 @@ export async function readClaudeChild(root: string, parent: Row[], id: string,
         .filter(block => block.type === "tool_result" && block.tool_use_id === b.id));
       if (result.is_error === true) continue;
       requireEvidence(row.message.model === branch.model && row.effort === branch.thinking, "completion");
+      edits.push({ row, b, result });
+    }
+  }
+  const writer = new DelegatedFiles(q.cwd, q.baseCommit, branch.files);
+  const evidence = await attest(q, branch, opaqueRows.length, () => requireEvidence(opaqueRows.every(r =>
+    r.message?.model === branch.model && r.effort === branch.thinking), "completion"), async () => {
+    for (const { row, b, result } of edits) {
       requireEvidence(typeof b.id === "string" && b.id && typeof result.content === "string" && b.input && typeof b.input.file_path === "string");
       const file = b.input.file_path;
       if (b.name === "Write") {
@@ -426,9 +482,11 @@ export async function readClaudeChild(root: string, parent: Row[], id: string,
           after: b.input.new_string, all: b.input.replace_all === true });
       }
     }
-  }
-  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(),
-    receivedAt, targets: [childId, targetName] };
+    return writer.verify();
+  });
+  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, ...evidence,
+    receivedAt, targets: [childId, targetName],
+    endedAfter: (calls: number[]) => ended && resumptions >= calls.length };
 }
 
 

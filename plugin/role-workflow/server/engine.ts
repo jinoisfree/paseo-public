@@ -666,6 +666,21 @@ const RESULT_WAIT = "구현 결과 확인 대기";
  */
 const RESULT_WAIT_DEFERRALS = 5;
 const REVIEW_IN_PROGRESS = "계획 담당이 구현 결과를 검토하고 있습니다.";
+/** A branch accepted on Git change scope alone, because the child's Write/Edit record could not replay its bytes. */
+const SCOPE_ATTESTED = "변경 범위만 대조(바이트 대조 생략)";
+const scopeAttested = (branch: string) => `갈래 ${branch}: ${SCOPE_ATTESTED}`;
+/** The review detail repeats the scope-only branches its queued instruction names; no stored field records them. */
+function reviewDetail(prompt: string | undefined) {
+  const scope = (prompt ?? "").split("\n").filter(line => /^갈래 \S+: 변경 범위만 대조\(바이트 대조 생략\)$/.test(line));
+  return scope.length ? REVIEW_IN_PROGRESS + "\n" + [...new Set(scope)].join("\n") : REVIEW_IN_PROGRESS;
+}
+/** Provider evidence stages that another report from the director cannot change: the flow stops at the first one. */
+const UNREPAIRABLE_STAGES = new Set(["assignment", "completion", "files", "ownership", "opaque"]);
+/** paseo-child-rule: the line every Claude child receives verbatim; the host replays only Write/Edit records. */
+const CHILD_RULE = "paseo-child-rule 파일 변경은 Write/Edit 도구로만 한다. 셸 명령(perl·python·sed·cp·mv·리다이렉션·git checkout/restore)으로 파일을 만들거나 고치거나 되돌리지 않는다.";
+const CHILD_FOLLOW_UP = "자식 완료 뒤 담당 파일 보완이 필요하면 새 자식을 만들지 말고 같은 자식을 재개해 고치게 하고, 그 자식이 끝난 뒤 시험·커밋한다.";
+/** Document-only commits accepted after the implementation commit at the final review. */
+const MAX_DOCUMENT_COMMITS = 20;
 const INITIAL_REQUEST_READ = { attempts: 5, intervalMs: 300 } as const;
 
 const CONTINUE = "중단된 지점부터 이어서 진행하세요. 이미 끝낸 작업은 반복하지 마세요.";
@@ -836,6 +851,11 @@ export class WorkflowEngine {
   private savedDatabase: string | undefined;
   private readonly startCheckpoints: DevelopmentStartCheckpoints;
   private readonly savedHandoffs = new Map<string, string>();
+  /**
+   * Branches the accepted result's provider observation attested on change scope only, held from the result check to
+   * the review instruction queued in the same step. Never stored: the queued prompt and the detail carry the note.
+   */
+  private readonly scopeAttestations = new Map<string, string[]>();
   private readonly scopeCache = new Map<string, Promise<string>>();
   private readonly managedRunner: ManagedPushRunner;
   private readonly managedExecutions = new Map<string, ManagedPush>();
@@ -5809,9 +5829,14 @@ export class WorkflowEngine {
     const childDispatch = w.contract === 11 && (childAssignment || pending.role === "execute") &&
       !!w.delegatedExecution?.assignments.length;
     const initialDispatch = childDispatch && !pending.retry && w.delegatedExecution!.assignments.every(a => a.deliveryId === pending.id);
-    const childTools = initialDispatch && this.executorProvider(w) === "claude"
+    const claudeChildren = initialDispatch && this.executorProvider(w) === "claude";
+    const childTools = claudeChildren
       ? "각 갈래를 같은 메시지의 동기 Agent 도구 호출로 배정하세요(run_in_background=false). 자식은 Write/Edit로 파일을 변경합니다."
       : "각 갈래의 spawn_agent에 선택한 모델·추론을 명시하세요. 자식은 파일 변경 도구를 사용합니다.";
+    // Codex children change files with apply_patch, which the provider records; only Claude children get the rule line.
+    const childLines = claudeChildren
+      ? "각 자식에게 배정한 지시에 자기 갈래의 paseo-assignment 줄과 모든 자식 공통의 paseo-child-rule 줄을 그대로 넣으세요."
+      : "각 자식에게 배정한 지시에 자기 갈래의 paseo-assignment 줄을 그대로 넣으세요.";
     const writeDelivery = (childAssignment || finalDirectedReview) && w.delegatedExecution?.assignments[0]?.deliveryId;
     const tracked = !!channel || guarded || childAssignment || !!writeDelivery;
     if (!tracked) await this.save();
@@ -5822,8 +5847,10 @@ export class WorkflowEngine {
         ? this.childRepair(w, ["이전 지시의 실행 결과를 확인하고 보고하세요."]) : pending.prompt) +
       ((pending.role === "execute" || childAssignment) && w.subagents?.plan && (w.contract < 11 || initialDispatch)
         ? "\n\n" + subagentAssignment(w.subagents.plan, w.subagents.choices, this.executorProvider(w)) +
-          (w.contract === 11 ? "\n" + childTools + " 부모는 자식 실행 중에는 제공자의 자식 완료 영수증을 기다리세요. 셸 조회, 파일 편집, 시험과 커밋은 모든 자식의 완료 영수증을 받은 뒤에 실행하세요. 각 자식에게 배정한 지시에 다음 줄을 그대로 넣으세요. 각 갈래를 한 번만 실행하고 결과를 수신한 뒤 result로 보고하세요.\n" +
-            w.delegatedExecution?.assignments.map(a => `paseo-assignment ${a.deliveryId} ${a.branch}`).join("\n") : "") : "") +
+          (w.contract === 11 ? "\n" + childTools + " 부모는 자식 실행 중에는 제공자의 자식 완료 영수증을 기다리세요. 셸 조회, 파일 편집, 시험과 커밋은 모든 자식의 완료 영수증을 받은 뒤에 실행하세요. 갈래마다 자식을 한 번만 만들고 결과를 수신한 뒤 result로 보고하세요. " +
+            CHILD_FOLLOW_UP + " " + childLines + "\n" +
+            w.delegatedExecution?.assignments.map(a => `paseo-assignment ${a.deliveryId} ${a.branch}`).join("\n") +
+            (claudeChildren ? "\n" + CHILD_RULE : "") : "") : "") +
       (primaryExecute && w.contract >= 4 ? `\n조정 대상 작업 ID: ${this.coordinationScope(w, pending.id).targets.join(", ")}. 사용자 제품 결정은 coordination_submit으로 질문을 등록하고, 독립 작업을 계속하세요. 작업 경계에서 coordination_checkpoint를 확인하고 실제 수신과 반영을 coordination_ack로 각각 기록하세요.` : "");
     const delivery = tracked ? prompt + "\n전달 ID: " + pending.id : prompt;
     if (tracked) {
@@ -5874,7 +5901,8 @@ export class WorkflowEngine {
       w,
       simpleStart ? "현재 대화에서 단순 개발을 시작했습니다." : standalone ? "같은 대화에서 사용 한도로 중단된 작업을 이어가고 있습니다." :
         childAssignment ? "현재 계획 대화가 하위 에이전트의 구현을 지휘하고 있습니다." :
-        pending.role === "reviewer" ? `${w.planReview.error ? w.planReview.error + "\n" : ""}계획 검증 중 (${w.planReview.round}/${w.planReview.maxRounds})` : answering ? "계획 담당이 답변을 처리하고 있습니다." : descriptions[pending.phase],
+        pending.role === "reviewer" ? `${w.planReview.error ? w.planReview.error + "\n" : ""}계획 검증 중 (${w.planReview.round}/${w.planReview.maxRounds})` : answering ? "계획 담당이 답변을 처리하고 있습니다." :
+        pending.phase === "review" && directsChildren(w) ? reviewDetail(pending.prompt) : descriptions[pending.phase],
     );
     await this.save();
   }
@@ -5944,7 +5972,8 @@ export class WorkflowEngine {
     member.rememberedThrough = pending.rememberedThrough ?? member.rememberedThrough;
     if (review) {
       review.workflow.recoveryCheck = null;
-      if (review.workflow.status === "active") this.touch(review.workflow, REVIEW_IN_PROGRESS);
+      if (review.workflow.status === "active")
+        this.touch(review.workflow, directsChildren(review.workflow) ? reviewDetail(pending.prompt) : REVIEW_IN_PROGRESS);
     }
     await this.save();
     if (review) await this.releaseResultDelivery(review.workflow, review.delivery);
@@ -6623,6 +6652,16 @@ export class WorkflowEngine {
     return choices;
   }
   private async checkDelegatedChildren(w: Workflow, runs: ReturnType<typeof subagentRuns>, final: boolean) {
+    return (await this.inspectDelegatedChildren(w, runs, final)).problems;
+  }
+  /**
+   * Provider evidence for the director's children. `stop` marks a failure another report cannot change (the evidence
+   * stage of an unavailable observation); `scope` lists branches accepted on Git change scope instead of replayed bytes.
+   * Observations without a stage or attestation (older providers) count as "unknown" and "bytes".
+   */
+  private async inspectDelegatedChildren(w: Workflow, runs: ReturnType<typeof subagentRuns>, final: boolean):
+    Promise<{ problems: string[]; stop?: boolean; scope?: string[] }> {
+    const fail = (...problems: string[]) => ({ problems });
     const state = w.subagents;
     const plan = state?.plan;
     const execution = w.delegatedExecution;
@@ -6635,20 +6674,31 @@ export class WorkflowEngine {
     if (!plan || !execution || !parent || !deliveryId || typeof baseCommit !== "string" || !isFullOid(baseCommit) ||
         execution.phase !== (final ? "verifying" : "executing") || execution.assignments.length !== plan.branches.length ||
         !plan.branches.every(branch => execution.assignments.some(a => a.branch === branch.id && a.deliveryId === deliveryId)))
-      return ["자식 실행과 승인된 배정·Git 기준을 연결할 수 없습니다."];
+      return fail("자식 실행과 승인된 배정·Git 기준을 연결할 수 없습니다.");
     const before = final ? await this.probe?.snapshot(folder).catch(() => null) : null;
-    if (final && (!before || before.incomplete || before.dirty.length)) return ["최종 커밋과 깨끗한 작업 폴더를 먼저 확인하세요."];
+    if (final && (!before || before.incomplete || before.dirty.length)) return fail("최종 커밋과 깨끗한 작업 폴더를 먼저 확인하세요.");
     const observation = await this.port.observeDelegatedChildren?.({
       agentId: parent.id, cwd: folder, provider, deliveryId, baseCommit, deliveryHash: execution.deliveryHash,
       branches: plan.branches.map(branch => ({ id: branch.id, ...state.choices[branch.id], files: branch.files })),
     }).catch(() => null);
     if (observation?.kind !== "observed") {
-      const reason = observation?.reason || "제공자의 실제 자식 실행 ID·모델·추론을 확인하지 못했습니다.";
-      return plan.branches.map(b => `갈래 ${b.id}: ${reason} 기존 실행을 보존하세요.`);
+      // Read loosely: providers built before the evidence stage carry only the reason.
+      const failure: { reason?: unknown; stage?: unknown; branch?: unknown; file?: unknown } = observation ?? {};
+      const reason = typeof failure.reason === "string" && failure.reason ? failure.reason
+        : "제공자의 실제 자식 실행 ID·모델·추론을 확인하지 못했습니다.";
+      const stage = typeof failure.stage === "string" ? failure.stage : "unknown";
+      const branch = plan.branches.find(b => b.id === failure.branch)?.id;
+      // Repository-relative paths only; the reason line must never carry an absolute path or a record line.
+      const file = typeof failure.file === "string" && failure.file && failure.file.length <= 300 &&
+        !path.isAbsolute(failure.file) && !/^[A-Za-z]:/.test(failure.file) && !failure.file.split(/[\\/]/).includes("..") &&
+        !/[\u0000-\u001f\u007f]/.test(failure.file) ? failure.file : "";
+      const where = file ? ` (${file})` : "";
+      return { problems: (branch ? [branch] : plan.branches.map(b => b.id)).map(id => `갈래 ${id}${where}: ${reason} 기존 실행을 보존하세요.`),
+        stop: UNREPAIRABLE_STAGES.has(stage) };
     }
     const children = observation.children;
     if (children.length !== plan.branches.length || new Set(children.map(c => c.childId)).size !== plan.branches.length)
-      return ["배정과 실제 자식의 수 또는 고유 ID가 일치하지 않습니다."];
+      return fail("배정과 실제 자식의 수 또는 고유 ID가 일치하지 않습니다.");
     const problems: string[] = [];
     for (const assignment of execution.assignments) {
       const child = children.find(c => c.branch === assignment.branch);
@@ -6660,23 +6710,32 @@ export class WorkflowEngine {
           child.files.some(file => !files.has(file)))
         problems.push(`갈래 ${assignment.branch}: 제공자가 관측한 실제 자식 ID·모델·추론·변경 파일이 배정과 결과에 일치하지 않습니다.`);
     }
-    if (problems.length) return problems;
+    if (problems.length) return { problems };
     if (directsChildren(w)) {
       const revision = await this.probe?.snapshot(folder).catch(() => null);
       if (!revision || revision.incomplete || final && before?.head !== revision.head)
-        return ["제공자 조회 전후 동일한 구현 변경본을 확인하지 못했습니다."];
+        return fail("제공자 조회 전후 동일한 구현 변경본을 확인하지 못했습니다.");
       if (final || revision.head !== baseCommit) {
-        const info = await this.probe?.commitInfo?.(folder, revision.head).catch(() => null);
-        if (revision.dirty.length || !info || info.parents.length !== 1 || info.parents[0] !== baseCommit ||
-            execution.implementationCommit && revision.head !== execution.implementationCommit)
-          return ["승인한 시작 커밋에서 자식 변경을 한 번 커밋한 깨끗한 변경본이 필요합니다."];
+        // A result carries exactly one commit on the base. The final review also accepts document-only commits after it.
+        const chain = revision.dirty.length ? null
+          : await this.implementationChain(folder, revision.head, baseCommit, final ? MAX_DOCUMENT_COMMITS : 0);
+        if (!chain || execution.implementationCommit && !chain.includes(execution.implementationCommit))
+          return fail("승인한 시작 커밋에서 자식 변경을 한 번 커밋한 깨끗한 변경본이 필요합니다.");
+        const root = (await this.probe?.identity?.(folder))?.root ?? folder;
+        const allowed = this.subagentDocumentPaths(w, root);
+        // Every suffix of the later commits stays inside the document folder, so no single commit changed a path outside it.
+        for (const commit of chain.slice(0, -1)) {
+          const later = await this.probe?.changedFiles?.(folder, commit).catch(() => null);
+          if (!later || !allowed.length || later.some(file => !allowed.some(doc => within(doc, file))))
+            return fail("구현 커밋 뒤에는 작업 문서 폴더 안 경로만 바꾼 단일 부모 커밋만 더할 수 있습니다.");
+        }
         if (final) {
           const changed = await this.probe?.compareSubagentBaseline?.(folder, baseline).catch(() => null);
-          if (!changed) return ["최종 커밋을 승인한 작업 기준과 대조하지 못했습니다."];
-          const allowed = this.subagentDocumentPaths(w, (await this.probe?.identity?.(folder))?.root ?? folder);
+          if (!changed) return fail("최종 커밋을 승인한 작업 기준과 대조하지 못했습니다.");
           const issues = subagentRunProblems({ plan, provider, choices: state.choices, runs, changed, exact: true, allowed });
-          if (issues.length) return issues;
+          if (issues.length) return { problems: issues };
         }
+        // Push targets and checks follow HEAD: the implementation commit, or the last document-only commit after it.
         execution.implementationCommit = revision.head;
       }
     }
@@ -6684,7 +6743,25 @@ export class WorkflowEngine {
       for (const assignment of execution.assignments)
         assignment.childId = children.find(child => child.branch === assignment.branch)!.childId;
     }
-    return [];
+    const scope = plan.branches.map(branch => branch.id).filter(id =>
+      (children.find(child => child.branch === id) as { attestation?: unknown } | undefined)?.attestation === "scope");
+    return { problems: [], scope };
+  }
+  /**
+   * Single-parent commits from the implementation commit (whose only parent is `base`) to `head`, with at most `extra`
+   * commits after it. null for a merge, a root, an unreadable commit or a head that does not descend from `base`.
+   */
+  private async implementationChain(folder: string, head: string, base: string, extra: number) {
+    const chain: string[] = [];
+    let commit = head;
+    for (let step = 0; step <= extra; step++) {
+      const info = await this.probe?.commitInfo?.(folder, commit).catch(() => null);
+      if (!info || info.parents.length !== 1) return null;
+      chain.unshift(commit);
+      if (info.parents[0] === base) return chain;
+      commit = info.parents[0];
+    }
+    return null;
   }
   private subagentDocumentPaths(w: Workflow, root: string) {
     const folder = w.subagents?.evidence?.documentFolder ?? planDocumentFolder(w.id, { next: w.lastInstruction, handoff: "" });
@@ -6726,8 +6803,15 @@ export class WorkflowEngine {
         if (evidence) evidence.runs = legacyCompatible ? undefined : valid.data;
       }
     }
-    if (w.contract === 11 && changed !== null && !problems.length)
-      problems.push(...await this.checkDelegatedChildren(w, merged, false));
+    this.scopeAttestations.delete(w.id);
+    let unrepairable = false;
+    if (w.contract === 11 && changed !== null && !problems.length) {
+      const inspection = await this.inspectDelegatedChildren(w, merged, false);
+      problems.push(...inspection.problems);
+      // The separate implementation conversation keeps its repair loop; only the director's evidence stops here.
+      unrepairable = !!inspection.stop && directsChildren(w);
+      if (!inspection.problems.length && inspection.scope?.length) this.scopeAttestations.set(w.id, inspection.scope);
+    }
     if (evidence) evidence.comparison = changed === null ? "unavailable" : undefined;
     if (changed === null) problems.push(exact
       ? evidence?.baseline != null
@@ -6746,6 +6830,16 @@ export class WorkflowEngine {
     }
     state.issue = problems.join("\n");
     state.repairs++;
+    if (unrepairable) {
+      // Same stopped state as an exhausted repair loop, so a resume still sends the reasons back once more.
+      state.repairs = MAX_RUN_REPAIRS + 1;
+      if (w.delegatedExecution) w.delegatedExecution.phase = "blocked";
+      w.status = "needs_input";
+      w.asker = null;
+      this.touch(w, "하위 에이전트 대조 실패: 지휘에게 되돌려도 바뀌지 않는 사유라 되돌리지 않고 바로 멈췄습니다. 확인 후 재개하세요." +
+        `\n${state.issue}`);
+      return true;
+    }
     if (state.repairs > MAX_RUN_REPAIRS) {
       if (w.delegatedExecution) w.delegatedExecution.phase = "blocked";
       // A stop, not a question: nobody owes an answer, so a plain resume sends the reasons to the executor again.
@@ -6843,7 +6937,12 @@ export class WorkflowEngine {
           : legacy && !subagents.issue ? "구형 기준(시작 HEAD)으로 검토됨" : "대조 결과 대기";
       const branches = subagents.plan.branches.map(branch => branch.id).join(", ");
       parallel = `\n\n병렬개발 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
+      const scope = directsChildren(w) ? this.scopeAttestations.get(w.id) ?? [] : [];
+      if (scope.length)
+        parallel += "\n자식 기록으로 바이트를 재현하지 못해 Git 변경 범위로만 받은 갈래:\n" + scope.map(scopeAttested).join("\n") +
+          "\n판정 문서에 위 갈래는 변경 범위만 대조(바이트 대조 생략)했다고 적으세요.";
     }
+    this.scopeAttestations.delete(w.id);
     const verification = directsChildren(w)
       ? "\n현재 대화가 지휘한 구현입니다. 승인된 변경과 시험을 확인하고 판정 문서를 작성하세요. 아직 커밋 전이면 수락한 변경을 한 번 커밋하세요. 셸 조회·시험·커밋은 가능한 경우 각각 독립된 포그라운드 호출로 실행하세요. 그 커밋을 verification에 실제 로그와 함께 연결하고 condition은 자체 점검으로 기록하세요." +
         (w.delegatedExecution?.riskLevel === "high" ? " 고위험은 독립 최종 검증 전까지 부분 완료로 기록하고 input으로 대기하세요." : "")
