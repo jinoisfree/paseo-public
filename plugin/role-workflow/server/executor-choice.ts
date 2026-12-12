@@ -14,7 +14,12 @@ export interface ExecutorChoiceHost {
   settings(): Promise<Settings>;
   /** Contract 12: records a catalog check that failed as a warning beside the run instead of a stop. */
   catalogWarning(w: Workflow, warning: string): void;
+  /** Contract 12: drops the catalog warning lines starting with `prefix` once the same check confirms the choice. */
+  clearCatalogWarning(w: Workflow, prefix: string): void;
 }
+
+/** The head of the start model's catalog warning, so a later confirmation removes only that line. */
+const START_MODEL_WARNING = "범위 경고: 시작 화면에서 고른 구현 모델·추론을 ";
 
 /**
  * The executor choice for federated work: answers from the question tool or the plugin screen,
@@ -90,8 +95,13 @@ export class ExecutorChoice {
       try { confirmed = await validateSelection(checked, provider => this.catalog(w, provider)); }
       catch (error) { checked.error = error instanceof Error ? error.message : String(error); }
       if (!confirmed)
-        this.host.catalogWarning(w, `범위 경고: 시작 화면에서 고른 구현 모델·추론을 카탈로그에서 확인하지 못해 ` +
+        this.host.catalogWarning(w, `${START_MODEL_WARNING}카탈로그에서 확인하지 못해 ` +
           `그대로 진행합니다(${state.provider}/${state.model} · 추론 ${state.thinking || "기본"}). ${checked.error || "선택한 모델을 확인하지 못했습니다."}`);
+      else {
+        // The check ran on a copy: a confirmed choice clears the error and the warning an earlier failed check left.
+        state.error = "";
+        this.host.clearCatalogWarning(w, START_MODEL_WARNING);
+      }
       return true;
     }
     try {
