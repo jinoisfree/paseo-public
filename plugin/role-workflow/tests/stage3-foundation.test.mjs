@@ -26,6 +26,16 @@ const stage3Fields = () => ({
   followUpRenewed: { generation: 2, hash: H },
 });
 const reviewFields = { halt: "format", skipped: true, regenerated: true, noteAsked: true, unverifiedReason: "검증 담당을 쓸 수 없습니다." };
+// Changes the live task and saves it inside the engine's queue, after the picker card the enrollment posted in the
+// background has saved: a direct save outside the queue could otherwise overlap that save, whose earlier snapshot of
+// the task may be renamed over this one last.
+const edit = async (f, change) => {
+  await f.settle();
+  await f.engine.serial(async () => {
+    change(await f.live());
+    await f.engine.save();
+  });
+};
 
 test("S3-01 reviewNeverStalls and crossLiveness per contract and start method", () => {
   for (let contract = 1; contract <= 12; contract++) {
@@ -116,10 +126,10 @@ test("S3-05 the earlier build loads state files that hold every new field", asyn
   // Contract 10: the fields are on the stored row itself. Contract 12: on its guard row and in its checkpoint.
   for (const [contract, mode] of [[10, "federated"], [12, "undecided"]]) {
     const f = await fixture(t, { contract, mode });
-    const w = await f.live();
-    Object.assign(w, stage3Fields());
-    Object.assign(w.planReview, { stage: "limit", ...reviewFields });
-    await f.engine.save();
+    await edit(f, w => {
+      Object.assign(w, stage3Fields());
+      Object.assign(w.planReview, { stage: "limit", ...reviewFields });
+    });
     const raw = await readFile(f.file, "utf8");
     assert.ok(raw.includes('"reviewGaps"') && raw.includes('"unverifiedReason"'), `contract ${contract} stores the fields`);
     await f.restart(undefined, previous.WorkflowEngine);
@@ -244,9 +254,8 @@ test("S3-04 the RPC inputs take the new actions and the empty entry points answe
   assert.equal(selectPlanReview.input.safeParse({ id: "w", enabled: true, renew: true }).success, true);
 
   const f = await fixture(t, { contract: 10 });
+  await edit(f, w => { w.status = "needs_input"; });
   const w = await f.live();
-  w.status = "needs_input";
-  await f.engine.save();
   const bytes = await readFile(f.file, "utf8");
   const snapshot = JSON.stringify(await f.live());
   const unchanged = async label => {
