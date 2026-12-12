@@ -7080,20 +7080,32 @@ export class WorkflowEngine {
   }
   private async checkedSubagentChoices(w: Workflow, plan: SubagentPlan, provider: "codex" | "claude", fallback: SubagentChoice,
     picked = w.subagents?.choices ?? {}) {
-    const models = await this.executorChoice.catalog(w, provider);
-    const fixed = w.contract === 11 ? w.startSelection?.branchDefault : null;
-    const choices = defaultChoices(plan, fixed ? { model: fixed.model, thinking: fixed.thinking } : fallback);
+    const fixed = fixedBranchChoice(w);
+    // Contract 12 has no per-branch picker: a catalog it cannot read or confirm keeps the start screen's one model
+    // with a warning instead of a stop the user could only resume.
+    const lenient = w.contract === 12 && !!fixed;
+    const models = lenient ? await this.executorChoice.catalog(w, provider).catch(() => null) : await this.executorChoice.catalog(w, provider);
+    const choices = defaultChoices(plan, fixed ?? fallback);
+    const unconfirmed: string[] = [];
+    let reason = "";
     for (const branch of plan.branches) {
       const choice = fixed ? choices[branch.id] : picked[branch.id] ?? choices[branch.id];
       try {
+        if (!models) throw new Error("모델 카탈로그를 읽지 못했습니다.");
         const model = resolveModelFromCatalog({ provider: `${provider}/${choice.model}`, thinkingOptionId: choice.thinking }, models);
         if (!choice.thinking && models.find(entry => entry.id === model)?.thinkingOptions?.length)
           throw new Error("지원하는 추론 수준을 확인하세요.");
       } catch (error) {
-        throw new Error(`갈래 ${branch.id}의 모델·추론 선택을 확인하세요. ${error instanceof Error ? error.message : String(error)}`);
+        const message = error instanceof Error ? error.message : String(error);
+        if (!lenient) throw new Error(`갈래 ${branch.id}의 모델·추론 선택을 확인하세요. ${message}`);
+        unconfirmed.push(branch.id);
+        reason ||= message;
       }
       choices[branch.id] = choice;
     }
+    if (unconfirmed.length && fixed)
+      w.scopeWarning = `범위 경고: 갈래 ${unconfirmed.join(", ")}의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 ` +
+        `${fixed.model} · 추론 ${fixed.thinking || "기본"}으로 진행합니다. ${reason}`;
     return choices;
   }
   private async checkDelegatedChildren(w: Workflow, runs: ReturnType<typeof subagentRuns>, final: boolean) {
@@ -7217,6 +7229,8 @@ export class WorkflowEngine {
    * Compares the executor's sub-agent report with the plan, the user's choices and the files that really changed since
    * the instruction left. A mismatch is sent back to the executor with every reason (at most MAX_RUN_REPAIRS times; then
    * the user decides). True when the result was sent back or stopped here.
+   * Contract 12 교차개발 never returns or stops: it skips the provider evidence, records every mismatch as a scope
+   * warning and hands the result to the planner's review (false).
    */
   private async returnSubagentResult(w: Workflow, d: Decision): Promise<boolean> {
     const state = w.subagents!;
@@ -7250,7 +7264,7 @@ export class WorkflowEngine {
     }
     this.scopeAttestations.delete(w.id);
     let unrepairable = false;
-    if (w.contract === 11 && changed !== null && !problems.length) {
+    if (contract11(w) && changed !== null && !problems.length) {
       const inspection = await this.inspectDelegatedChildren(w, merged, false);
       problems.push(...inspection.problems);
       // The separate implementation conversation keeps its repair loop; only the director's evidence stops here.
@@ -7263,6 +7277,18 @@ export class WorkflowEngine {
         ? "Git 변경 확인 불가: 현재 작업 폴더의 변경 근거를 읽지 못했습니다. 파일을 보존한 상태에서 Git 상태를 확인하세요."
         : "Git 변경 확인 불가: 승인 당시 기준이 없습니다. 파일을 보존하고 계획 담당에게 기준을 새로 기록할 실행 계획을 요청하세요."
       : "기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다. 작업 폴더의 Git 상태를 확인하세요.");
+    if (startMethod(w) === "cross") {
+      // The planner judges the comparison in its review; no return, no repair count, no stop.
+      state.issue = problems.join("\n");
+      state.repairs = 0;
+      if (problems.length) w.scopeWarning = `범위 경고: ${state.issue}`;
+      else delete w.scopeWarning;
+      if (evidence && !problems.length) {
+        evidence.comparison = "matched";
+        evidence.timing = observeSubagentTiming(plan.branches);
+      }
+      return false;
+    }
     if (!problems.length) {
       if (evidence) {
         evidence.comparison = "matched";
@@ -7435,11 +7461,16 @@ export class WorkflowEngine {
     if (subagents?.plan) {
       const comparison = subagents.evidence?.comparison;
       const legacy = !subagents.evidence && !!subagents.base && subagents.base !== SUBAGENT_EVIDENCE_REQUIRED;
-      const files = comparison === "matched" ? "승인된 계획의 시작 기준과 일치"
+      const crossIssue = startMethod(w) === "cross" ? subagents.issue : "";
+      const files = crossIssue && comparison !== "unavailable" ? "불일치(아래 대조 경고)"
+        : comparison === "matched" ? "승인된 계획의 시작 기준과 일치"
         : comparison === "unavailable" || subagents.base === SUBAGENT_EVIDENCE_REQUIRED && !subagents.evidence ? "확인 불가"
           : legacy && !subagents.issue ? "구형 기준(시작 HEAD)으로 검토됨" : "대조 결과 대기";
       const branches = subagents.plan.branches.map(branch => branch.id).join(", ");
       parallel = `\n\n병렬개발 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
+      if (crossIssue)
+        parallel += "\n병렬모델구현 대조 경고(호스트는 되돌리지 않았습니다. 구현 담당의 subagentRuns와 실제 Git 변경을 직접 확인해 판정하세요):\n" +
+          crossIssue.split("\n").map(line => "- " + line).join("\n");
       const scope = directsChildren(w) ? this.scopeAttestations.get(w.id) ?? [] : [];
       if (scope.length)
         parallel += "\n자식 기록으로 바이트를 재현하지 못해 Git 변경 범위로만 받은 갈래:\n" + scope.map(scopeAttested).join("\n") +
@@ -7450,7 +7481,7 @@ export class WorkflowEngine {
       ? "\n현재 대화가 지휘한 구현입니다. 승인된 변경과 시험을 확인하고 판정 문서를 작성하세요. 아직 커밋 전이면 수락한 변경을 한 번 커밋하세요. 셸 조회·시험·커밋은 가능한 경우 각각 독립된 포그라운드 호출로 실행하세요. 그 커밋을 verification에 실제 로그와 함께 연결하고 condition은 자체 점검으로 기록하세요." +
         (w.delegatedExecution?.riskLevel === "high" ? " 고위험은 독립 최종 검증 전까지 부분 완료로 기록하고 input으로 대기하세요." : "")
       : "";
-    const guide = w.contract === 11 && !(directsChildren(w) && w.delegatedExecution?.riskLevel === "high")
+    const guide = contract11(w) && !(directsChildren(w) && w.delegatedExecution?.riskLevel === "high")
       ? "\n" + this.developmentReviewGuide(w) : "";
     this.queue(w, "plan", instruction + verification + guide + parallel + (await this.evidence(w)) + conflict, "review");
     const delivery = this.resultDeliveries.get(w.id);
