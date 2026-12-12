@@ -6,6 +6,8 @@ import { parseDecision, type Decision } from "../shared/decision";
 import { decisionHash } from "../shared/plan-approval";
 import {
   FOLLOW_UP_ACTIVE,
+  FOLLOW_UP_RENEWABLE,
+  FOLLOW_UP_SKIPPABLE,
   followUpSchema,
   type FollowUp,
   type FollowUpPending,
@@ -13,6 +15,7 @@ import {
   type FollowUpVersion,
 } from "../shared/follow-up";
 import type { DeliveryQuery, DeliveryRead, History, ReadDeliveryTurn, Workflow } from "./engine";
+import { addReviewGap } from "./review-gaps";
 
 type Inbox = NonNullable<Workflow["inbox"]>;
 type ReviewWaiting = Extract<DeliveryRead, { kind: "waiting" }> | { kind: "waiting"; reason: "later-turn" };
@@ -266,12 +269,16 @@ export class FollowUpReview {
       this.approvalWait(w, f, "limit", `검증 횟수 ${f.maxRounds}회를 다 썼습니다. 이 버전은 검토자에게 보내지 않았습니다.`, "검증 1회 더 또는 취소를 선택하세요.");
       return;
     }
+    const chosen = w.reviewSelection.enabled === true && w.reviewSelection.stage === "ready";
     try {
-      if (w.reviewSelection.enabled !== true || w.reviewSelection.stage !== "ready")
+      if (!chosen)
         throw new Error("첫 계획에서 계획 검증을 켜지 않아 후속 계획을 검증할 담당이 없습니다.");
       await this.host.validateReviewer(w);
     } catch (error) {
-      this.wait(w, f, "blocked", error instanceof Error ? error.message : String(error), "검증 담당을 다시 선택한 뒤 재시도하세요.");
+      const message = error instanceof Error ? error.message : String(error);
+      // design-stage3 C-5: a chosen reviewer that cannot be used is replaced once, then the version goes on unverified.
+      if (chosen && this.host.reviewNeverStalls(w)) { await this.renewOrSkip(w, f, message); return; }
+      this.wait(w, f, "blocked", message, "검증 담당을 다시 선택한 뒤 재시도하세요.");
       return;
     }
     f.stage = "saved";
@@ -362,7 +369,10 @@ export class FollowUpReview {
         await this.host.prepareReviewer(w);
         w.reviewer!.config.modeId = mode;
       } catch (error) {
-        this.wait(w, f, "blocked", error instanceof Error ? error.message : String(error), "검증 담당을 다시 선택한 뒤 재시도하세요.", "reviewer", true);
+        const message = error instanceof Error ? error.message : String(error);
+        // design-stage3 C-5: the reviewer conversation could not be prepared; replaced once, then unverified.
+        if (this.host.reviewNeverStalls(w)) await this.renewOrSkip(w, f, message);
+        else this.wait(w, f, "blocked", message, "검증 담당을 다시 선택한 뒤 재시도하세요.", "reviewer", true);
         await this.host.save();
         return true;
       }
@@ -394,6 +404,12 @@ export class FollowUpReview {
       const turn: Inbox = { key: "", agentId: (pending.role === "reviewer" ? w.reviewer : w.plan)?.id ?? "", text: "", failed: message, compacted: false,
         canceled: false, reviewerViolation: "", resumed: false, answers: false };
       if (f.pending === pending && (await this.host.failed(w, f, turn, "error")) === "auto") {
+        await this.host.save();
+        return true;
+      }
+      // design-stage3 C-5: the reviewer conversation is archived or gone; replaced once, then unverified.
+      if (pending.role === "reviewer" && f.pending === pending && this.host.reviewNeverStalls(w)) {
+        await this.renewOrSkip(w, f, message);
         await this.host.save();
         return true;
       }
@@ -701,6 +717,8 @@ export class FollowUpReview {
     if (pending.purpose === "revise") {
       // A rebuttal without a new plan waits for the planner; at the limit the user decides.
       if (f.round >= f.maxRounds) this.approvalWait(w, f, "limit", `검증 횟수 ${f.maxRounds}회를 다 썼습니다.`, "검증 1회 더 또는 취소를 선택하세요.");
+      // design-stage3 C-4: contract 12 asks once more, then waits visibly with the card's exits; contract ≤11 is unchanged.
+      else if (this.host.reviewNeverStalls(w)) this.repeat(w, f, pending, "resubmit", "계획 담당이 보완 요청에 새 계획 없이 응답했습니다.");
       else this.host.touch(w, "계획 담당이 새 계획 없이 응답했습니다. 보완한 계획을 제출하면 이어서 검토합니다.");
       return;
     }
@@ -723,13 +741,14 @@ export class FollowUpReview {
     const drift = await this.changed(version);
     if (drift) { await this.replaced(w, f, drift); return; }
     const d = this.decisionOf(version);
+    // design-stage3 C-2: the user (or C-5) chose to hand this very version on unverified; every other scope reason stays.
+    const skipped = w.followUpSkip?.generation === f.generation && w.followUpSkip.hash === version.hash;
     let approvedBySetting = "";
     if (!f.scopeApproved) {
       const reasons = await this.host.scopeProblems(w, d);
       if (version.planScope !== "within") reasons.push({ kind: "planner-outside", text: "계획 담당이 위임 범위 밖이라고 선언했습니다." });
-      if (f.verdict?.scope !== "within") reasons.push(f.verdict?.scope === "outside"
-        ? { kind: "reviewer-outside", text: "검토자가 위임 범위 밖이라고 판정했습니다." }
-        : { kind: "reviewer-unjudged", text: "검토자가 위임 범위를 판정하지 않았습니다." });
+      if (f.verdict?.scope === "outside") reasons.push({ kind: "reviewer-outside", text: "검토자가 위임 범위 밖이라고 판정했습니다." });
+      else if (f.verdict?.scope !== "within" && !skipped) reasons.push({ kind: "reviewer-unjudged", text: "검토자가 위임 범위를 판정하지 않았습니다." });
       const listed = reasons.map(reason => reason.text).join(" / ");
       if (reasons.length && reasons.every(reason => AUTO_APPROVABLE.includes(reason.kind)) && await this.host.autoApproveScope(w)) {
         // Recorded exactly like the user's approval; the readiness checks and delivery below are the same path.
@@ -751,10 +770,10 @@ export class FollowUpReview {
       return;
     }
     if (!ready.ok) return;
-    const addendum = `\n\n검토를 통과한 후속 계획 고정 사본입니다. 아래 파일과 내용을 기준으로 구현하세요 (지문 ${version.hash}).\n계획 고정 사본: ${path.join(this.host.vault(), version.folder, "plan.md")}\n` +
+    const addendum = `\n\n${skipped ? "검증 없이 전달하는" : "검토를 통과한"} 후속 계획 고정 사본입니다. 아래 파일과 내용을 기준으로 구현하세요 (지문 ${version.hash}).\n계획 고정 사본: ${path.join(this.host.vault(), version.folder, "plan.md")}\n` +
       documentSection(this.host.vault(), version, await this.copies(version));
     const delivered = { ...d, next: d.next + addendum } as Decision;
-    this.proceed(w, `${approvedBySetting ? `${approvedBySetting} · ` : ""}후속 계획이 통과해 구현 담당에게 전달합니다 (${f.round}회)`);
+    this.proceed(w, `${approvedBySetting ? `${approvedBySetting} · ` : ""}${skipped ? "후속 계획을 검증 없이 구현 담당에게 전달합니다" : "후속 계획이 통과해 구현 담당에게 전달합니다"} (${f.round}회)`);
     f.enacted = true;
     // "Delivered" is claimed only once the executor's instruction is really queued.
     if (!(await this.host.enact(w, delivered, this.inboxOf(version), version.instruction))) {
@@ -763,6 +782,66 @@ export class FollowUpReview {
       return;
     }
     f.stage = "delivered"; f.step = 4;
+  }
+
+  /**
+   * design-stage3 C-3 '새 검증 대화로 다시': the newest submitted version goes to a new reviewer conversation. A request
+   * the old conversation received without a verdict gives its round back; at the limit one more round is allowed.
+   */
+  private async renewReview(w: Workflow, f: StoredFollowUp) {
+    const version = f.queued ?? f.version!;
+    const pending = f.pending;
+    if (w.reviewer) { w.history.push(w.reviewer.id); w.reviewer = null; }
+    if (pending?.role === "reviewer" && pending.purpose === "review" && pending.counted && !f.verdict) {
+      f.round = Math.max(0, f.round - 1);
+      if (f.reviewed.at(-1) === pending.hash) f.reviewed.pop();
+    }
+    if (f.round >= f.maxRounds) {
+      f.maxRounds++;
+      w.planReview.maxRounds = Math.max(w.planReview.maxRounds, f.maxRounds);
+    }
+    this.clearRecovery(w);
+    f.pending = null; f.queued = null;
+    await this.queueReview(w, f, version);
+  }
+
+  /**
+   * design-stage3 C-2 '검증 없이 전달': only the reviewer's missing judgement is passed over. The version still goes
+   * through `enactIfReady`, so a changed document, a scope outside the approved delegation and the once-only delivery
+   * are checked exactly as for a reviewed plan. `user` is false for the automatic C-5 path, which always owns the task.
+   */
+  private async skipReview(w: Workflow, f: StoredFollowUp, why: string, user: boolean) {
+    const version = f.queued ?? f.version!;
+    const own = !user || ["limit", "blocked"].includes(f.stage) || !!w.quotaPause?.followUp || !!w.transientPause?.followUp ||
+      (w.status === "needs_input" && w.asker !== null && (!!f.pending || !!f.reason));
+    f.version = version; f.queued = null; f.pending = null; delete f.reviewAttempt;
+    // A verdict on this very version is kept: its 'outside' judgement still asks the user about the scope.
+    if (f.verdict && f.verdict.planHash !== version.hash) f.verdict = null;
+    f.stage = "passed"; f.step = 3; f.reason = ""; f.action = ""; f.error = ""; f.scopeApproved = false; f.enacted = false; f.resumeStage = null;
+    w.followUpSkip = { generation: f.generation, hash: version.hash };
+    this.clearRecovery(w);
+    if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
+    addReviewGap(w, "follow-up", `후속 계획 세대 ${f.generation} 검증 없이 전달: ${why}`);
+    if (own) this.proceed(w, `후속 계획 검토: ${why} 위임 범위를 확인한 뒤 구현 담당에게 전달합니다.`);
+    await this.enactIfReady(w, f);
+  }
+
+  /** design-stage3 C-5 (contract 12): an unusable reviewer is replaced once per version, then the version goes on unverified. */
+  private async renewOrSkip(w: Workflow, f: StoredFollowUp, reason: string) {
+    const version = f.queued ?? f.version;
+    if (!version) {
+      this.wait(w, f, "blocked", reason, "검증 담당을 다시 선택한 뒤 재시도하세요.", "reviewer", true);
+      return;
+    }
+    const renewed = w.followUpRenewed;
+    if (renewed?.generation !== f.generation || renewed.hash !== version.hash) {
+      // Recorded before the attempt: a second failure of the new conversation can only end in the unverified delivery.
+      w.followUpRenewed = { generation: f.generation, hash: version.hash };
+      await this.renewReview(w, f);
+      if (f.stage === "saved") this.host.touch(w, `후속 계획 검토: 검증 대화를 다시 만들어 같은 버전을 검토합니다 (사유: ${reason})`);
+      return;
+    }
+    await this.skipReview(w, f, `검증 담당을 쓸 수 없어 검증 없이 전달합니다: ${reason}`, false);
   }
 
   /** Tick: deliver what is due, collect answers that never arrived as events, and enact a held pass. */
@@ -835,8 +914,6 @@ export class FollowUpReview {
 
   /** User decisions that the generation waits for; each returns whether it changed anything. */
   async act(w: Workflow, action: "approve" | "reject" | "retry" | "extra" | "cancel" | "skip" | "renew"): Promise<{ ok: boolean; detail: string }> {
-    // design-stage3 C-2·C-3 '검증 없이 전달' and '새 검증 대화로 다시'; their bodies belong to the follow-up branch (FU).
-    if (action === "skip" || action === "renew") return { ok: false, detail: "준비 중" };
     const f = w.followUp;
     if (!f || !FOLLOW_UP_ACTIVE.includes(f.stage) && f.stage !== "stopped") return { ok: false, detail: "진행 중인 후속 검토가 없습니다." };
     if (action === "cancel") {
@@ -855,6 +932,24 @@ export class FollowUpReview {
       return { ok: true, detail: f.reason };
     }
     if (f.stage === "stopped") return { ok: false, detail: f.reason };
+    // design-stage3 C-2 '검증 없이 전달' (every contract with follow-up review; the scope check stays).
+    if (action === "skip") {
+      if (f.stage === "replace")
+        return { ok: false, detail: "제출 뒤 지정 문서가 바뀌어 이 버전은 전달할 수 없습니다. 계획 담당의 재제출을 기다리거나 취소하세요." };
+      if (!f.version || !FOLLOW_UP_SKIPPABLE.includes(f.stage)) return { ok: false, detail: "검증 없이 전달할 수 있는 단계가 아닙니다." };
+      await this.skipReview(w, f, "사용자가 검증 없이 전달을 골랐습니다.", true);
+      await this.host.save();
+      return { ok: true, detail: w.detail };
+    }
+    // design-stage3 C-3 '새 검증 대화로 다시' (every contract with follow-up review).
+    if (action === "renew") {
+      if (!f.version || !FOLLOW_UP_RENEWABLE.includes(f.stage)) return { ok: false, detail: "새 검증 대화로 다시 검토할 수 있는 단계가 아닙니다." };
+      if (w.reviewSelection.enabled !== true)
+        return { ok: false, detail: "첫 계획에서 계획 검증을 켜지 않아 새 검증 대화를 만들 수 없습니다. '검증 없이 전달' 또는 취소를 고르세요." };
+      await this.renewReview(w, f);
+      await this.host.save();
+      return { ok: true, detail: w.detail };
+    }
     if (action === "approve") {
       if (f.stage !== "scope") return { ok: false, detail: "범위 승인을 기다리는 후속 검토가 아닙니다." };
       f.scopeApproved = true; f.stage = "passed"; f.reason = ""; f.action = "";

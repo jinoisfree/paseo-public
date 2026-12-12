@@ -7,7 +7,8 @@ export const placementPickerCardSchema = z.object({ workflowId: z.string(), numb
 export const coordinationCardSchema = coordinationKeySchema;
 /** A follow-up review waiting for the user. The card reads the current state; these values pin the wait it was posted for. */
 export const followUpWaitCardSchema = z.object({
-  workflowId: z.string(), generation: z.number(), stage: z.enum(["scope", "limit", "blocked"]), hash: z.string(),
+  // design-stage3 C-4: contract 12 also posts the visible waits of the other active stages (e.g. revising).
+  workflowId: z.string(), generation: z.number(), stage: z.enum(["scope", "limit", "blocked", "saved", "reviewing", "revising", "passed", "replace"]), hash: z.string(),
 }).strict();
 /** A push approval wait. `key` is the approval target fingerprint (`pushReviewKey`) when the card was posted. */
 export const pushApprovalCardSchema = z.object({ workflowId: z.string(), key: z.string() }).strict();

@@ -1742,10 +1742,12 @@ export class WorkflowEngine {
     if (w.parentId || inertRecord(w)) return [];
     const cards: { agentId: string; card: WaitCard }[] = [];
     const f = w.followUp;
-    if (f && w.plan && (f.stage === "scope" || f.stage === "limit" || f.stage === "blocked")) {
+    // design-stage3 C-4: contract 12 also shows the follow-up's other visible waits (a repeated request that stayed unanswered).
+    if (f && w.plan && (f.stage === "scope" || f.stage === "limit" || f.stage === "blocked" ||
+        reviewNeverStalls(w) && w.status === "needs_input" && FOLLOW_UP_ACTIVE.includes(f.stage) && !!f.reason)) {
       const hash = f.version?.hash ?? "";
       cards.push({ agentId: w.plan.id, card: { id: `role-workflow-follow-up:${w.id}:${f.generation}:${f.stage}:${hash}`,
-        kind: "follow-up-wait", data: { workflowId: w.id, generation: f.generation, stage: f.stage, hash } } });
+        kind: "follow-up-wait", data: { workflowId: w.id, generation: f.generation, stage: f.stage as z.infer<typeof followUpWaitCardSchema>["stage"], hash } } });
     }
     const reporter = this.pushReporters.get(w.id) ?? w.plan?.id;
     if (w.pushApprovalPending && w.pushTargets.length && reporter) {

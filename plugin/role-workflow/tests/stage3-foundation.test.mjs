@@ -258,7 +258,7 @@ test("S3-04 the RPC inputs take the new actions and the empty entry points answe
     await unchanged(action);
   }
   for (const action of ["skip", "renew"]) {
-    assert.deepEqual(await f.engine.followUpAction({ id: f.id, action }), { ok: false, detail: "준비 중" }, action);
+    assert.deepEqual(await f.engine.followUpAction({ id: f.id, action }), { ok: false, detail: "진행 중인 후속 검토가 없습니다." }, action);
     await unchanged(action);
   }
   // The plan review branch (PR) implemented skip/renew and the gate entry points: outside contract 12 병렬·교차 they
