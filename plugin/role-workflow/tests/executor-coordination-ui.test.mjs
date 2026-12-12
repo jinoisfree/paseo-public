@@ -417,28 +417,27 @@ createRoot(document.getElementById('root')).render(<App />);
     ]);
   });
 
-  await t.test("missing or unsupported click provenance disables both surfaces before and after reconnect", async () => {
+  await t.test("missing or unsupported click provenance keeps both surfaces read-only across reconnect", async () => {
     const previousCallCount = (await calls()).length;
     const notificationCard = surface => surface.getByTestId("executor-coordination-card")
       .filter({ hasText: "알림은 모바일 푸시로 할까요, 이메일로 할까요?" });
-    const checkDisabled = async card => {
+    const checkReadOnly = async (card, supported) => {
       const reason = card.getByTestId("executor-coordination-click-unavailable");
       await reason.waitFor();
-      assert.match(await reason.textContent(), /답변의 사용자 출처를 확인할 수 없어 선택을 비활성화했습니다/);
+      assert.match(await reason.textContent(), supported === false
+        ? /사용자가 직접 제출한 답변인지 확인할 수 없습니다/
+        : /질문 응답 지원 여부를 확인할 수 없습니다/);
       assert.equal(await card.getByTestId("executor-coordination-stage").textContent(), "사용자 답변 대기");
       assert.match(await card.getByTestId("executor-coordination-update-guidance").textContent(),
         /업데이트와 답변이 필요한 작업은 대기합니다.*답변이 필요 없는 작업은 계속할 수 있습니다/);
       assert.ok(await card.getByText("대상 NOTIFICATIONS", { exact: false }).isVisible());
-      const push = card.getByRole("button", { name: "모바일 푸시", exact: true });
-      const email = card.getByRole("button", { name: "이메일", exact: true });
-      const send = card.getByRole("button", { name: "직접 입력 답변 보내기", exact: true });
-      for (const button of [push, email, send]) {
-        assert.ok(await button.isVisible());
-        assert.ok(await button.isDisabled());
+      for (const label of ["모바일 푸시", "앱에서 알림을 받습니다.", "이메일", "메일함에서 알림을 받습니다."]) {
+        assert.ok(await card.getByText(label, { exact: true }).isVisible());
       }
-      assert.equal(await card.getByRole("textbox", { name: "직접 입력 답변" }).isEditable(), false);
-      await push.click({ force: true });
-      await send.click({ force: true });
+      assert.equal(await card.getByRole("button", { includeHidden: true }).count(), 0);
+      assert.equal(await card.getByRole("textbox", { includeHidden: true }).count(), 0);
+      // Read-only option labels must not trigger submissions, even when tapped.
+      await card.getByText("모바일 푸시", { exact: true }).click();
       assert.equal(await card.getByText(/기록된 답변/).count(), 0);
       assert.equal((await calls()).length, previousCallCount);
     };
@@ -453,17 +452,17 @@ createRoot(document.getElementById('root')).render(<App />);
         window.openDashboard();
       }, supported);
       await dashboard.getByText("독립 작업 진행 중", { exact: true }).waitFor();
-      await checkDisabled(notificationCard(dashboard));
+      await checkReadOnly(notificationCard(dashboard), supported);
 
       await page.evaluate(() => { window.readError = "연결 끊김"; window.showNotification(); });
       await page.getByText("조율 상태를 불러오지 못했습니다. 연결 끊김").waitFor();
       await page.evaluate(() => { window.readError = null; window.independentProgress = "독립 작업 산출물 저장 완료"; });
       await page.getByRole("button", { name: "조율 상태 다시 확인" }).click();
-      await checkDisabled(notificationCard(page));
+      await checkReadOnly(notificationCard(page), supported);
 
       await page.evaluate(() => window.openDashboard());
       await dashboard.getByText("독립 작업 산출물 저장 완료", { exact: true }).waitFor();
-      await checkDisabled(notificationCard(dashboard));
+      await checkReadOnly(notificationCard(dashboard), supported);
       await page.evaluate(() => window.showOld());
       await dashboard.waitFor({ state: "detached" });
       await page.getByText("이전 승인 질문", { exact: true }).waitFor();

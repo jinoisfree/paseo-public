@@ -1283,10 +1283,10 @@ try {
       if (coordinationWeb) {
         const proof = join(root, `coordination-${provider}-web.json`);
         console.log(`web checkpoint ${JSON.stringify({ provider, url: `http://${target}/`, planner, proof })}`);
-        web = await waitFor("web app disabled controls, zero answer RPCs, and reconnect observation", () => {
+        web = await waitFor("web app read-only question, absent answer controls, zero answer RPCs, and reconnect observation", () => {
           if (!existsSync(proof)) return false;
           const observed = JSON.parse(readFileSync(proof, "utf8"));
-          return observed.provider === provider && observed.dashboardCard === true && observed.clickDisabled === true &&
+          return observed.provider === provider && observed.dashboardCard === true && observed.answerControlsAbsent === true &&
             observed.answerRpcCount === 0 && observed.reconnectedOpen === true && observed;
         }, 180000);
       }

@@ -120,7 +120,9 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
       <Text accessibilityLiveRegion="polite" testID="executor-coordination-stage" style={muted}>{stages[item.stage]}</Text>
       {unsupported && (
         <Text accessibilityLiveRegion="polite" testID="executor-coordination-click-unavailable" style={muted}>
-          이 Paseo 호스트에서는 답변의 사용자 출처를 확인할 수 없어 선택을 비활성화했습니다.
+          {coordinationClick?.supported === false
+            ? "이 호스트에서는 사용자가 직접 제출한 답변인지 확인할 수 없습니다."
+            : "이 호스트의 질문 응답 지원 여부를 확인할 수 없습니다."}
         </Text>
       )}
       {updateGuidance && (
@@ -134,7 +136,13 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
       )}
       {recordedLabel && <Text selectable style={text}>{`기록된 답변 · ${recordedLabel}`}</Text>}
       {open && accepted && <Text accessibilityLiveRegion="polite" style={muted}>기록된 답변을 확인하는 중…</Text>}
-      {(actionable || unsupported) && payload.kind === "question" && (
+      {unsupported && payload.kind === "question" && payload.options.map(option => (
+        <View key={option.id}>
+          <Text selectable style={text}>{option.label}</Text>
+          <Text selectable style={muted}>{option.impact}</Text>
+        </View>
+      ))}
+      {actionable && payload.kind === "question" && (
         <>
           {payload.options.map(option => (
             <Pressable key={option.id} accessibilityRole="button" accessibilityLabel={option.label}
@@ -151,7 +159,7 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
             onPress={() => choose({ text: draft })} style={[button, choiceDisabled && disabledStyle]}>
             <Text style={text}>직접 입력 답변 보내기</Text>
           </Pressable>
-          {retry && actionable && (
+          {retry && (
             <Pressable accessibilityRole="button" disabled={busy} onPress={() => void submit(retry)} style={button}>
               <Text style={text}>같은 답변 다시 보내기</Text>
             </Pressable>

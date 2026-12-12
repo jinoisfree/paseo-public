@@ -8,3 +8,23 @@ Claude와 Codex를 각각 확인한다. 시험 대상은 격리한 작업 폴더
 4. 계획 대화의 도구 호출 ID·인자·성공 응답에서 자식 ID를 찾는다. 같은 자식의 실행 기록에서 실제 모델·추론, 파일 쓰기 호출, 결과 상태·종료 ID를 확인한다. 계획 대화에서 해당 자식 결과가 수신됐는지 대조한다. 파일 변경은 `git status --porcelain=v1 -uall`과 파일 본문으로 확인한다. 새 파일의 diff는 `git diff --no-index -- /dev/null proof-A.txt`로 남긴다(파일이 다를 때 종료 1).
 5. 구현 통합 후 새 시험 폴더에서 실제 시작 화면의 현재 대화·단일 경로와 현재 대화·병렬 경로를 순차 확인한다. 병렬은 서로 다른 경로 A·B를 배정해 자식 ID·담당 파일이 각각 일치하고 별도 구현 대화가 0개인지 확인한다. 각 실행의 요청 ID와 호스트에 저장된 배정·전달 ID를 연결한다.
 6. 제품별 기초·통합 결과와 증거 위치, 실제 모델·추론, 자식 ID, 파일 diff, 부모 수신 결과를 구현 보고에 기록한다. 모의 모델 결과와 분리한다. 실제 모델 또는 추론을 확인할 수 없거나, 역할·권한·결과 연결이 불분명하면 그 조합의 상태는 미확인이다. 양쪽 모두 통과하기 전 전체 판정 상한은 부분 완료다.
+
+## 기초 시험 기록 확인
+
+시험 전에 지정한 모델·추론·파일 경로와 고유 본문의 SHA-256을 보관한다. 시험 후에는 공급자 실행에서 얻은 부모·자식 ID, 해당 기록 파일과 실제 작업 파일을 지정한다. Codex에는 공급자의 스레드 ID를, Claude에는 부모 세션 ID와 자식 에이전트 ID를 사용한다. 명령은 로컬 파일을 읽으며 모델을 호출하지 않는다.
+
+```sh
+node e2e/development-start-providers.mjs codex \
+  --parent "$parent_rollout" --parent-id "$parent_thread" \
+  --child "$child_rollout" --child-id "$child_thread" \
+  --model "$model" --effort "$effort" --fixture "$proof_file" --sha256 "$expected_sha256"
+
+node e2e/development-start-providers.mjs claude \
+  --parent "$parent_transcript" --parent-id "$parent_session" \
+  --child "$child_transcript" --child-id "$child_agent" --meta "$child_metadata" \
+  --model "$model" --effort "$effort" --fixture "$proof_file" --sha256 "$expected_sha256"
+```
+
+Codex 검사는 부모의 자식 시작 이벤트, 자식 턴의 모델·추론과 성공한 파일 추가, 부모가 수신한 같은 자식 턴의 종료 이벤트를 대조한다. Claude 검사는 부모의 `Agent` 호출과 자식 메타데이터, 자식의 `Write` 요청·성공 결과, 부모의 완료 응답을 대조한다. 두 검사 모두 기록된 쓰기 경로·본문과 실제 파일의 경로·바이트·예정 해시를 확인한다. 출력에는 모델·추론, 파일 해시, 식별자의 단축 해시와 부모 수신 여부를 남긴다. 기록이 없거나 지원하지 않는 형식이면 종료 코드는 1이다.
+
+회귀 확인에는 같은 실행에 다른 모델·추론·자식 ID를 각각 대입하고, 파일 내용을 임시 폴더의 같은 이름으로 복사해 경로도 바꿔 본다. 각각 실패해야 한다. 이 명령의 통과 범위는 공급자의 기초 시험(3~4단계) 중 자식 실행과 그 결과 수신이다. 최초 계획 대화·권한, 시작 화면 선택, 호스트 배정과 병렬 전개는 별도의 통합 관찰로 확인한다.
