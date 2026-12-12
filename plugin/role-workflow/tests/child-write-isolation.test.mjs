@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -83,18 +83,99 @@ test("repeated saves and reloads of an isolated task write the same state", asyn
   assert.equal(owner.detail.split(UNVERIFIED).length, 2, "the reason is added once");
 });
 
-test("a resume of an isolated task leaves it waiting with the reason", async t => {
+const REFUSAL = "자식 쓰기 보호 기록을 확인할 수 없어 재개할 수 없습니다. '작업 그만두기'로 보호를 해제하세요.";
+
+test("a resume of an isolated task is refused before anything changes, and the view says why", async t => {
   await silenced(t);
   const f = await fixture(t);
   await withEntry(f, { [f.id]: "delivery-without-assignment" });
-  await f.engine.list();
-  const before = f.sent.length;
-  const reply = await f.engine.control(f.id, "resume").catch(error => ({ error: String(error) }));
-  const owner = (await f.engine.db()).workflows.find(w => w.id === f.id);
-  assert.equal(owner.status, "needs_input", JSON.stringify(reply));
-  assert.ok(owner.detail.includes(UNVERIFIED));
-  assert.equal(f.sent.length, before, "nothing is sent for an isolated task");
+  const owner = await f.live();
+  assert.equal(owner.status, "needs_input");
+  // A state a resume would really act on: paused, nobody asking, a queued request and a preserved plan response.
+  owner.status = "paused";
+  owner.asker = null;
+  owner.detail = "다른 사유로 덮인 설명";
+  owner.pending = { ...(owner.pending ?? {}), id: "queued-1", role: "plan", phase: "plan", stage: "queued", prompt: "보낼 지시" };
+  owner.inbox = null;
+  owner.planIssue = { response: { key: "k", agentId: "A", text: "보존 응답", failed: null, compacted: false, answers: false },
+    pendingId: "queued-1", reason: "계획 응답의 전달을 확인하지 못했습니다." };
+  owner.completeRepairs = 1;
+  const before = structuredClone(owner);
+  const disk = await readFile(f.file, "utf8");
+  const sent = f.sent.length;
+  const shown = (await f.engine.list()).workflows.find(w => w.id === f.id);
+  assert.equal(shown.resumeRefusal, REFUSAL, "the reason is computed from the entry, not from the detail text");
+  for (const message of ["", "이어서 진행하세요"])
+    await assert.rejects(f.engine.control(f.id, "resume", message), error => error.message === REFUSAL);
+  await assert.rejects(f.engine.control(f.id, "resend"), error => error.message === REFUSAL);
+  assert.deepEqual(await f.live(), before, "status, queue, preserved plan and counts stay as they were");
+  assert.equal(f.sent.length, sent, "nothing is sent for an isolated task");
+  assert.equal(await readFile(f.file, "utf8"), disk);
   assert.deepEqual((await reads(f)).childWriteDeliveries, { [f.id]: "delivery-without-assignment" });
+});
+
+test("an automatic resume leaves an isolated task as it is", async t => {
+  await silenced(t);
+  const f = await fixture(t);
+  await withEntry(f, { [f.id]: "delivery-without-assignment" });
+  const owner = await f.live();
+  owner.status = "paused";
+  owner.asker = null;
+  const before = structuredClone(owner);
+  assert.equal(await f.engine.serial(() => f.engine.resume(owner, "", true)), "paused");
+  assert.deepEqual(await f.live(), before);
+});
+
+test("a delivery recovery wait with a mismatched entry is written back unchanged across restarts", async t => {
+  const logs = await silenced(t);
+  const f = await fixture(t);
+  await f.engine.close();
+  const snapshot = await reads(f);
+  const original = snapshot.workflows[0];
+  snapshot.workflows[0] = { ...original, status: "needs_input", execute: null,
+    plan: { ...original.plan, id: `rollback-guard:${f.id}:plan`, workspaceId: null },
+    detail: `전달 보호 [result-delivery:v1:1:${"d".repeat(64)}]` };
+  snapshot.version = 2;
+  snapshot.childWriteDeliveries = { [f.id]: "delivery-of-the-recovery" };
+  const journal = path.join(f.dir, "result-delivery", f.id);
+  await mkdir(journal, { recursive: true });
+  await writeFile(path.join(journal, "1.json"), "{ damaged");
+  await f.restart(snapshot);
+  await f.engine.save();
+  // The first write puts the hand-made snapshot's keys in the engine's order; from then on nothing may change.
+  await f.restart();
+  await f.engine.save();
+  const first = await readFile(f.file, "utf8");
+  const w = JSON.parse(first).workflows.find(row => row.id === f.id);
+  assert.ok(!w.detail.includes(UNVERIFIED), w.detail);
+  assert.deepEqual(JSON.parse(first).childWriteDeliveries, { [f.id]: "delivery-of-the-recovery" });
+  for (let i = 0; i < 3; i++) {
+    await f.restart();
+    await f.engine.save();
+    await f.engine.tick();
+    assert.equal(await readFile(f.file, "utf8"), first, `restart ${i + 1} wrote the same bytes`);
+  }
+  assert.ok(logs.some(line => line.includes(f.id)));
+});
+
+test("a save that isolates a running task stops its send", async t => {
+  await silenced(t);
+  const f = await fixture(t);
+  await withEntry(f, { [f.id]: "delivery-without-assignment" });
+  const w = await f.live();
+  // A request is about to go out while the task runs; the save before transport finds the entry unmatched.
+  w.status = "active";
+  w.detail = "실행 중";
+  w.asker = null;
+  w.inbox = null;
+  w.pending = { id: "next-1", role: "plan", phase: "plan", stage: "queued", retry: false, prompt: "다음 지시" };
+  f.agents.get("A").status = "idle";
+  const sent = f.sent.length;
+  await f.engine.serial(() => f.engine.deliver(w));
+  assert.equal(f.sent.length, sent, "nothing is sent once the task is isolated");
+  assert.equal(w.status, "needs_input");
+  assert.notEqual(w.pending.stage, "sent");
+  assert.ok(w.detail.includes(UNVERIFIED), w.detail);
 });
 
 test("an entry whose task is gone is dropped at load with one error line", async t => {

@@ -122,6 +122,26 @@ test("high risk stays blocked from push approval after a manual resume", async t
   assert.equal(w.delegatedExecution.reviewRepairs ?? 0, 0);
 });
 
+test("high risk gets no fresh complete-verdict correction on a manual resume", async t => {
+  const { f, request } = await finalApprovalFixture(t, "high");
+  const repairs = () => f.sent.filter(row => row.prompt.includes("완료 판정 정보가 없거나 맞지 않습니다(")).length;
+  const complete = { verdict: request.verdict };
+  await answerMain(f, "plan", "complete", complete);
+  assert.equal((await f.live()).completeRepairs, 1);
+  assert.equal(repairs(), 1);
+  await answerMain(f, "plan", "complete", complete);
+  let w = await f.live();
+  assert.equal(w.status, "needs_input", w.detail);
+  assert.match(w.detail, /독립 최종 검증/);
+  await f.engine.control(f.id, "resume", "독립 검증을 기다립니다");
+  w = await f.live();
+  assert.equal(w.completeRepairs, 1, "a correction high risk can never pass is not granted again");
+  await answerMain(f, "plan", "complete", complete);
+  w = await f.live();
+  assert.equal(w.status, "needs_input", w.detail);
+  assert.equal(repairs(), 1, "no second correction request");
+});
+
 const completeBlock = d => `<paseo-workflow>${JSON.stringify({ status: "complete", summary: "검토 결과", handoff: "인계", next: "다음", ...d })}</paseo-workflow>`;
 async function verdictFixture(t) {
   const home = await mkdtemp(path.join(tmpdir(), "resume-budget-"));

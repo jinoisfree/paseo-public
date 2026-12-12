@@ -405,6 +405,7 @@ const START_CHECKPOINT_REFUSAL = "개발 시작 복구 기록을 확인하지 �
 /** checkResume's refusal when a member conversation is archived or gone; the view repeats it before the user tries. */
 const MEMBER_ARCHIVED_REFUSAL = "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.";
 const ABANDONED = "작업을 그만두었습니다. 파일과 커밋, 대화는 그대로 남고 작업 기록은 보관 목록으로 옮겼습니다.";
+const UNCONFIRMED_PUSH = "확인되지 않은 푸시 기록이 있었습니다. 원격 상태는 직접 확인하세요.";
 
 function describeExecutionStart(w: Workflow) {
   const placement = w.placement;
@@ -727,6 +728,20 @@ function isStartCheckpointGuard(w: Workflow) {
 }
 
 const CHILD_WRITE_UNVERIFIED = "자식 쓰기 보호 기록을 확인할 수 없습니다. '작업 그만두기'로 보호를 해제할 수 있습니다.";
+const CHILD_WRITE_REFUSAL = "자식 쓰기 보호 기록을 확인할 수 없어 재개할 수 없습니다. '작업 그만두기'로 보호를 해제하세요.";
+/**
+ * The task's child write entry does not match its assignments: the condition validateChildWriteOwners isolates,
+ * computed again from the state rather than from the reason text, which a later detail may replace.
+ */
+function childWriteMismatch(db: Database, job: Workflow) {
+  const entries = db.childWriteDeliveries;
+  if (!entries || !Object.hasOwn(entries, job.id)) return false;
+  // A damaged individual checkpoint retains its original root identity and repository scopes.
+  // Its frozen row keeps blocking only those scopes until the selected checkpoint is restored.
+  if (isStartCheckpointGuard(job) && job.status === "needs_input" && !job.pending && !job.inbox) return false;
+  const assignments = job.delegatedExecution?.assignments;
+  return !(directsChildren(job) && assignments?.length && assignments.every(a => a.deliveryId === entries[job.id]));
+}
 /**
  * A child write entry that does not match its task stops only that task: it waits for the user and keeps the entry,
  * so its folder stays blocked. An entry whose task is gone is dropped at load. Changes only what differs, so
@@ -735,7 +750,7 @@ const CHILD_WRITE_UNVERIFIED = "자식 쓰기 보호 기록을 확인할 수 없
 function validateChildWriteOwners(db: Database, load = false) {
   const entries = db.childWriteDeliveries ?? {};
   let dropped = false;
-  for (const [id, delivery] of Object.entries(entries)) {
+  for (const id of Object.keys(entries)) {
     const job = db.workflows.find(w => w.id === id);
     if (!job) {
       // Only at load: a task removed during this run may still be restored by its caller.
@@ -746,14 +761,11 @@ function validateChildWriteOwners(db: Database, load = false) {
       }
       continue;
     }
-    // A damaged individual checkpoint retains its original root identity and repository scopes.
-    // Its frozen row keeps blocking only those scopes until the selected checkpoint is restored.
-    if (isStartCheckpointGuard(job) && job.status === "needs_input" && !job.pending && !job.inbox) continue;
-    const assignments = job.delegatedExecution?.assignments;
-    if (directsChildren(job) && assignments?.length && assignments.every(a => a.deliveryId === delivery)) continue;
+    if (!childWriteMismatch(db, job)) continue;
     if (load) console.error(`role-workflow: child write entry of task ${id} does not match its assignments`);
-    // A retired record is written back exactly as it was read; its entry still blocks the folder.
-    if (retiredParallel(job) || (job.status === "needs_input" && job.detail.includes(CHILD_WRITE_UNVERIFIED))) continue;
+    // A retired record or a delivery waiting for recovery is written back exactly as it was read (its restore rebuilds
+    // the detail on every load); its entry still blocks the folder.
+    if (inertRecord(job) || (job.status === "needs_input" && job.detail.includes(CHILD_WRITE_UNVERIFIED))) continue;
     job.status = "needs_input";
     job.detail = job.detail.includes(CHILD_WRITE_UNVERIFIED) ? job.detail
       : job.detail ? `${CHILD_WRITE_UNVERIFIED} ${job.detail}` : CHILD_WRITE_UNVERIFIED;
@@ -887,6 +899,9 @@ export class WorkflowEngine {
   private readonly permissions = new Set<string>();
   // Flows showing a permission wait this tick; a second status line must not fight it.
   private readonly asking = new Set<string>();
+  // Task id → the member the periodic check (observe) last saw archived. Not stored: the view's
+  // resume refusal reads it instead of inspecting conversations on every status read.
+  private readonly archivedMembers = new Map<string, string>();
   private readonly modeQuestions = new Map<string, { question: string; header?: string; review?: { question: string; header: string } }>();
   private readonly pickerInFlight = new Map<string, Promise<void>>();
   // Wait cards are not stored: the timeline is the record, these only spare repeated reads in this process.
@@ -2548,7 +2563,9 @@ export class WorkflowEngine {
         ),
       ),
     );
-    const refusals = new Map(await Promise.all(db.workflows.map(async w => [w.id, await this.resumeRefusal(w)] as const)));
+    for (const id of this.archivedMembers.keys())
+      if (!db.workflows.some(w => w.id === id)) this.archivedMembers.delete(id);
+    const refusals = new Map(db.workflows.map(w => [w.id, this.resumeRefusal(db, w)] as const));
     return {
       settings: db.settings,
       settingsRevision: this.policyState?.policy?.revision ?? null,
@@ -4394,6 +4411,8 @@ export class WorkflowEngine {
       if (action === "abandon") return this.abandon(w);
       if (deliveryRecoveryWait(w)) throw new Error(DELIVERY_RECOVERY_REFUSAL);
       if (retiredParallel(w)) throw new Error(RETIRED_REFUSAL);
+      // Before anything changes: the save would isolate the task again after its resume had already acted.
+      if (action !== "pause" && childWriteMismatch(await this.db(), w)) throw new Error(CHILD_WRITE_REFUSAL);
       if (capabilities(w).standalone) {
         if (isFinished(w) || w.status === "completed") throw new Error("완료된 작업은 압축 유지보수를 시작하지 않습니다.");
         if (action === "pause") await this.pause(w);
@@ -4446,26 +4465,28 @@ export class WorkflowEngine {
    */
   private async abandon(w: Workflow) {
     if (w.status === "completed") throw new Error("완료된 작업은 그만둘 수 없습니다. 보관 목록 정리를 사용하세요.");
-    // A push between its approval and its confirmed receipt must keep its record; the result settles it first.
-    const push = w.managedPush;
-    if ((push && (push.state === "running" || push.state === "checking")) ||
-        [...this.managedExecutions.values()].some(record => record.workflowId === w.id) ||
+    // A push this process is running or confirming must keep its record; the result settles it first. A stored
+    // running, checking or unknown state with nothing behind it in this process (it died mid-push) does not hold the task.
+    if ([...this.managedExecutions.values()].some(record => record.workflowId === w.id) ||
         (w.managedRetry && this.managedChecking.has(w.managedRetry.requestId)))
       throw new Error("관리형 푸시가 실행 중이거나 결과를 확인하고 있습니다. 푸시 결과가 확정된 뒤 그만둘 수 있습니다.");
+    const unconfirmedPush = !!w.managedPush && ["running", "checking", "unknown"].includes(w.managedPush.state);
     const db = await this.db();
     const previous = { workflows: db.workflows, archives: db.archives, version: db.version,
       childWriteDeliveries: db.childWriteDeliveries ? { ...db.childWriteDeliveries } : undefined };
     const delivery = this.resultDeliveries.get(w.id);
     // A retired parallel parent's branch rows go with it; nothing else names this task.
+    const removed = db.workflows.filter(row => row.id === w.id || row.parentId === w.id);
     db.workflows = db.workflows.filter(row => row.id !== w.id && row.parentId !== w.id);
     const entry = this.archives.abandonedEntry(w, new Date(this.now()).toISOString());
     db.archives = [...db.archives.filter(a => a.id !== w.id), entry]
       .toSorted((a, b) => b.archivedAt.localeCompare(a.archivedAt))
       .slice(0, 500);
-    // The same release as releaseSettledWriters: the last protection returns the state to format 1.
-    if (db.childWriteDeliveries?.[w.id]) {
+    // The same release as releaseSettledWriters, for the task and its branch rows: the last protection returns
+    // the state to format 1.
+    if (removed.some(row => db.childWriteDeliveries && Object.hasOwn(db.childWriteDeliveries, row.id))) {
       const remaining = { ...db.childWriteDeliveries };
-      delete remaining[w.id];
+      for (const row of removed) delete remaining[row.id];
       if (Object.keys(remaining).length) db.childWriteDeliveries = remaining;
       else {
         delete db.childWriteDeliveries;
@@ -4474,25 +4495,35 @@ export class WorkflowEngine {
     }
     // An unstaged protected delivery must not be written for a task that is no longer listed.
     this.resultDeliveries.delete(w.id);
+    // The state file's identity before the save tells a failed write (rolled back) from a cleanup failure after it.
+    const written = () => stat(this.store.file).then(s => `${s.ino}:${s.size}:${s.mtimeMs}`, () => "");
+    const before = await written();
     try {
       // The save drops the follow-up authority of every task no longer listed, and the start checkpoints it committed.
       await this.save();
     } catch (error) {
-      db.workflows = previous.workflows;
-      db.archives = previous.archives;
-      db.version = previous.version;
-      if (previous.childWriteDeliveries) db.childWriteDeliveries = previous.childWriteDeliveries;
-      else delete db.childWriteDeliveries;
-      if (delivery) this.resultDeliveries.set(w.id, delivery);
-      throw error;
+      if (await written() !== before) {
+        // The state file no longer names the task; restoring it here would leave memory and disk apart.
+        console.error("role-workflow: abandon cleanup after the state write:", error);
+      } else {
+        db.workflows = previous.workflows;
+        db.archives = previous.archives;
+        db.version = previous.version;
+        if (previous.childWriteDeliveries) db.childWriteDeliveries = previous.childWriteDeliveries;
+        else delete db.childWriteDeliveries;
+        if (delivery) this.resultDeliveries.set(w.id, delivery);
+        throw error;
+      }
     }
     // The state no longer names the task. What the save cannot reach is removed here; each removal is idempotent
     // and a failure only leaves an unreferenced file behind.
-    for (const map of [this.coordinationHistory, this.pushReporters, this.tickFailures, this.scopeAttestations, this.savedHandoffs])
-      map.delete(w.id);
-    this.pendingTitles.delete(w.id);
+    for (const row of removed) {
+      for (const map of [this.coordinationHistory, this.pushReporters, this.tickFailures, this.scopeAttestations, this.savedHandoffs, this.archivedMembers])
+        map.delete(row.id);
+      this.pendingTitles.delete(row.id);
+    }
     const folder = path.dirname(this.store.file);
-    const files = [this.handoffPath(w)];
+    const files = removed.map(row => this.handoffPath(row));
     // Ids are checked before a path is built from them, as the stores do.
     if (/^[A-Za-z0-9_-]+$/.test(w.id))
       files.push(
@@ -4504,23 +4535,29 @@ export class WorkflowEngine {
         path.join(this.followUpVault(), w.id + ".json"), path.join(this.followUpVault(), w.id));
     for (const file of files)
       await rm(file, { recursive: true, force: true }).catch(error => console.error("role-workflow: abandon cleanup:", error));
-    return { ok: true as const, status: w.status, detail: ABANDONED };
+    return { ok: true as const, status: w.status, detail: unconfirmedPush ? `${ABANDONED} ${UNCONFIRMED_PUSH}` : ABANDONED };
   }
-  /** Why a resume is certain to be refused now; undefined when it may proceed or that cannot be known. */
-  private async resumeRefusal(w: Workflow): Promise<string | undefined> {
+  /**
+   * Why a resume is certain to be refused now; undefined when it may proceed or that cannot be known. Reads only the
+   * state and what this process already observed, so a status read never inspects a conversation.
+   */
+  private resumeRefusal(db: Database, w: Workflow): string | undefined {
     if (w.status === "completed") return undefined;
     if (deliveryRecoveryWait(w)) return DELIVERY_RECOVERY_REFUSAL;
     if (isStartCheckpointGuard(w)) return START_CHECKPOINT_REFUSAL;
     if (retiredParallel(w)) return RETIRED_REFUSAL;
+    if (childWriteMismatch(db, w)) return CHILD_WRITE_REFUSAL;
     // Only the automatic resume reads its members (checkResume); a running task offers pause instead.
     if (!automates(w) || capabilities(w).standalone || w.status === "active") return undefined;
-    for (const member of [w.plan, w.execute, w.reviewer]) {
-      if (!member || (member === w.execute && member.workspaceId === null)) continue;
-      const snapshot = await this.port.inspect(member.id).catch(() => undefined);
-      if (snapshot === undefined) return undefined;
-      if (!snapshot || snapshot.archived) return MEMBER_ARCHIVED_REFUSAL;
-    }
+    const archived = this.archivedMembers.get(w.id);
+    // A member seen archived counts only while it is still one of this task's members.
+    if (archived && [w.plan, w.execute, w.reviewer].some(member => member?.id === archived &&
+        !(member === w.execute && member.workspaceId === null))) return MEMBER_ARCHIVED_REFUSAL;
     return undefined;
+  }
+  private noteMember(w: Workflow, agentId: string, gone: boolean) {
+    if (gone) this.archivedMembers.set(w.id, agentId);
+    else if (this.archivedMembers.get(w.id) === agentId) this.archivedMembers.delete(w.id);
   }
   requestRecovery(id: string, agentId: string) {
     return this.serial(async () => {
@@ -4552,6 +4589,11 @@ export class WorkflowEngine {
     automatic = false,
   ): Promise<Workflow["status"]> {
     // Refusals come before any change, so a rejected resume leaves the flow as it was.
+    // An isolated task (control refuses it) is never resumed automatically either; recovery sees it stay as it is.
+    if (childWriteMismatch(await this.db(), w)) {
+      if (automatic) return w.status;
+      throw new Error(CHILD_WRITE_REFUSAL);
+    }
     if (!automatic && !w.asker && !w.held && !w.heldApproval && this.recovery.pendingDuplicate(w))
       throw new Error("중복 실행이 확인되어 인계를 보류합니다. 담당 대화에서 두 실행 결과를 확인하세요.");
     await this.checkResume(w, message);
@@ -4602,8 +4644,11 @@ export class WorkflowEngine {
       w.planFingerprint = "";
       w.repeatedPlans = 0;
       // The user's resume also grants fresh report repairs; automatic recovery keeps what it has used.
-      w.completeRepairs = 0;
-      if (w.delegatedExecution) delete w.delegatedExecution.reviewRepairs;
+      // High risk always needs an independent final review, so a correction could never pass and none is granted.
+      if (w.delegatedExecution?.riskLevel !== "high") {
+        w.completeRepairs = 0;
+        if (w.delegatedExecution) delete w.delegatedExecution.reviewRepairs;
+      }
     }
     const settings = await this.settings();
     // Only the user may grant a fresh budget; automatic retries stop at the limit instead.
@@ -4676,6 +4721,8 @@ export class WorkflowEngine {
       // An executor whose creation failed is restored by resume below.
       if (!member || (member === w.execute && member.workspaceId === null)) continue;
       const snapshot = await this.port.inspect(member.id);
+      // A refused resume changes nothing, the view included; only a member seen back clears a remembered archive.
+      if (snapshot && !snapshot.archived) this.noteMember(w, member.id, false);
       if (!snapshot || snapshot.archived)
         throw new Error("연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.");
     }
@@ -5145,6 +5192,7 @@ export class WorkflowEngine {
         this.deferObservation(w, "연결된 대화를 일시적으로 조회하지 못했습니다. 다시 확인합니다.");
         return false;
       }
+      this.noteMember(w, member.id, snapshot.archived);
       if (snapshot.archived) {
         member.usage = null;
         this.recovery.stopQuota(w);
@@ -6094,6 +6142,9 @@ export class WorkflowEngine {
       }
       await this.save();
     }
+    // A save that isolated the task (its child write entry no longer matches) stops the send; the stage stays
+    // "sending", which a later look confirms against history instead of treating the delivery as sent.
+    if (w.status !== "active") return;
     try { await this.port.send(member.id, delivery, pending.id); }
     catch (error) {
       if (!guarded) throw error;

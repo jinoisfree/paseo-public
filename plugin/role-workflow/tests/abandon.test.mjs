@@ -159,13 +159,26 @@ test("AC-01/06: a result delivery safe wait refuses resume, says why, and can be
   assert.equal(await row(f), undefined);
 });
 
+const ARCHIVED_REFUSAL = "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.";
+/** Counts the conversation reads the engine makes from now on. */
+function countInspects(f) {
+  const inspect = f.port.inspect;
+  const calls = { count: 0 };
+  f.port.inspect = async id => { calls.count++; return inspect(id); };
+  return calls;
+}
+
 test("AC-01/06: a task whose member conversation is archived says so and can be abandoned", async t => {
   const f = await fixture(t);
   const w = await row(f);
-  w.status = "paused";
-  assert.equal((await view(f)).resumeRefusal, undefined);
+  assert.equal(w.status, "active");
   f.agents.get("A").archived = true;
-  assert.equal((await view(f)).resumeRefusal, "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.");
+  // The periodic check is where the archive is seen; the status read only repeats what it found.
+  await f.engine.tick();
+  assert.equal(w.status, "paused", w.detail);
+  const calls = countInspects(f);
+  assert.equal((await view(f)).resumeRefusal, ARCHIVED_REFUSAL);
+  assert.equal(calls.count, 0, "a status read never inspects a conversation");
   await assert.rejects(f.engine.control(f.id, "resume"), /보관되어 재개할 수 없습니다/);
   w.status = "active";
   assert.equal((await view(f)).resumeRefusal, undefined, "a running task offers pause, not resume");
@@ -173,6 +186,37 @@ test("AC-01/06: a task whose member conversation is archived says so and can be 
   assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
   assert.equal(await row(f), undefined);
   assert.equal(f.agents.get("A").archived, true);
+  assert.equal(f.engine.archivedMembers.size, 0, "the remembered reason leaves with the task");
+});
+
+test("AC-06: a remembered archive is cleared once a resume finds the member back", async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  f.agents.get("A").archived = true;
+  await f.engine.tick();
+  assert.equal(w.status, "paused", w.detail);
+  assert.equal((await view(f)).resumeRefusal, ARCHIVED_REFUSAL);
+  f.agents.get("A").archived = false;
+  assert.equal((await f.engine.control(f.id, "resume")).ok, true);
+  w.status = "paused";
+  assert.equal((await view(f)).resumeRefusal, undefined);
+});
+
+test("AC-06: a paused task's status read does not inspect its members", async t => {
+  const f = await fixture(t);
+  (await row(f)).status = "paused";
+  f.agents.get("A").archived = true;
+  const calls = countInspects(f);
+  assert.equal((await view(f)).resumeRefusal, undefined, "not known until the periodic check reads the conversation");
+  assert.equal(calls.count, 0);
+});
+
+test("AC-06: a status read does not wait on a conversation read that never answers", async t => {
+  const f = await fixture(t);
+  (await row(f)).status = "paused";
+  f.port.inspect = () => new Promise(() => {});
+  const listed = await Promise.race([f.engine.list(), new Promise(resolve => setTimeout(() => resolve("timeout"), 2000))]);
+  assert.notEqual(listed, "timeout");
 });
 
 for (const [name, options] of [
@@ -232,12 +276,113 @@ test("AC-01: a completed task is refused", async t => {
   assert.ok(await row(f));
 });
 
-for (const state of ["running", "checking"]) test(`AC-03: a managed push that is ${state} refuses abandon`, async t => {
+const UNCONFIRMED_PUSH = "확인되지 않은 푸시 기록이 있었습니다. 원격 상태는 직접 확인하세요.";
+const managedPush = (f, state) =>
+  ({ id: randomUUID(), workflowId: f.id, epoch: 0, state, createdAt: "", updatedAt: "", approvedAt: null, targets: [], error: "" });
+
+test("AC-03: a managed push this process is running refuses abandon until it settles", async t => {
   const f = await fixture(t);
   const w = await row(f);
-  w.managedPush = { id: randomUUID(), workflowId: f.id, epoch: 0, state, createdAt: "", updatedAt: "", approvedAt: null, targets: [], error: "" };
+  w.managedPush = managedPush(f, "running");
+  f.engine.managedExecutions.set(w.managedPush.id, w.managedPush);
   await assert.rejects(f.engine.control(f.id, "abandon"), /관리형 푸시가 실행 중/);
   assert.ok(await row(f));
+  f.engine.managedExecutions.delete(w.managedPush.id);
   w.managedPush = { ...w.managedPush, state: "prepared" };
-  assert.equal((await f.engine.control(f.id, "abandon")).ok, true, "a prepared push does not hold the task");
+  const reply = await f.engine.control(f.id, "abandon");
+  assert.equal(reply.ok, true, "a prepared push does not hold the task");
+  assert.ok(!reply.detail.includes(UNCONFIRMED_PUSH));
+});
+
+test("AC-03: a managed push this process is checking refuses abandon", async t => {
+  const f = await fixture(t);
+  const w = await row(f);
+  w.managedPush = managedPush(f, "checking");
+  w.managedRetry = { requestId: "retry-1" };
+  f.engine.managedChecking.add("retry-1");
+  await assert.rejects(f.engine.control(f.id, "abandon"), /관리형 푸시가 실행 중/);
+  assert.ok(await row(f));
+  f.engine.managedChecking.delete("retry-1");
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+});
+
+for (const state of ["running", "checking", "unknown"])
+  test(`AC-03: a stored ${state} push with nothing running in this process is abandoned with a warning`, async t => {
+    const f = await fixture(t);
+    const w = await row(f);
+    // As loaded after the process that ran the push died: the record says so, nothing in this process runs it.
+    w.managedPush = { ...managedPush(f, state),
+      targets: [{ repository: f.dir, remote: "origin", branch: "main", commit: "a".repeat(40), remoteUrl: "" }] };
+    assert.equal(f.engine.managedExecutions.size, 0);
+    const reply = await f.engine.control(f.id, "abandon");
+    assert.equal(reply.ok, true);
+    assert.ok(reply.detail.endsWith(UNCONFIRMED_PUSH), reply.detail);
+    await f.restart();
+    assert.equal(await row(f), undefined);
+  });
+
+test("AC-05: a cleanup failure after the state write keeps the abandon on disk and in memory", async t => {
+  const f = await protectedTask(t);
+  const other = await neighbour(f);
+  const original = console.error;
+  const logs = [];
+  console.error = (...args) => logs.push(args.join(" "));
+  t.after(() => { console.error = original; });
+  const saveHandoff = f.engine.saveHandoff;
+  f.engine.saveHandoff = async () => { throw new Error("handoff disk full"); };
+  const reply = await f.engine.control(f.id, "abandon");
+  f.engine.saveHandoff = saveHandoff;
+  assert.equal(reply.ok, true);
+  assert.ok(logs.some(line => line.includes("handoff disk full")));
+  assert.equal(await row(f), undefined);
+  assert.equal((await f.engine.db()).childWriteDeliveries, undefined);
+  assert.equal((await stored(f)).workflows.some(entry => entry.id === f.id), false);
+  await f.restart();
+  assert.equal(await row(f), undefined);
+  assert.ok(await row(f, other.id));
+  assert.equal((await f.engine.db()).childWriteDeliveries, undefined);
+});
+
+test("AC-05: a write that replaced the state file and then failed is not rolled back", async t => {
+  const f = await protectedTask(t);
+  const original = console.error;
+  console.error = () => {};
+  t.after(() => { console.error = original; });
+  const write = f.engine.store.write;
+  // As a directory sync failure after the rename: the new content is already in place.
+  f.engine.store.write = async db => { await write(db); throw new Error("directory sync failed"); };
+  assert.equal((await f.engine.control(f.id, "abandon")).ok, true);
+  f.engine.store.write = write;
+  assert.equal(await row(f), undefined);
+  await f.restart();
+  assert.equal(await row(f), undefined);
+  assert.equal((await f.engine.db()).childWriteDeliveries, undefined);
+});
+
+test("a retired parallel parent is abandoned with its branch rows' protections and handoff files", async t => {
+  const f = await fixture(t);
+  await f.engine.close();
+  const snapshot = await stored(f);
+  const parent = { ...structuredClone(snapshot.workflows[0]), id: "parallel-parent", number: 90, parallel: { enabled: true } };
+  const branch = { ...structuredClone(snapshot.workflows[0]), id: "parallel-branch", number: 91, parentId: parent.id };
+  snapshot.workflows.push(parent, branch);
+  snapshot.version = 2;
+  snapshot.childWriteDeliveries = { [branch.id]: "old-branch-delivery" };
+  await f.restart(snapshot);
+  const branchHandoff = path.join(f.dir, "handoffs", `${branch.id}.json`);
+  await f.engine.save();
+  assert.equal(await exists(branchHandoff), true);
+  assert.deepEqual((await f.engine.db()).childWriteDeliveries, { [branch.id]: "old-branch-delivery" });
+  assert.equal((await f.engine.control(parent.id, "abandon")).ok, true);
+  const db = await f.engine.db();
+  assert.equal(db.workflows.some(w => w.id === parent.id || w.id === branch.id), false);
+  assert.equal(db.childWriteDeliveries, undefined);
+  assert.equal(db.version, 1);
+  assert.equal(await exists(branchHandoff), false);
+  const disk = await stored(f);
+  assert.equal(disk.childWriteDeliveries, undefined);
+  assert.equal(disk.version, 1);
+  await f.restart();
+  assert.equal((await f.engine.db()).childWriteDeliveries, undefined);
+  assert.ok(await row(f), "the other task stays");
 });
