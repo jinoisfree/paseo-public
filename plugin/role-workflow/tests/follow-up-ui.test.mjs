@@ -190,3 +190,169 @@ createRoot(document.getElementById('root')).render(<App />);
     await page.close();
   }
 });
+
+/** Bundles a page around `contents` with a fake SDK whose RPCs are `window.rpc[name]`, serves it and opens a browser. */
+async function fakeRpcPage(t, contents) {
+  const root = path.resolve(import.meta.dirname, '..');
+  const bundle = await build({ stdin: { contents, resolveDir: root, loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic',
+    alias: { 'react-native': 'react-native-web' }, plugins: [{ name: 'sdk', setup(b) {
+      b.onResolve({ filter: /^@getpaseo\/plugin(?:\/client)?$/ }, a => ({ path: a.path, namespace: 'sdk' }));
+      b.onLoad({ filter: /.*/, namespace: 'sdk' }, a => ({ resolveDir: root, contents: a.path.endsWith('/client')
+        ? 'export const useRpc = contract => window.rpc[contract.name];' : 'export const defineRpc = contract => contract;' }));
+    } }] });
+  const server = createServer((req, res) => {
+    res.setHeader('Content-Type', req.url === '/bundle.js' ? 'application/javascript' : 'text/html');
+    res.end(req.url === '/bundle.js' ? bundle.outputFiles[0].text : '<!doctype html><meta charset="utf-8"><div id="root"></div><script src="/bundle.js"></script>');
+  });
+  await new Promise(r => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise(r => server.close(r)));
+  const browser = await chromium.launch({ headless: true });
+  t.after(() => browser.close());
+  return { browser, url: `http://127.0.0.1:${server.address().port}` };
+}
+
+// The follow-up actions' calls are recorded; `window.reply` is what the server answers (it may be a promise to hold the card busy).
+const FOLLOW_UP_RPC = `
+window.calls = [];
+window.reply = { ok: true, detail: '' };
+window.rpc = { 'workflow.follow-up-action': async input => { window.calls.push(input); return await window.reply; } };
+`;
+const STEPS = ['재검토 요청 저장', '검토자 수신', '계획 보완 중', '통과 기록', '구현 담당 수신'];
+const HASH = 'e'.repeat(64);
+const baseView = (stage, extra = {}) => ({ generation: 3, stage, round: 2, maxRounds: 2, hash: HASH, path: '/example/follow-up.md',
+  reason: `${stage} 사유`, action: '', step: 2, steps: STEPS, ...extra });
+const cardButtons = page => page.evaluate(() => [...document.querySelector('[data-testid="follow-up-card"]').querySelectorAll('[role="button"]')].map(b => b.textContent));
+const SKIP_WARNING = '검증하지 않은 계획을 구현 담당에게 전달합니다. 미검증으로 기록됩니다. 범위가 바뀌었으면 승인을 한 번 더 묻습니다.';
+
+// design-stage3 U2 (C-6, E-4): the new exits appear only when the view offers them; skip is sent only after its confirmation.
+test('U2: follow-up card offers skip (after confirmation), renew, waiting retry and the blocked verdict only when the view says so', { timeout: 90000 }, async t => {
+  const { browser, url } = await fakeRpcPage(t, `
+import React from 'react';import {createRoot} from 'react-dom/client';import {FollowUpCard} from './client/follow-up-card';
+${FOLLOW_UP_RPC}
+function App(){const [view,setView]=React.useState(null);window.show=v=>setView(v);return view ? <FollowUpCard id="job" view={view} onChanged={()=>{}}/> : null;}
+createRoot(document.getElementById('root')).render(<App/>);
+`);
+  for (const width of [390, 1280]) {
+    const page = await browser.newPage({ viewport: { width, height: 800 } });
+    page.setDefaultTimeout(10_000);
+    const errors = []; page.on('pageerror', e => errors.push(e.message));
+    await page.goto(url);
+    await page.waitForFunction(() => typeof window.show === 'function');
+    // Waits two frames so the card has drawn the view before it is read.
+    const show = view => page.evaluate(view => { window.calls = []; window.reply = { ok: true, detail: '' }; window.show(view);
+      return new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))); }, view);
+    const expectOf = stage => ({ generation: 3, stage, hash: HASH });
+    const calls = () => page.evaluate(() => window.calls);
+    const absent = async (...ids) => { for (const id of ids) assert.equal(await page.getByTestId(id).count(), 0, `${id} is not shown at ${width}px`); };
+
+    // Without the new fields the card is the earlier one.
+    for (const [stage, names] of [['limit', ['검증 1회 더', '검토 취소']], ['blocked', ['다시 시도', '검토 취소']], ['scope', ['이 변경 승인', '거절', '검토 취소']], ['revising', ['검토 취소']]]) {
+      await show(baseView(stage));
+      await page.getByText(`${stage} 사유`, { exact: true }).waitFor();
+      assert.deepEqual(await cardButtons(page), names, `${stage} at ${width}px without new fields`);
+      await absent('follow-up-button-skip', 'follow-up-button-renew', 'follow-up-waiting', 'follow-up-blocked-verdict', 'follow-up-skip-confirmation');
+    }
+    // The existing buttons carry their design testIDs.
+    await show(baseView('scope'));
+    for (const id of ['approve', 'reject', 'cancel']) await page.getByTestId(`follow-up-button-${id}`).waitFor();
+    await show(baseView('limit'));
+    await page.getByTestId('follow-up-button-extra').waitFor();
+    await show(baseView('blocked'));
+    await page.getByTestId('follow-up-button-retry').waitFor();
+
+    // skippable + blockedVerdict: the verdict is named, skip asks first, cancelling sends nothing.
+    await show(baseView('blocked', { skippable: true, blockedVerdict: true }));
+    await page.getByTestId('follow-up-blocked-verdict').waitFor();
+    assert.match(await page.getByTestId('follow-up-blocked-verdict').textContent(), /^검토자가 차단한 계획입니다\./);
+    assert.deepEqual(await cardButtons(page), ['다시 시도', '검증 없이 전달', '검토 취소']);
+    await page.getByTestId('follow-up-button-skip').click();
+    await page.getByTestId('follow-up-skip-confirmation').waitFor();
+    assert.equal(await page.getByTestId('follow-up-skip-warning').textContent(), `검토자가 차단한 계획입니다. ${SKIP_WARNING}`);
+    assert.deepEqual(await calls(), [], 'pressing skip alone sends nothing');
+    await page.getByTestId('follow-up-skip-cancel').click();
+    await page.getByTestId('follow-up-button-skip').waitFor();
+    await absent('follow-up-skip-confirmation');
+    assert.deepEqual(await calls(), [], 'cancelling the confirmation sends nothing');
+    await page.getByTestId('follow-up-button-skip').click();
+    await page.getByTestId('follow-up-skip-confirm').click();
+    await page.waitForFunction(() => window.calls.length === 1);
+    assert.deepEqual(await calls(), [{ id: 'job', action: 'skip', expect: expectOf('blocked') }]);
+    await page.getByTestId('follow-up-button-skip').waitFor();
+
+    // Without a BLOCKED verdict the warning has no prefix.
+    await show(baseView('limit', { skippable: true }));
+    await page.getByTestId('follow-up-button-skip').click();
+    assert.equal(await page.getByTestId('follow-up-skip-warning').textContent(), SKIP_WARNING);
+    await absent('follow-up-blocked-verdict');
+    await page.getByTestId('follow-up-skip-cancel').click();
+
+    // A refusal is shown and the choice can be made again.
+    await show(baseView('limit', { skippable: true }));
+    await page.evaluate(() => { window.reply = { ok: false, detail: '준비 중' }; });
+    await page.getByTestId('follow-up-button-skip').click();
+    await page.getByTestId('follow-up-skip-confirm').click();
+    await page.getByText('준비 중', { exact: true }).waitFor();
+    await page.getByTestId('follow-up-button-skip').click();
+    await page.getByTestId('follow-up-skip-confirm').click();
+    await page.waitForFunction(() => window.calls.length === 2);
+    assert.deepEqual(await calls(), [1, 2].map(() => ({ id: 'job', action: 'skip', expect: expectOf('limit') })));
+
+    // renewable: the button sends renew at once; while the answer is pending every button is disabled and a second press sends nothing.
+    await show(baseView('limit', { renewable: true }));
+    assert.deepEqual(await cardButtons(page), ['검증 1회 더', '새 검증 대화로 다시', '검토 취소']);
+    await page.evaluate(() => { window.reply = new Promise(resolve => { window.release = () => resolve({ ok: false, detail: '준비 중' }); }); });
+    await page.getByTestId('follow-up-button-renew').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="follow-up-button-renew"]').getAttribute('aria-disabled') === 'true');
+    await page.getByTestId('follow-up-button-renew').click({ force: true });
+    await page.getByTestId('follow-up-button-cancel').click({ force: true });
+    assert.deepEqual(await calls(), [{ id: 'job', action: 'renew', expect: expectOf('limit') }]);
+    await page.evaluate(() => window.release());
+    await page.getByText('준비 중', { exact: true }).waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="follow-up-button-renew"]').getAttribute('aria-disabled') !== 'true');
+
+    // waiting: the planner owes a plan; the text and retry are shown in a stage that otherwise offers neither.
+    await show(baseView('revising', { waiting: true, skippable: true, renewable: true }));
+    assert.equal(await page.getByTestId('follow-up-waiting').textContent(), '계획 담당의 새 계획을 기다리는 중입니다. 계획 담당 대화에서 보완 계획을 내게 하거나 아래에서 고르세요.');
+    assert.deepEqual(await cardButtons(page), ['다시 시도', '검증 없이 전달', '새 검증 대화로 다시', '검토 취소']);
+    await page.getByTestId('follow-up-button-retry').click();
+    await page.waitForFunction(() => window.calls.length === 1);
+    assert.deepEqual(await calls(), [{ id: 'job', action: 'retry', expect: expectOf('revising') }]);
+    // blocked + waiting keeps one retry.
+    await show(baseView('blocked', { waiting: true }));
+    assert.deepEqual(await cardButtons(page), ['다시 시도', '검토 취소']);
+
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+});
+
+// design-stage3 C-6: the plan conversation's wait card is the same card, so it offers the same exits with its pinned wait.
+test('U2: the timeline wait card shows skip and renew and sends them for the wait it was posted for', { timeout: 90000 }, async t => {
+  const { browser, url } = await fakeRpcPage(t, `
+import React from 'react';import {createRoot} from 'react-dom/client';import {FollowUpWaitCard} from './client/wait-cards';
+${FOLLOW_UP_RPC}
+window.rpc['workflow.status'] = async () => ({ workflows: [{ id: 'job', followUp: window.followUp }] });
+const theme = { colors: { foreground: '#111', foregroundMuted: '#555', border: '#aaa' } };
+createRoot(document.getElementById('root')).render(<FollowUpWaitCard item={{ data: { workflowId: 'job', generation: 3, stage: 'limit', hash: '${HASH}' } }} theme={theme} />);
+`);
+  const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
+  page.setDefaultTimeout(10_000);
+  const errors = []; page.on('pageerror', e => errors.push(e.message));
+  await page.addInitScript(view => { window.followUp = view; }, baseView('limit', { skippable: true, renewable: true, blockedVerdict: true }));
+  await page.goto(url);
+  await page.getByTestId('follow-up-wait-card').waitFor();
+  await page.getByTestId('follow-up-button-skip').waitFor();
+  assert.deepEqual(await cardButtons(page), ['검증 1회 더', '검증 없이 전달', '새 검증 대화로 다시', '검토 취소']);
+  await page.getByTestId('follow-up-blocked-verdict').waitFor();
+  await page.getByTestId('follow-up-button-skip').click();
+  assert.equal(await page.getByTestId('follow-up-skip-warning').textContent(), `검토자가 차단한 계획입니다. ${SKIP_WARNING}`);
+  assert.deepEqual(await page.evaluate(() => window.calls), []);
+  await page.getByTestId('follow-up-skip-confirm').click();
+  await page.waitForFunction(() => window.calls.length === 1);
+  await page.getByTestId('follow-up-button-renew').click();
+  await page.waitForFunction(() => window.calls.length === 2);
+  const pinned = { generation: 3, stage: 'limit', hash: HASH };
+  assert.deepEqual(await page.evaluate(() => window.calls), [{ id: 'job', action: 'skip', expect: pinned }, { id: 'job', action: 'renew', expect: pinned }]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
