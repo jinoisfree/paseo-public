@@ -17,7 +17,7 @@ import { compressionDecision, type ContextUsage } from "../shared/compression";
 import { executorSelectionSchema, selectionStageLabel, type ExecutorSelection } from "../shared/executor-selection";
 import { applySelectionBatch, selectionAnswers, pendingFields, timelineSelections, explicitSelection } from "./executor-selection";
 import type { ExecutorModel } from "./protocol";
-import { capabilities, contract11, reviewNeverStalls, screenStart } from "../shared/capabilities";
+import { capabilities, contract11, crossLiveness, reviewNeverStalls, screenStart } from "../shared/capabilities";
 import { REVIEW_GAP_LIMIT, addReviewGap, reviewGapSchema } from "./review-gaps";
 import { startWait } from "../shared/executor-picker";
 import { planConflictSchema } from "../shared/plan-disposition";
@@ -86,6 +86,7 @@ import { WorktreeCleanup } from "./worktree-cleanup";
 import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
+import { FAILURE_LINK_DEFERRALS, RESEND_PREFIX, UNLINKED_FAILURE } from "./delivery-exits";
 import { Recovery, duplicateNotice, pendingCharged, recoveryCharged, verifiedDuplicateTurns, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
 import { type ScopeProblem, reviewCanAccept, reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
@@ -5527,6 +5528,25 @@ export class WorkflowEngine {
     w.recoveryCheck = { attempts, reason, lastCheckedAt: this.now(), nextCheckAt: this.now() + transientDelay(attempts - 1) };
     this.touch(w, `${detailPrefix}${reason} · 다음 이력 확인 ${new Date(w.recoveryCheck.nextCheckAt).toISOString()}`);
   }
+  /**
+   * design-stage3 D-3 (D4): a failure that cannot be linked to its delivered turn. Other contracts defer it as before,
+   * without a bound. 교차개발 counts the checks of this wait (an early event changes neither the count nor the time) and
+   * stops for the user after FAILURE_LINK_DEFERRALS of them; a resume counts from zero again. Nothing is sent again.
+   */
+  private deferUnlinkedFailure(w: Workflow, reason: string) {
+    if (!crossLiveness(w)) { this.deferObservation(w, reason); return; }
+    const check = w.recoveryCheck;
+    const counted = !!check && (Object.values(UNLINKED_FAILURE) as string[]).includes(check.reason);
+    if (counted && check!.nextCheckAt > this.now()) return;
+    if (check && !counted) w.recoveryCheck = null;
+    if ((w.recoveryCheck?.attempts ?? 0) < FAILURE_LINK_DEFERRALS) { this.deferObservation(w, reason); return; }
+    w.recoveryCheck = { ...check!, attempts: FAILURE_LINK_DEFERRALS + 1, lastCheckedAt: this.now(), reason };
+    // A flow the user already stopped keeps its state, as the result wait does.
+    if (w.status !== "active") return;
+    w.status = "needs_input";
+    w.asker = null;
+    this.touch(w, `${reason} 이 확인을 ${FAILURE_LINK_DEFERRALS}회 미룬 뒤 자동 확인을 멈췄습니다. 대화의 오류·전달 내역을 확인하고 재개하거나 화면의 선택지를 고르세요.`);
+  }
   private async stepWorkflow(w: Workflow) {
     if (w.recoveryCheck && this.now() < w.recoveryCheck.nextCheckAt) return;
     try {
@@ -6000,6 +6020,14 @@ export class WorkflowEngine {
   }
   private requestCoordinationRepair(w: Workflow, delivery: ResultDelivery, key: string, problem = "") {
     if (delivery.coordinationRepairRequested) {
+      // design-stage3 D-3 (D3): 교차개발 does not wait quietly for a question that never comes structured; the user answers
+      // with 'answer_executor' (or takes the last turn with 'accept_result'). A user's pause stays as it is.
+      if (crossLiveness(w) && w.status === "active") {
+        w.status = "needs_input";
+        w.asker = null;
+        this.touch(w, "구현 담당이 사용자 결정 질문을 두 번 구조화하지 못했습니다. 구현 대화의 질문을 읽고 화면의 '구현 담당에게 답 보내기'로 답하세요.");
+        return;
+      }
       this.touch(w, "구조화된 사용자 결정 질문의 등록을 기다립니다.");
       return;
     }
@@ -6120,14 +6148,11 @@ export class WorkflowEngine {
     if (!receipt) return null;
     // A page can contain the pending message and a later, unrelated failed turn.
     if (history.failed !== null && (!history.turnId || history.messageTurns?.[receipt] !== history.turnId)) {
-      this.deferObservation(
-        w,
-        "실패 이력이 전달한 지시와 같은 턴인지 확인하지 못했습니다. 대화 내역을 확인하세요.",
-      );
+      this.deferUnlinkedFailure(w, UNLINKED_FAILURE.turn);
       return null;
     }
     if (snapshot.status === "error" && history.failed === null) {
-      this.deferObservation(w, "실패 원인을 확인하지 못해 자동 실행하지 않습니다. 대화의 오류·전달 내역을 확인하고 원인 해결 후 재개하세요. 이력 확인은 계속합니다.");
+      this.deferUnlinkedFailure(w, UNLINKED_FAILURE.cause);
       return null;
     }
     return { agentId: member.id, history, failed: history.failed };
@@ -6647,24 +6672,171 @@ export class WorkflowEngine {
   }
   // design-stage3 D-2: the user's exits from a stopped delivery, called from control; bodies belong to the cross delivery branch (CD).
   /** '다시 보내기(중복될 수 있음)': ends the protected record and sends the instruction again under a new delivery ID. */
-  private async resendAnyway(_w: Workflow): Promise<void> {
-    throw new Error("준비 중");
+  // Only for a protected implementation instruction whose result wait stopped at its limit. Every refusal comes before
+  // any change. The history is read once more: a settled turn is taken as the result and nothing is sent; a running
+  // turn, a turn the history shows received, or a proven duplicate refuses. Otherwise the old protection is closed
+  // first (a crash in between leaves the old instruction unprotected, which the next look protects and stops again)
+  // and the same instruction is queued under a new delivery ID, led by RESEND_PREFIX, as a new protected delivery.
+  // A child creation instruction (contract 11) is never sent again.
+  private async resendAnyway(w: Workflow): Promise<void> {
+    const pending = w.pending;
+    if (w.status === "active") throw new Error("구현 결과를 자동으로 확인하고 있습니다. 확인 대기가 멈춘 뒤 다시 보낼 수 있습니다.");
+    if (!pending || pending.role !== "execute" || pending.stage === "queued" || !w.execute || this.pendingResultDelivery(w) !== pending)
+      throw new Error("다시 보낼 구현 지시가 없습니다. 이 동작은 결과 확인 대기로 멈춘 구현 지시에만 씁니다.");
+    if (w.delegatedExecution?.assignments.length || directsChildren(w))
+      throw new Error("자식 생성 지시는 다시 보내지 않습니다. 같은 갈래가 두 번 실행될 수 있습니다. 기존 실행을 확인하거나 작업을 그만두세요.");
+    if (!resultWaitStopped(w.recoveryCheck))
+      throw new Error("구현 결과 확인 대기가 멈춘 뒤에만 다시 보낼 수 있습니다. 재개하면 한 번 더 확인합니다.");
+    const duplicate = () => new Error("중복 실행이 확인되어 다시 보내지 않습니다. 다시 보내면 세 번째 실행이 됩니다. '받은 것으로 보고 계속'으로 결과 하나를 고르세요.");
+    if (this.recovery.pendingDuplicate(w) || this.recovery.hasDuplicate(w, this.recovery.eventKey(pending.sourcePendingId ?? pending.id, pending.id)))
+      throw duplicate();
+    const delivery = this.resultDeliveries.get(w.id) ?? await this.protectPendingResult(w);
+    const arrived = "구현 대화에 그 지시가 도착해 응답이 있었습니다. 다시 보내지 않습니다. 재개하거나 '받은 것으로 보고 계속'을 고르세요.";
+    if (!delivery || delivery.ended || delivery.deliveryId !== pending.id || delivery.agentId !== w.execute.id ||
+        delivery.phase !== "awaiting" || delivery.turnKey || delivery.continuation || delivery.coordinationBoundary ||
+        w.inbox?.agentId === w.execute.id) throw new Error(arrived);
+    const snapshot = await this.port.inspect(w.execute.id);
+    if (!snapshot || snapshot.archived) throw new Error("다음 담당 대화를 사용할 수 없습니다.");
+    if (!this.receptive(snapshot)) throw new Error("구현 담당이 그 지시를 실행 중이거나 권한 응답을 기다리고 있습니다. 응답이 끝난 뒤 다시 확인하세요.");
+    const read: DeliveryRead = await this.port.readDeliveryTurn!({ agentId: w.execute.id, deliveryId: pending.id, deliveryHash: pending.deliveryHash })
+      .catch(() => ({ kind: "waiting", reason: "read-failed" } as const));
+    if (read.kind === "settled") {
+      // It did arrive and its turn ended: the result goes on through the ordinary read; nothing is sent.
+      await this.readPendingResult(w, delivery);
+      await this.save();
+      // The read can still wait (an earlier turn's event, for one); the stop then stays as it was.
+      if ((w.status as Workflow["status"]) !== "active") throw new Error(arrived);
+      await this.advance(w);
+      return;
+    }
+    if (read.reason === "running") throw new Error("구현 담당이 그 지시를 실행 중입니다.");
+    if (verifiedDuplicateTurns(read)) throw duplicate();
+    if (read.reason === "turn-ambiguous" || read.reason === "completion-unproven") throw new Error(arrived);
+    if (read.reason !== "receipt-missing") {
+      // The full read could not finish; a receipt the latest page shows still refuses.
+      const history = await this.port.history(w.execute.id, pending.id).catch(() => null);
+      if (history && this.deliveryReceipt(pending, history)) throw new Error(arrived);
+    }
+    const dropped = delivery.coordination.items.filter(item => item.stage !== "applied" && item.stage !== "cancelled").length;
+    delete delivery.continuedQuestions;
+    delete delivery.coordinationRepairRequested;
+    delivery.ended = true;
+    await this.save();
+    if (this.resultDeliveries.get(w.id) === delivery) this.resultDeliveries.delete(w.id);
+    const resent: Pending = { ...pending, id: randomUUID(), stage: "queued", retry: true,
+      sourcePendingId: pending.sourcePendingId ?? pending.id, prompt: `${RESEND_PREFIX(pending.id)}\n${pending.prompt}` };
+    delete resent.deliveryHash;
+    w.pending = resent;
+    w.recoveryCheck = null;
+    w.status = "active";
+    w.asker = null;
+    this.touch(w, "구현 지시를 새 전달 ID로 다시 보냅니다(중복될 수 있음)." +
+      (dropped ? ` 이전 지시에 걸려 있던 조정 항목 ${dropped}개는 새 지시에 옮기지 않았습니다.` : ""));
+    await this.save();
+    await this.advance(w);
   }
-  /** '받은 것으로 보고 계속': the executor's last turn becomes the result of the stopped instruction. */
-  private async acceptResult(_w: Workflow): Promise<void> {
-    throw new Error("준비 중");
+  /**
+   * '받은 것으로 보고 계속': the executor's last turn becomes the result of the stopped instruction. Nothing is sent, so a
+   * proven duplicate does not refuse it. Only a finished, unfailed turn the flow has not handled is taken, and only from
+   * a quiet executor; the protection is closed before the result is stored, as releaseResultDelivery closes it.
+   */
+  private async acceptResult(w: Workflow): Promise<void> {
+    const pending = w.pending;
+    const delivery = this.resultDeliveries.get(w.id);
+    // ≤11 keeps the unstructured question's wait active; its exit is offered there too.
+    if (w.status === "active" && !delivery?.coordinationRepairRequested)
+      throw new Error("구현 결과를 자동으로 확인하고 있습니다. 확인 대기가 멈춘 뒤 고를 수 있습니다.");
+    if (!pending || pending.role !== "execute" || pending.stage === "queued" || !w.execute)
+      throw new Error("결과로 받을 구현 지시가 없습니다.");
+    if (w.inbox) throw new Error("처리할 응답이 이미 있습니다. 재개로 이어가세요.");
+    if (delivery && (delivery.ended || delivery.phase !== "awaiting" || delivery.agentId !== w.execute.id || delivery.deliveryId !== pending.id))
+      throw new Error("이 지시의 구현 결과는 이미 받았습니다.");
+    const snapshot = await this.port.inspect(w.execute.id);
+    if (!snapshot || snapshot.archived) throw new Error("구현 대화를 사용할 수 없습니다.");
+    if (!this.quiet(snapshot)) throw new Error("구현 담당이 아직 응답 중이거나 권한 응답을 기다리고 있습니다. 응답이 끝난 뒤 다시 고르세요.");
+    const history = await this.port.history(w.execute.id, pending.id);
+    if (!history.key || history.maintenance || history.failed !== null)
+      throw new Error("구현 대화의 마지막 응답을 결과로 받을 수 없습니다. 응답이 없거나 실패한 턴입니다.");
+    if (w.processed.includes(history.key)) throw new Error("구현 대화의 마지막 응답은 이미 처리했습니다. 결과로 받을 새 응답이 없습니다.");
+    if (delivery) {
+      delete delivery.continuedQuestions;
+      delete delivery.coordinationRepairRequested;
+      delivery.ended = true;
+      await this.save();
+      if (this.resultDeliveries.get(w.id) === delivery) this.resultDeliveries.delete(w.id);
+    }
+    w.inbox = { agentId: w.execute.id, key: history.key, text: history.text, failed: null, turnId: history.turnId,
+      compacted: history.compacted ?? false, canceled: false, answers: true, resumed: false, reconciled: true,
+      evidence: history.evidence, reviewerViolation: "" };
+    pending.stage = "sent";
+    w.recoveryCheck = null;
+    w.status = "active";
+    w.asker = null;
+    this.touch(w, "사용자 확인으로 구현 대화의 마지막 응답을 결과로 받았습니다.");
+    await this.save();
+    await this.advance(w);
   }
-  /** '구현 담당에게 답 보내기': the user's answer to the executor's unstructured question, as a continuation. */
-  private async answerExecutor(_w: Workflow, _message: string): Promise<void> {
-    throw new Error("준비 중");
+  /**
+   * '구현 담당에게 답 보내기': the user's answer to the executor's unstructured question goes as a continuation of the
+   * same protected delivery (its own ID, read for the result as any continuation is). Once per question: the request
+   * flag is cleared with it, so a second click is refused.
+   */
+  private async answerExecutor(w: Workflow, message: string): Promise<void> {
+    const answer = message.trim();
+    if (!answer) throw new Error("구현 담당에게 보낼 답을 입력하세요.");
+    const delivery = this.resultDeliveries.get(w.id);
+    if (!delivery?.coordinationRepairRequested || delivery.ended || delivery.phase === "forwarding" ||
+        w.pending?.id !== delivery.deliveryId || w.execute?.id !== delivery.agentId)
+      throw new Error("구현 담당이 기다리는 질문이 없습니다.");
+    const key = `user:${createHash("sha256").update(`${this.now()}\n${answer}`).digest("hex").slice(0, 16)}`;
+    this.queueCoordinationContinuation(delivery, key,
+      `사용자 답변:\n${answer}\n이 답을 반영해 현재 지시를 계속하고, 끝나면 구현 결과를 제출하세요.`);
+    delete delivery.coordinationRepairRequested;
+    w.status = "active";
+    w.asker = null;
+    this.touch(w, "사용자 답을 구현 담당에게 보냅니다.");
+    await this.save();
+    await this.publishCoordination(w, delivery, "event");
+    await this.advance(w);
   }
-  /** '보존한 계획 응답으로 계속': the planner response kept by planIssue is taken as the answer. */
-  private async acceptPlanResponse(_w: Workflow): Promise<void> {
-    throw new Error("준비 중");
+  /**
+   * '보존한 계획 응답으로 계속': the planner response kept by planIssue answers the delivery it was kept for. Only while that
+   * delivery is still the outstanding one (or none is) and nothing else waits to be handled; otherwise a resume or
+   * '계획 다시 요청' decides.
+   */
+  private async acceptPlanResponse(w: Workflow): Promise<void> {
+    const issue = w.planIssue;
+    if (!issue) throw new Error("보존한 계획 응답이 없습니다.");
+    if (issue.response.agentId !== w.plan?.id || w.processed.includes(issue.response.key))
+      throw new Error("보존한 응답은 현재 계획 담당의 처리하지 않은 응답이 아닙니다. 계획 다시 요청을 고르세요.");
+    if (w.inbox || (w.pending && w.pending.id !== issue.pendingId))
+      throw new Error("보존한 응답 뒤에 처리할 다른 요청이 있습니다. 재개하거나 계획 다시 요청을 고르세요.");
+    w.inbox = { ...issue.response, answers: true };
+    w.planIssue = null;
+    if (w.pending?.id === issue.pendingId) w.pending.stage = "sent";
+    w.status = "active";
+    w.asker = null;
+    this.touch(w, "사용자 확인으로 보존한 계획 응답을 받았습니다.");
+    await this.save();
+    await this.advance(w);
   }
-  /** '계획 다시 요청': the kept planner response is dropped and the plan is asked for again in one step. */
-  private async replan(_w: Workflow): Promise<void> {
-    throw new Error("준비 중");
+  /**
+   * '계획 다시 요청': the kept planner response is dropped for good and, as releasePlanIssue would, the plan is asked for
+   * again in one step: the request it was kept for is replaced even while it is still being confirmed (`sending`);
+   * an arrived reply or another outstanding request stands as it is.
+   */
+  private async replan(w: Workflow): Promise<void> {
+    const issue = w.planIssue;
+    if (!issue) throw new Error("보존한 계획 응답이 없습니다.");
+    this.seen(w, issue.response.key);
+    w.planIssue = null;
+    const kept = !!w.inbox || (!!w.pending && w.pending.id !== issue.pendingId);
+    if (!kept) this.queue(w, "plan", REPLAN, w.phase);
+    w.status = "active";
+    w.asker = null;
+    this.touch(w, kept ? PLAN_ISSUE_DROPPED : "보존한 계획 응답을 버리고 계획 담당에게 계획을 다시 요청합니다.");
+    await this.save();
+    await this.advance(w);
   }
   private deliveryReceipt(pending: Pick<Pending, "id" | "deliveryHash">, history: History) {
     if (history.messageIds.includes(pending.id)) return pending.id;
@@ -7015,7 +7187,7 @@ export class WorkflowEngine {
       if (!inbox.failureTurnId || history.turnId !== inbox.failureTurnId ||
           (pending && (pending.role !== role || pending.stage === "queued" ||
             history.messageTurns?.[pending.id] !== inbox.failureTurnId))) {
-        this.deferObservation(w, "실패 이벤트와 전달된 턴의 연결을 확인하지 못했습니다. 대화의 오류·전달 내역을 확인하세요.");
+        this.deferUnlinkedFailure(w, UNLINKED_FAILURE.event);
         return;
       }
       // A delayed failure notification cannot replay a response already consumed.

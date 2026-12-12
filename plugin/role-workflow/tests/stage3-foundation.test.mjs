@@ -254,7 +254,9 @@ test("S3-04 the RPC inputs take the new actions and the empty entry points answe
     assert.equal(await readFile(f.file, "utf8"), bytes, label);
   };
   for (const action of ["resend_anyway", "accept_result", "answer_executor", "accept_plan_response", "replan"]) {
-    await assert.rejects(f.engine.control(f.id, action, action === "answer_executor" ? "A로" : ""), /준비 중/, action);
+    // The cross delivery branch implemented these: with nothing to act on they refuse, still without any change.
+    await assert.rejects(f.engine.control(f.id, action, action === "answer_executor" ? "A로" : ""),
+      /다시 보낼 구현 지시가 없습니다|결과로 받을 구현 지시가 없습니다|기다리는 질문이 없습니다|보존한 계획 응답이 없습니다/, action);
     await unchanged(action);
   }
   for (const action of ["skip", "renew"]) {

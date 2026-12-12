@@ -9,3 +9,9 @@ export const DELIVERY_UNCONFIRMED_REFUSAL = "마지막 지시의 전달을 확�
 export const FAILURE_LINK_DEFERRALS = 5;
 /** How often a stopped task's member conversations are inspected again for an archive (D-5 D6). */
 export const STOPPED_MEMBER_RECHECK_MS = 600_000;
+/** The waits counted against FAILURE_LINK_DEFERRALS (D-3 D4); their texts are the deferral reasons shown before. */
+export const UNLINKED_FAILURE = {
+  turn: "실패 이력이 전달한 지시와 같은 턴인지 확인하지 못했습니다. 대화 내역을 확인하세요.",
+  cause: "실패 원인을 확인하지 못해 자동 실행하지 않습니다. 대화의 오류·전달 내역을 확인하고 원인 해결 후 재개하세요. 이력 확인은 계속합니다.",
+  event: "실패 이벤트와 전달된 턴의 연결을 확인하지 못했습니다. 대화의 오류·전달 내역을 확인하세요.",
+} as const;
