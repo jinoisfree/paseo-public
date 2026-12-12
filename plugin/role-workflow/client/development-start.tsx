@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc, type PluginHostProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
-import { currentDelegationSupport, models, selectMode, startDevelopment, type ExecutorModel, type workflowViewSchema } from "../shared/contracts";
+import { currentDelegationSupport, models, selectMode, selectPlanReview, startDevelopment, type ExecutorModel, type workflowViewSchema } from "../shared/contracts";
 import type { StartSelection } from "../shared/development-start";
 import { generalAgentLabel } from "../shared/general-agent";
 import { pickerThinking } from "../shared/executor-picker";
@@ -28,8 +28,26 @@ const providerNames: Record<Provider, string> = { claude: "Claude Code", codex: 
 const emptyReview: ReviewChoice = { enabled: null, provider: null, model: "", thinking: null };
 const placementNames = { worktree: "별도 폴더에서 바로 시작", wait: "앞 작업이 끝나면 시작" };
 
-function Started({ selection, theme }: { selection: StartSelection; theme: Theme }) {
+/** The saved contract 11 choice; at the plan review limit it offers one more review (design-stage3 E-2). */
+function Started({ selection, workflow, theme, onChanged }: { selection: StartSelection; workflow: Workflow; theme: Theme; onChanged: () => void }) {
+  const choose = useRpc(selectPlanReview);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const sending = useRef(false);
   const muted = { color: theme.colors.foregroundMuted };
+  const hold = workflow.heldApproval;
+  const limit = workflow.planReview?.stage === "limit" && !!hold && workflow.status !== "completed" && !workflow.retired;
+  const extra = async () => {
+    if (sending.current || !hold) return;
+    sending.current = true;
+    setBusy(true);
+    try {
+      const result = await choose({ id: workflow.id, holdId: hold.id, enabled: true, extra: true });
+      setMessage(result.detail);
+      onChanged();
+    } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
+    finally { sending.current = false; setBusy(false); }
+  };
   return <View style={{ gap: 5 }} testID="development-start-saved">
     <Text style={{ color: theme.colors.foreground }}>{modeNames[selection.mode]} · 시작 설정</Text>
     <Text selectable style={muted}>{selection.scope}</Text>
@@ -40,15 +58,26 @@ function Started({ selection, theme }: { selection: StartSelection; theme: Theme
       <Text style={muted}>계획 검증 · {selection.reviewChoice ? generalAgentLabel(selection.reviewChoice) : "검증 안 함"}</Text>
       <Text style={muted}>다른 작업과 겹칠 때 · {placementNames[selection.placement]}</Text>
     </>}
+    {limit && <View style={{ gap: 6 }}>
+      <Text style={{ color: theme.colors.statusWarning ?? theme.colors.foreground }}>계획 검증 횟수를 모두 썼습니다. 검증을 한 번 더 받을 수 있습니다.</Text>
+      <View style={{ flexDirection: "row" }}>
+        <Pressable accessibilityRole="button" disabled={busy} onPress={() => void extra()} testID="start11-review-extra"
+          style={{ paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, borderWidth: 1, borderColor: theme.colors.border }}>
+          <Text style={busy ? muted : { color: theme.colors.foreground }}>검증 1회 더</Text>
+        </Pressable>
+      </View>
+      {busy && <Text style={muted}>요청을 처리하는 중…</Text>}
+    </View>}
+    {!!message && <Text style={muted}>{message}</Text>}
   </View>;
 }
 
 type Props = { workflow: Workflow; theme: Theme; onChanged: () => void };
 
 export function DevelopmentStart(props: Props) {
-  const { workflow, theme } = props;
+  const { workflow } = props;
   if (workflow.contract === 12) return <DevelopmentStart12 {...props} />;
-  if (workflow.startSelection) return <Started selection={workflow.startSelection} theme={theme} />;
+  if (workflow.startSelection) return <Started selection={workflow.startSelection} {...props} />;
   if (workflow.mode !== "undecided" || workflow.retired || workflow.status === "completed") return null;
   return <StartForm key={workflow.id} {...props} />;
 }
@@ -174,7 +203,7 @@ function StartForm({ workflow, theme, onChanged }: Props) {
     </>, done ? "선택됨" : "선택 필요");
   };
 
-  if (saved) return <Started selection={saved} theme={theme} />;
+  if (saved) return <Started selection={saved} workflow={workflow} theme={theme} onChanged={onChanged} />;
   const discussion = workflow.brainstorm || discussing;
   if (discussion && !transition) return <View style={styles.box}>
     <Text style={styles.text}>브레인스토밍 중</Text>

@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc, type PluginHostProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
 import { beginDevelopment, models, selectMode, selectPlanReview, type ExecutorModel, type workflowViewSchema } from "../shared/contracts";
 import { BUILD_NAMES, METHOD_NAMES, startChoiceLabel, type StartChoice } from "../shared/development-start";
 import { generalAgentLabel } from "../shared/general-agent";
-import { reviewProgress } from "../shared/plan-review";
+import { HALT_TEXT, reviewProgress } from "../shared/plan-review";
 import { pickerThinking } from "../shared/executor-picker";
 import { startFocus12, startMissing12, type StartFocus12Input, type StartPick } from "../shared/development-start-focus";
 import { PlanReviewPicker, usePickerOptions, type ReviewChoice } from "./executor-picker";
@@ -40,27 +40,47 @@ function Heading({ n, title }: { n: number; title: string }) {
   return <Text><Text style={{ fontSize: 20, fontWeight: "700" }}>{`${n}. `}</Text><Text style={{ fontWeight: "700" }}>{title}</Text></Text>;
 }
 
-/** The saved contract 12 choice; at the plan review limit it offers one more review or going on without it (U7). */
+type ReviewDecision = "extra" | "unverified" | "renew" | "skip";
+/** Plan review stages after which there is no review left to skip (design-stage3 B-7). */
+const UNSKIPPABLE = ["done", "off", "unverified_approved"];
+
+/**
+ * The saved contract 12 choice. With plan review on it shows the progress, its error or stop reason, the user's exits at the
+ * limit or a stop (one more review, a new reviewer conversation, going on without it) and '검증 건너뛰기' until the plan is
+ * handed to the implementation (design-stage3 E-1).
+ */
 function Started12({ choice, workflow, theme, onChanged }: { choice: SavedChoice; workflow: Workflow; theme: Theme; onChanged: () => void }) {
   const choose = useRpc(selectPlanReview);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [confirmSkip, setConfirmSkip] = useState(false);
   const sending = useRef(false);
-  const limit = workflow.planReview?.stage === "limit" && workflow.status !== "completed" && !workflow.retired;
+  const open = workflow.status !== "completed" && !workflow.retired;
+  const review = choice.method !== "solo" && !!choice.review ? workflow.planReview : undefined;
+  const limit = workflow.planReview?.stage === "limit" && open;
+  const halt = limit ? workflow.planReview?.halt : undefined;
+  const skippable = !!review && open && !UNSKIPPABLE.includes(review.stage ?? "waiting_choice");
   const hold = workflow.heldApproval;
   const { styles, option } = usePickerOptions(theme, busy, limit && hold ? "review-limit" : null);
   const muted = styles.muted;
-  const decide = async (unverified: boolean) => {
-    if (sending.current || !hold) return;
+  const decide = async (kind: ReviewDecision) => {
+    if (sending.current || (kind !== "skip" && !hold)) return;
     sending.current = true;
     setBusy(true);
     try {
-      const result = await choose({ id: workflow.id, holdId: hold.id, enabled: true, ...(unverified ? { unverified: true } : { extra: true }) });
+      const flag: Partial<Record<ReviewDecision, true>> = { [kind]: true };
+      const result = await choose({ id: workflow.id, ...(hold ? { holdId: hold.id } : {}), enabled: true, ...flag });
       setMessage(result.detail);
       onChanged();
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }
-    finally { sending.current = false; setBusy(false); }
+    finally { sending.current = false; setBusy(false); setConfirmSkip(false); }
   };
+  /** A plain button with its own testID, disabled while a choice is being sent. */
+  const button = (text: string, testID: string, press: () => void) => (
+    <Pressable accessibilityRole="button" disabled={busy} onPress={press} testID={testID} style={styles.choice}>
+      <Text style={busy ? muted : styles.text}>{text}</Text>
+    </Pressable>
+  );
   const label = startChoiceLabel(choice);
   return <View style={{ gap: 5 }} testID="development-start-saved">
     <Text style={{ color: theme.colors.foreground }}>{label} · 시작 설정</Text>
@@ -70,16 +90,33 @@ function Started12({ choice, workflow, theme, onChanged }: { choice: SavedChoice
     {choice.method === "cross" && <Text style={muted}>다른 작업과 겹칠 때 · {placementNames[choice.placement]}</Text>}
     {choice.method !== "solo" && choice.review && workflow.planReview && <Text selectable style={muted} testID="start12-review-progress">
       {reviewProgress(workflow.planReview, { selection: workflow.reviewSelection, hasPlan: !!hold })}</Text>}
-    {choice.method !== "solo" && choice.review && !!workflow.planReview?.error &&
+    {skippable && (confirmSkip
+      ? <View style={{ gap: 6 }}>
+        <Text style={styles.todo}>검증 없이 진행합니다. 푸시 승인 화면에 '검증 기록 없음'이 표시됩니다.</Text>
+        <View style={styles.row}>
+          {button("건너뛰기 확인", "start12-review-skip-confirm", () => void decide("skip"))}
+          {button("취소", "start12-review-skip-cancel", () => setConfirmSkip(false))}
+        </View>
+      </View>
+      : <View style={styles.row}>{button("검증 건너뛰기", "start12-review-skip", () => { setMessage(""); setConfirmSkip(true); })}</View>)}
+    {!!workflow.reviewGaps?.length &&
+      <Text selectable style={styles.todo} testID="start12-review-gaps">{`검증 기록 없음: ${workflow.reviewGaps.join(" / ")}`}</Text>}
+    {/* A stop shows its error as the stop reason below, so it is not repeated here. */}
+    {choice.method !== "solo" && choice.review && !!workflow.planReview?.error && !halt &&
       <Text selectable style={{ color: theme.colors.statusDanger ?? theme.colors.foreground }} testID="start12-review-error">{workflow.planReview.error}</Text>}
     {limit && <View style={{ gap: 6 }} testID="start12-review-limit">
-      <Text style={styles.todo}>계획 검증 횟수를 모두 썼습니다. 검증을 한 번 더 받거나 검증 없이 계속할 수 있습니다.</Text>
+      {halt
+        ? <Text selectable style={styles.todo} testID="start12-review-halt">
+          {`계획 검증을 확정하지 못했습니다: ${workflow.planReview?.error || (HALT_TEXT as Partial<Record<string, string>>)[halt] || "검증 결과를 확정할 수 없습니다."}`}</Text>
+        : <Text style={styles.todo}>계획 검증 횟수를 모두 썼습니다. 검증을 한 번 더 받거나, 새 검증 대화로 다시 받거나, 검증 없이 계속할 수 있습니다.</Text>}
       {!hold && <Text style={muted}>보관된 계획을 확인하는 중…</Text>}
       <View style={styles.row}>
-        {option("검증 1회 더", false, () => void decide(false), "extra", !hold, "review-limit")}
-        {option("검증 없이 계속", false, () => void decide(true), "unverified", !hold, "review-limit")}
+        {option("검증 1회 더", false, () => void decide("extra"), "extra", !hold, "review-limit")}
+        {option("새 검증 대화로 다시", false, () => void decide("renew"), "renew", !hold, "review-limit")}
+        {option("검증 없이 계속", false, () => void decide("unverified"), "unverified", !hold, "review-limit")}
       </View>
     </View>}
+    {busy && <Text style={muted} testID="start12-review-busy">요청을 처리하는 중…</Text>}
     {!!message && <Text style={muted}>{message}</Text>}
   </View>;
 }

@@ -29,6 +29,8 @@ const catalogs={
 window.calls=[];
 window.hold=q.has('hold');
 window.beginResult={ok:q.get('begin')!=='fail',detail:q.get('begin')==='fail'?'준비 중':'시작'};
+window.reviewHold=q.has('reviewHold');
+window.reviewResult={ok:q.get('review')!=='fail',detail:q.get('review')==='fail'?'준비 중':'요청함'};
 let catalogFailures=Number(q.get('catalogFail')??0);
 const handlers={
   'workflow.models':async({provider})=>{window.calls.push({rpc:'workflow.models',input:{provider}});
@@ -38,7 +40,8 @@ const handlers={
   'workflow.begin-development':input=>{window.calls.push({rpc:'workflow.begin-development',input});
     return window.hold?new Promise(resolve=>{window.release=()=>resolve(window.beginResult);}):Promise.resolve(window.beginResult);},
   'workflow.select-mode':async input=>{window.calls.push({rpc:'workflow.select-mode',input});return {ok:true,detail:'브레인스토밍'};},
-  'workflow.select-plan-review':async input=>{window.calls.push({rpc:'workflow.select-plan-review',input});return {ok:true,detail:'요청함'};},
+  'workflow.select-plan-review':async input=>{window.calls.push({rpc:'workflow.select-plan-review',input});
+    return window.reviewHold?new Promise(resolve=>{window.releaseReview=()=>resolve(window.reviewResult);}):window.reviewResult;},
   'workflow.start-development':async input=>{window.calls.push({rpc:'workflow.start-development',input});return {ok:true,detail:'시작'};},
 };
 window.rpc=new Proxy(handlers,{get:(target,name)=>target[name]??(async input=>{window.calls.push({rpc:name,input});throw new Error('unexpected '+String(name));})});
@@ -55,6 +58,17 @@ if(q.get('scenario')==='reviewing')Object.assign(window.w,{mode:'federated',stat
   reviewSelection:{enabled:true,stage:'ready'},planReview:{stage:'reviewing',round:1,maxRounds:20,path:'docs/plan-review.md',error:'검증 대화를 만들지 못했습니다.'},
   heldApproval:{id:4,decisionHash:'h',summary:'요약',handoff:'인계'}});
 if(q.get('scenario')==='unreviewed')Object.assign(window.w,{mode:'federated',status:'active',startChoice:{...started,review:null},
+  planReview:{stage:'off',round:0,maxRounds:20,error:''}});
+// design-stage3 E-1: the first plan is still being written, a stop before the limit, a plan already handed on, a solo task.
+if(q.get('scenario')==='first-plan')Object.assign(window.w,{mode:'federated',status:'active',startChoice:{...started,method:'cross',build:'single'},
+  reviewSelection:{enabled:true,stage:'ready'},planReview:{stage:'waiting_choice',round:0,maxRounds:20,error:''},heldApproval:null});
+if(q.get('scenario')==='halt')Object.assign(window.w,{mode:'federated',status:'needs_input',startChoice:started,
+  planReview:{stage:'limit',round:1,maxRounds:20,halt:q.get('halt')??'violation',error:q.get('error')??'검증 턴에서 파일 변경 또는 푸시가 관측됐습니다.'},
+  heldApproval:{id:5,decisionHash:'h',summary:'요약',handoff:'인계'}});
+if(q.get('scenario')==='handed')Object.assign(window.w,{mode:'federated',status:'active',startChoice:started,
+  planReview:{stage:q.get('stage')??'done',round:2,maxRounds:20,outcome:'unverified_approved',error:''},heldApproval:null,
+  reviewGaps:q.has('gaps')?['첫 계획 검증 없음: 사용자가 검증 건너뛰기를 골랐습니다.','후속 계획 세대 2 검증 없이 전달: 사용자 선택']:undefined});
+if(q.get('scenario')==='solo')Object.assign(window.w,{mode:'federated',status:'active',startChoice:{...started,method:'solo',model:null,review:null},
   planReview:{stage:'off',round:0,maxRounds:20,error:''}});
 const theme={colors:{surface0:'#111',surface1:'#181818',surface2:'#222',border:'#555',foreground:'#eee',foregroundMuted:'#aaa',accent:'#3366ff',accentForeground:'#ffffff',statusSuccess:'#22aa55',statusWarning:'#e0a020',statusDanger:'#d33'}};
 function App(){const[w]=useState(window.w);return <DevelopmentStart workflow={w} theme={theme} onChanged={()=>{}}/>;}
@@ -420,4 +434,172 @@ test('U1-k a contract 11 task keeps the earlier start screen', { timeout: 120000
   assert.equal(await button(page, '병렬개발').count(), 0);
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+// design-stage3 E-1 (U1): the user's exits from plan review on the saved summary.
+const SKIP_WARNING = "검증 없이 진행합니다. 푸시 승인 화면에 '검증 기록 없음'이 표시됩니다.";
+const reviewCalls = page => page.evaluate(() => window.calls.filter(call => call.rpc === 'workflow.select-plan-review').map(call => call.input));
+const REVIEW_AREA = ['start12-review-progress', 'start12-review-error', 'start12-review-skip', 'start12-review-skip-confirm',
+  'start12-review-skip-cancel', 'start12-review-gaps', 'start12-review-limit', 'start12-review-halt'];
+// The review area's testIDs in screen order.
+const shownIds = page => page.evaluate(ids => [...document.querySelectorAll('[data-testid]')].map(el => el.dataset.testid).filter(id => ids.includes(id)), REVIEW_AREA);
+
+test('U1-l while the plan is reviewed the summary offers "검증 건너뛰기", which calls the RPC only after its confirmation', { timeout: 120000 }, async () => {
+  const { page, errors } = await open('planner=claude&scenario=reviewing');
+  const saved = page.getByTestId('development-start-saved');
+  await saved.waitFor();
+  assert.match(await saved.getByTestId('start12-review-progress').innerText(), /^검증 1\/20회 · 검증 중/);
+  const skip = page.getByTestId('start12-review-skip');
+  assert.equal(await skip.innerText(), '검증 건너뛰기');
+  // The skip sits right under the progress line.
+  assert.deepEqual(await shownIds(page), ['start12-review-progress', 'start12-review-skip', 'start12-review-error']);
+  assert.equal(await page.getByTestId('start12-review-limit').count(), 0);
+  await skip.click();
+  await saved.getByText(SKIP_WARNING, { exact: true }).waitFor();
+  assert.equal(await page.getByTestId('start12-review-skip').count(), 0);
+  assert.equal(await page.getByTestId('start12-review-skip-confirm').innerText(), '건너뛰기 확인');
+  assert.equal(await page.getByTestId('start12-review-skip-cancel').innerText(), '취소');
+  assert.deepEqual(await reviewCalls(page), [], 'the first press only asks');
+  await page.getByTestId('start12-review-skip-cancel').click();
+  await skip.waitFor();
+  assert.equal(await saved.getByText(SKIP_WARNING, { exact: true }).count(), 0);
+  assert.deepEqual(await reviewCalls(page), [], 'cancel sends nothing');
+  await skip.click();
+  await page.getByTestId('start12-review-skip-confirm').click();
+  await saved.getByText('요청함', { exact: true }).waitFor();
+  assert.deepEqual(await reviewCalls(page), [{ id: 'fresh', holdId: 4, enabled: true, skip: true }]);
+  // The confirmation closes after the answer.
+  await skip.waitFor();
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('U1-m before the first plan is held the skip is sent without a holdId', { timeout: 120000 }, async () => {
+  const { page, errors } = await open('planner=claude&scenario=first-plan');
+  await page.getByTestId('development-start-saved').waitFor();
+  assert.match(await page.getByTestId('start12-review-progress').innerText(), /첫 계획 기다리는 중/);
+  await page.getByTestId('start12-review-skip').click();
+  await page.getByTestId('start12-review-skip-confirm').click();
+  await page.getByTestId('development-start-saved').getByText('요청함', { exact: true }).waitFor();
+  assert.deepEqual(await reviewCalls(page), [{ id: 'fresh', enabled: true, skip: true }]);
+  assert.equal(await page.getByTestId('start12-review-limit').count(), 0);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('U1-n a stop shows its reason and the three exits, each sending its own input', { timeout: 120000 }, async () => {
+  const { HALT_TEXT } = await import('../shared/plan-review.ts');
+  for (const [label, query, reason] of [
+    ['violation', 'halt=violation', HALT_TEXT.violation],
+    ['format with its problem', `halt=format&error=${encodeURIComponent('판정 블록을 읽지 못했습니다.')}`, '판정 블록을 읽지 못했습니다.'],
+    ['note without an error falls back to its sentence', 'halt=note&error=', HALT_TEXT.note],
+  ]) {
+    const { page, errors } = await open(`planner=claude&scenario=halt&${query}`);
+    const limit = page.getByTestId('start12-review-limit');
+    await limit.waitFor();
+    assert.equal(await page.getByTestId('start12-review-halt').innerText(), `계획 검증을 확정하지 못했습니다: ${reason}`, label);
+    assert.equal(await limit.getByText('계획 검증 횟수를 모두 썼습니다.', { exact: false }).count(), 0, label);
+    // The stop reason is not repeated as a separate error line.
+    assert.equal(await page.getByTestId('start12-review-error').count(), 0, label);
+    for (const name of ['검증 1회 더', '새 검증 대화로 다시', '검증 없이 계속']) assert.equal(await button(limit, name).isDisabled(), false, `${label}: ${name}`);
+    assert.equal(await page.getByTestId('start12-review-skip').count(), 1, `${label}: the skip stays`);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  const { page, errors } = await open('planner=claude&scenario=halt');
+  const limit = page.getByTestId('start12-review-limit');
+  await limit.waitFor();
+  for (const [n, name] of ['검증 1회 더', '새 검증 대화로 다시', '검증 없이 계속'].entries()) {
+    await button(limit, name).click();
+    await until(() => reviewCalls(page).then(rows => rows.length), n + 1, name);
+  }
+  assert.deepEqual(await reviewCalls(page), [
+    { id: 'fresh', holdId: 5, enabled: true, extra: true },
+    { id: 'fresh', holdId: 5, enabled: true, renew: true },
+    { id: 'fresh', holdId: 5, enabled: true, unverified: true },
+  ]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('U1-o the round limit keeps its two buttons and adds "새 검증 대화로 다시"', { timeout: 120000 }, async () => {
+  const { page, errors } = await open('planner=claude&scenario=limit');
+  const limit = page.getByTestId('start12-review-limit');
+  await limit.waitFor();
+  await limit.getByText('계획 검증 횟수를 모두 썼습니다. 검증을 한 번 더 받거나, 새 검증 대화로 다시 받거나, 검증 없이 계속할 수 있습니다.', { exact: true }).waitFor();
+  assert.equal(await page.getByTestId('start12-review-halt').count(), 0);
+  const names = await limit.getByRole('button').allInnerTexts();
+  assert.deepEqual(names, ['검증 1회 더', '새 검증 대화로 다시', '검증 없이 계속']);
+  await button(limit, '새 검증 대화로 다시').click();
+  await page.getByTestId('development-start-saved').getByText('요청함', { exact: true }).waitFor();
+  assert.deepEqual(await reviewCalls(page), [{ id: 'fresh', holdId: 3, enabled: true, renew: true }]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('U1-p unverified records are listed; once the plan is handed on there is nothing to skip', { timeout: 120000 }, async () => {
+  for (const stage of ['done', 'unverified_approved', 'off']) {
+    const { page, errors } = await open(`planner=claude&scenario=handed&stage=${stage}&gaps=1`);
+    await page.getByTestId('development-start-saved').waitFor();
+    assert.equal(await page.getByTestId('start12-review-gaps').innerText(),
+      '검증 기록 없음: 첫 계획 검증 없음: 사용자가 검증 건너뛰기를 골랐습니다. / 후속 계획 세대 2 검증 없이 전달: 사용자 선택', stage);
+    assert.equal(await page.getByTestId('start12-review-skip').count(), 0, stage);
+    assert.equal(await page.getByTestId('start12-review-limit').count(), 0, stage);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  const { page, errors } = await open('planner=claude&scenario=handed&stage=done');
+  await page.getByTestId('start12-review-progress').waitFor();
+  assert.equal(await page.getByTestId('start12-review-gaps').count(), 0, 'no records, no line');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('U1-q a task without plan review and a solo task have no review area', { timeout: 120000 }, async () => {
+  for (const [scenario, title] of [['unreviewed', '병렬개발 · 시작 설정'], ['solo', '단독개발 · 시작 설정']]) {
+    const { page, errors } = await open(`planner=claude&scenario=${scenario}`);
+    const saved = page.getByTestId('development-start-saved');
+    await saved.getByText(title, { exact: true }).waitFor();
+    assert.deepEqual(await shownIds(page), [], scenario);
+    assert.equal(await saved.getByRole('button').count(), 0, scenario);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+});
+
+test('U1-r a refused choice shows its text and can be pressed again; a double press sends once', { timeout: 120000 }, async () => {
+  const { page, errors } = await open('planner=claude&scenario=reviewing&review=fail&reviewHold=1');
+  const saved = page.getByTestId('development-start-saved');
+  await saved.waitFor();
+  await page.getByTestId('start12-review-skip').click();
+  await page.getByTestId('start12-review-skip-confirm').evaluate(el => { el.click(); el.click(); });
+  await page.getByTestId('start12-review-busy').waitFor();
+  assert.equal(await page.getByTestId('start12-review-busy').innerText(), '요청을 처리하는 중…');
+  assert.equal(await page.getByTestId('start12-review-skip-confirm').isDisabled(), true, 'disabled while sending');
+  assert.equal(await page.getByTestId('start12-review-skip-cancel').isDisabled(), true);
+  await page.evaluate(() => { window.releaseReview(); });
+  await saved.getByText('준비 중', { exact: true }).waitFor();
+  assert.equal((await reviewCalls(page)).length, 1, 'one call for a double press');
+  assert.equal(await page.getByTestId('start12-review-busy').count(), 0);
+  const skip = page.getByTestId('start12-review-skip');
+  assert.equal(await skip.isDisabled(), false, 'can press again');
+  await skip.click();
+  await page.getByTestId('start12-review-skip-confirm').click();
+  await page.evaluate(() => { window.releaseReview(); });
+  await until(() => reviewCalls(page).then(rows => rows.length), 2, 'second try');
+  assert.deepEqual(errors, []);
+  await page.close();
+  // The limit buttons recover the same way.
+  {
+    const { page, errors } = await open('planner=claude&scenario=limit&review=fail');
+    const limit = page.getByTestId('start12-review-limit');
+    await limit.waitFor();
+    await button(limit, '검증 1회 더').click();
+    await page.getByTestId('development-start-saved').getByText('준비 중', { exact: true }).waitFor();
+    assert.equal(await button(limit, '검증 1회 더').isDisabled(), false);
+    await button(limit, '검증 1회 더').click();
+    await until(() => reviewCalls(page).then(rows => rows.length), 2, 'limit retry');
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
 });
