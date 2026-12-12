@@ -513,8 +513,9 @@ const databaseSchema = z.object({
       ? { ...raw, ...raw.planReviewRuntime } : raw;
   }, workflowSchema)),
   archives: z.array(archiveEntrySchema).max(500).default([]),
-}).refine(db => (db.version === 2) === (Object.keys(db.childWriteDeliveries ?? {}).length > 0),
-  "자식 쓰기 보호 기록과 상태 형식이 다릅니다.");
+});
+// The version follows the child write entries (2 while any exists). A file where they disagree is
+// aligned by validateChildWriteOwners at load instead of refusing every task.
 export type Database = z.infer<typeof databaseSchema>;
 export interface Snapshot {
   id: string;
@@ -708,17 +709,45 @@ function isStartCheckpointGuard(w: Workflow) {
     w.plan.workspaceId === null && startCheckpointMarker.test(w.detail);
 }
 
-function validateChildWriteOwners(db: Database) {
-  for (const [id, delivery] of Object.entries(db.childWriteDeliveries ?? {})) {
+const CHILD_WRITE_UNVERIFIED = "자식 쓰기 보호 기록을 확인할 수 없습니다. '작업 그만두기'로 보호를 해제할 수 있습니다.";
+/**
+ * A child write entry that does not match its task stops only that task: it waits for the user and keeps the entry,
+ * so its folder stays blocked. An entry whose task is gone is dropped at load. Changes only what differs, so
+ * repeated loads and saves write nothing new.
+ */
+function validateChildWriteOwners(db: Database, load = false) {
+  const entries = db.childWriteDeliveries ?? {};
+  let dropped = false;
+  for (const [id, delivery] of Object.entries(entries)) {
     const job = db.workflows.find(w => w.id === id);
+    if (!job) {
+      // Only at load: a task removed during this run may still be restored by its caller.
+      if (load) {
+        delete entries[id];
+        dropped = true;
+        console.error(`role-workflow: dropped the child write entry of missing task ${id}`);
+      }
+      continue;
+    }
     // A damaged individual checkpoint retains its original root identity and repository scopes.
     // Its frozen row keeps blocking only those scopes until the selected checkpoint is restored.
-    if (job && isStartCheckpointGuard(job) && job.status === "needs_input" && !job.pending && !job.inbox) continue;
-    const assignments = job?.delegatedExecution?.assignments;
-    if (!job || !directsChildren(job) || !assignments?.length ||
-        !assignments.every(a => a.deliveryId === delivery)) {
-      throw new Error("자식 쓰기 보호 기록의 작업과 배정을 복구할 수 없습니다. 상태 원본을 보존합니다.");
-    }
+    if (isStartCheckpointGuard(job) && job.status === "needs_input" && !job.pending && !job.inbox) continue;
+    const assignments = job.delegatedExecution?.assignments;
+    if (directsChildren(job) && assignments?.length && assignments.every(a => a.deliveryId === delivery)) continue;
+    if (load) console.error(`role-workflow: child write entry of task ${id} does not match its assignments`);
+    // A retired record is written back exactly as it was read; its entry still blocks the folder.
+    if (retiredParallel(job) || (job.status === "needs_input" && job.detail.includes(CHILD_WRITE_UNVERIFIED))) continue;
+    job.status = "needs_input";
+    job.detail = job.detail.includes(CHILD_WRITE_UNVERIFIED) ? job.detail
+      : job.detail ? `${CHILD_WRITE_UNVERIFIED} ${job.detail}` : CHILD_WRITE_UNVERIFIED;
+    job.updatedAt = new Date().toISOString();
+  }
+  if (!load) return;
+  const held = Object.keys(entries).length > 0;
+  if (dropped && !held) delete db.childWriteDeliveries;
+  if ((db.version === 2) !== held) {
+    console.error(`role-workflow: aligned the state version with its child write entries`);
+    db.version = held ? 2 : 1;
   }
 }
 function migrate(db: Database): Database {
@@ -1032,7 +1061,7 @@ export class WorkflowEngine {
       .then(db => this.restoreResultDeliveries(db))
       .then(db => this.restoreFollowUps(db))
       .then(db => {
-        validateChildWriteOwners(db);
+        validateChildWriteOwners(db, true);
         return migrate(db);
       })
       .catch((error: unknown) => {
