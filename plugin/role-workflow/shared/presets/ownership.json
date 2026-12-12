@@ -199,7 +199,7 @@
         "task-artifacts": "lockers",
         "rules-status.json": "facility-generated"
       },
-      "migration": "state.json.settings는 롤백용 동결 사본. 현재 설정은 owner/policy.json; projects 기억은 사물함 유지. 계약11의 시작 선택(startSelection)과 위임 실행 상태(delegatedExecution)는 호스트가 기록하며 작업과 수명이 같다. childWriteDeliveries는 최초 전달 전부터 실제 자식의 결과 대조까지 같은 사물함에 보존한다"
+      "migration": "state.json.settings는 롤백용 동결 사본. 현재 설정은 owner/policy.json; projects 기억은 사물함 유지. 계약11의 시작 선택(startSelection)과 위임 실행 상태(delegatedExecution)는 호스트가 기록하며 작업과 수명이 같다. childWriteDeliveries는 쓰기 지시 전부터 같은 사물함에 보존한다. 호스트가 정상 작업의 자식 증거·최종 검증·커밋·부모 유휴를 확인하거나, 실패·정지 작업의 원래 자식 전체 종료와 부모 유휴를 별도로 확인하면 해제한다"
     },
     "pipeline": {
       "slot": "installation",

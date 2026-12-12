@@ -54,7 +54,7 @@ test("AC-201 R7-3: every negative fixture imports existing modules and exported 
   }
 });
 
-function fixture(cleanupReadiness) {
+function fixture(cleanupReadiness, childWriteDeliveries) {
   const w = { id: "w", isolation: "worktree", worktree: { workspaceId: "tree" }, execute: { id: "E", workspaceId: "tree" }, plan: { workspaceId: "plan" }, startPin: { workspaces: [] } };
   let pinnedAt = "user";
   const calls = [];
@@ -65,7 +65,7 @@ function fixture(cleanupReadiness) {
       unpin: async (...args) => { calls.push(structuredClone(args)); pinnedAt = null; return true; } },
   };
   const gate = new WorkspaceLifecycle(port, ids => port.archiveInspection(ids));
-  bindWorkspaceLifecycle(gate, { db: async () => ({ workflows: [w] }), cleanupReadiness });
+  bindWorkspaceLifecycle(gate, { db: async () => ({ workflows: [w], childWriteDeliveries }), cleanupReadiness });
   return { w, port, calls, gate };
 }
 test("AC-202: direct worktree archive, non-ready cleanup, automatic pin and user unpin have zero mutations", async () => {
@@ -76,6 +76,11 @@ test("AC-202: direct worktree archive, non-ready cleanup, automatic pin and user
   assert.equal(await f.gate.unpinOwned("tree", "user"), false, "matching a user timestamp alone is not ownership");
   f.w.startPin.workspaces.push({ id: "tree", ownedPinAt: "old" });
   assert.equal(await f.gate.unpinOwned("tree", "old"), false);
+  assert.deepEqual(f.calls, []);
+});
+test("a workspace with an outstanding delegated writer cannot be archived during cleanup", async () => {
+  const f = fixture(async () => ({ stage: "ready", detail: "" }), { w: "original-delivery" });
+  assert.equal((await f.gate.archiveCleaned(f.w)).stage, "pending");
   assert.deepEqual(f.calls, []);
 });
 test("AC-202: current owned pin may be released and each clean archive consumes a fresh readiness result", async () => {

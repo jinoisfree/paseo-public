@@ -266,9 +266,22 @@ test("T09 an actual old writer cannot open an in-flight child assignment and can
   await writeFile(checkpoint, "{}");
   const damaged = new WorkflowEngine(f.file, f.port);
   try {
-    await assert.rejects(damaged.list(), /쓰.*보호 기록/);
-    await assert.rejects(damaged.save(), /쓰.*보호 기록/);
-    assert.deepEqual(await reads(), state);
+    const [waiting] = (await damaged.list()).workflows;
+    assert.equal(waiting.status, "needs_input");
+    assert.match(waiting.detail, /복구 기록을 확인/);
+    const owner = (await damaged.db()).workflows[0];
+    assert.equal((await damaged.busyWriter({ ...owner, id: "same-folder" }))?.id, f.id);
+    const other = { ...competing, id: "unrelated", cwd: f.dir + "-other", workspaceId: "unrelated-space" };
+    assert.equal(await damaged.busyWriter({ ...owner, cwd: other.cwd, repositories: [], id: other.id }), null);
+    await assert.rejects(damaged.archives.removeUndecided(owner), /보호 중/);
+    const otherId = await damaged.enroll(other, f.config, {}, "general", true, 10);
+    await damaged.save();
+    const saved = await reads();
+    assert.equal(saved.version, 2);
+    assert.deepEqual(saved.childWriteDeliveries, state.childWriteDeliveries);
+    assert.ok(saved.workflows.some(w => w.id === otherId && w.plan?.id === other.id));
+    assert.equal(await readFile(checkpoint, "utf8"), "{}");
+    assert.ok(saved.workflows.find(w => w.id === owner.id).detail.endsWith(hash + "]"));
     await refuseOldWriter();
   } finally {
     await damaged.close();
@@ -287,6 +300,28 @@ test("T09 an actual old writer cannot open an in-flight child assignment and can
   f.port.observeDelegatedChildren = async () => ({ kind: "observed", children: [{ ...reported, childId: "actual-child-A" }] });
   await answerMain(f, "plan", "result", { subagentRuns: [reported] });
   assert.equal((await f.live()).delegatedExecution.assignments[0].childId, "actual-child-A");
+  assert.equal((await reads()).version, 2, "parent still owns the folder for its final checks");
+  f.port.delegatedWritersSettled = async () => true;
+  await f.engine.tick();
+  assert.equal((await reads()).version, 2);
+  const commit = (await git("rev-parse", "HEAD")).stdout.trim();
+  await writeFile(path.join(f.dir, "final.log"), "A\n");
+  await writeFile(path.join(f.dir, "verdict.md"), "self review");
+  await answerMain(f, "plan", "input", {
+    next: "검증한 커밋의 푸시 승인을 기다립니다.",
+    verdict: { path: "verdict.md", judgement: "완료", condition: "자체 점검" },
+    verification: [{ command: "git show HEAD:A.txt", cwd: f.dir, commit, exitCode: 0,
+      logPath: path.join(f.dir, "final.log"), criterion: "A" }],
+    pushTargets: [{ repository: f.dir, branch: "main", remote: "origin", commit }],
+  });
+  assert.ok((await f.live()).pushApprovalPending, (await f.live()).detail);
+  // A valid planner-side verification shell command after child receipt does not satisfy the failure-only observer.
+  f.port.delegatedWritersSettled = async () => false;
+  f.agents.get("A").activeTurn = true;
+  await f.engine.tick();
+  assert.equal((await reads()).version, 2);
+  f.agents.get("A").activeTurn = false;
+  await f.engine.tick();
   assert.equal((await reads()).version, 1);
   assert.equal((await reads()).childWriteDeliveries, undefined);
   await f.restart(undefined, previous.WorkflowEngine);
@@ -296,4 +331,16 @@ test("T09 an actual old writer cannot open an in-flight child assignment and can
   assert.ok((await f.engine.db()).workflows.some(w => w.plan?.id === competing.id));
   assert.equal((await f.live()).delegatedExecution.assignments[0].childId, "actual-child-A");
   assert.equal(f.sent.filter(item => item.messageId === dispatch).length, 1);
+});
+
+test("T09 quoted checkpoint markers on a real planner never turn it into a rollback guard", async t => {
+  const f = await fixture(t, { mode: "undecided", contract: 11 });
+  const m = "[development-start:v1:" + "a".repeat(64) + "]";
+  for (const detail of ["[development-start: invalid example", "Please review " + m]) {
+    (await f.live()).detail = detail;
+    await f.engine.save();
+    await f.restart();
+    assert.equal((await f.live()).plan.id, "A");
+    assert.equal((await f.live()).detail, detail);
+  }
 });

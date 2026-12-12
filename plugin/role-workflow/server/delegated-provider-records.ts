@@ -1,13 +1,15 @@
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { createReadStream } from "node:fs";
 import { createInterface } from "node:readline";
-import { readFile, realpath, stat } from "node:fs/promises";
+import { readdir, readFile, realpath, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { within } from "../shared/subagent-plan";
 import type { DelegatedChildQuery } from "./delegated-children";
 import { DelegatedFiles, EvidenceFailure, requireEvidence } from "./delegated-file-evidence";
+import { ParentReadCommands } from "./delegated-read-commands";
 import { paseoHome } from "./paths";
 
 const exec = promisify(execFile);
@@ -122,23 +124,48 @@ export async function parentRecord(provider: Provider, id: string, cwd: string, 
   const home = await providerHome(provider);
   let nativeMode: Row | undefined;
   let dispatches = 0;
+  let dispatchHash: string | undefined;
+  const readCommands = new ParentReadCommands();
+  let spawnCount = 0;
+  let earlierSpawn = false;
+  let resumed = false;
+  const reactivations: { ordinal: number; target: unknown }[] = [];
   let ordinal = 0;
   let firstOpaque = Infinity;
   const active = (row: Row) => {
     row.logOrdinal = ++ordinal;
     if (!deliveryId) return false;
-    if (dispatchText(provider, row).some(text => typeof text === "string" &&
-        text.split(/\r?\n/).includes("전달 ID: " + deliveryId))) dispatches++;
+    for (const text of dispatchText(provider, row)) {
+      if (typeof text !== "string" || !text.split(/\r?\n/).includes("전달 ID: " + deliveryId)) continue;
+      dispatches++;
+      dispatchHash = createHash("sha256").update(text).digest("hex");
+    }
     return dispatches === 1;
   };
   if (provider === "codex") {
     const rows = await codexRecords(home, id, row => {
       if (row.type === "turn_context") nativeMode = row.payload;
       const sent = active(row);
-      if (sent && opaqueParentCall(provider, row)) firstOpaque = Math.min(firstOpaque, ordinal);
+      if (sent) {
+        const opaque = opaqueParentCall(provider, row);
+        if (opaque) firstOpaque = Math.min(firstOpaque, ordinal);
+        if (row.type !== "event_msg" || row.payload?.thread_id === id) readCommands.observe(provider, row, opaque, cwd);
+      }
       const p = row.payload;
       if (row.type === "session_meta" && p?.id === id) return true;
-      if (!sent) return false;
+      if (!sent) {
+        if (row.type === "response_item" && p?.type === "function_call" && p.name === "spawn_agent") earlierSpawn = true;
+        return false;
+      }
+      if (row.type === "response_item" && p?.type === "function_call") {
+        if (p.name === "spawn_agent") spawnCount++;
+        if (p.name === "send_message") resumed = true;
+        if (["followup_task", "resume_agent", "send_input"].includes(p.name)) {
+          resumed = true;
+          const args = JSON.parse(p.arguments);
+          reactivations.push({ ordinal, target: args.target ?? args.id });
+        }
+      }
       return row.type === "response_item" && p?.type === "function_call" && p.name === "spawn_agent" &&
         p.arguments?.includes(deliveryId) || row.type === "event_msg" && p?.type === "item_completed" &&
         p.thread_id === id && ["FileChange", "SubAgentActivity"].includes(p.item?.type);
@@ -146,7 +173,7 @@ export async function parentRecord(provider: Provider, id: string, cwd: string, 
     const session = meta(rows, id);
     requireEvidence(await realpath(session.cwd) === await realpath(cwd));
     if (nativeMode) nativeMode = { ...nativeMode, workspaceRoots: session.runtime_workspace_roots };
-    return { rows, root: home, nativeMode, dispatches, firstOpaque };
+    return { rows, root: home, nativeMode, dispatches, dispatchHash, firstOpaque, spawnCount, earlierSpawn, resumed, reactivations, readsSettled: readCommands.settled };
   }
   const canonical = await realpath(cwd);
   const projects = path.join(home, "projects");
@@ -162,16 +189,29 @@ export async function parentRecord(provider: Provider, id: string, cwd: string, 
     if (row.sessionId !== id || row.isSidechain) return false;
     if (row.permissionMode !== undefined) nativeMode = { type: row.permissionMode, cwd: row.cwd };
     const sent = active(row);
-    if (sent && opaqueParentCall(provider, row)) firstOpaque = Math.min(firstOpaque, ordinal);
+    if (sent) {
+      const opaque = opaqueParentCall(provider, row);
+      if (opaque) firstOpaque = Math.min(firstOpaque, ordinal);
+      readCommands.observe(provider, row, opaque, cwd);
+    }
     const identity = !seenIdentity && (row.cwd === cwd || row.cwd === canonical);
     if (identity) seenIdentity = true;
+    if (!sent && row.type === "assistant" && blocks(row).some(b => b.type === "tool_use" && b.name === "Agent")) earlierSpawn = true;
+    if (sent && row.type === "assistant") {
+      const uses = blocks(row).filter(b => b.type === "tool_use");
+      spawnCount += uses.filter(b => b.name === "Agent").length;
+      for (const call of uses.filter(b => b.name === "SendMessage")) {
+        resumed = true;
+        reactivations.push({ ordinal, target: call.input?.to ?? call.input?.recipient });
+      }
+    }
     if (identity || !sent) return identity;
     return row.type === "assistant" && blocks(row).some(b => b.type === "tool_use" &&
       (b.name === "Agent" && b.input?.prompt?.includes(deliveryId) || b.name === "Write" || b.name === "Edit")) ||
       row.type === "user" && row.toolUseResult?.status === "completed" && row.toolUseResult.agentId;
   });
   requireEvidence(seenIdentity, "session");
-  return { rows, root: path.dirname(file), nativeMode, dispatches, firstOpaque };
+  return { rows, root: path.dirname(file), nativeMode, dispatches, dispatchHash, firstOpaque, spawnCount, earlierSpawn, resumed, reactivations, readsSettled: readCommands.settled };
 }
 
 async function realDirectory(input: unknown) {
@@ -278,7 +318,7 @@ function completed(rows: Row[], thread: string) {
     r.payload.thread_id === thread).map(r => ({ ...r.payload, logOrdinal: r.logOrdinal }) as Row);
 }
 
-export async function readCodexChild(root: string, parent: Row[], id: string,
+function codexSpawn(parent: Row[], id: string,
   q: DelegatedChildQuery, branch: Branch) {
   const spawn = one(parent.filter(r => {
     const p = r.payload;
@@ -288,8 +328,14 @@ export async function readCodexChild(root: string, parent: Row[], id: string,
   requireEvidence(typeof spawn.call_id === "string" && spawn.call_id.length, "assignment");
   const activities = completed(parent, id).filter(p => p.item?.type === "SubAgentActivity");
   const start = one(activities.filter(p => p.item.kind === "started" && p.item.id === spawn.call_id), "assignment");
-  requireEvidence(start.item.model === branch.model && start.item.reasoning_effort === branch.thinking, "completion");
   const childId: string = start.item.agent_thread_id;
+  return { start, activities, childId, taskName: JSON.parse(spawn.arguments).task_name };
+}
+
+export async function readCodexChild(root: string, parent: Row[], id: string,
+  q: DelegatedChildQuery, branch: Branch) {
+  const { start, activities, childId, taskName } = codexSpawn(parent, id, q, branch);
+  requireEvidence(start.item.model === branch.model && start.item.reasoning_effort === branch.thinking, "completion");
   const rows = await codexRecords(root, childId, r => r.type === "session_meta" && r.payload?.id === childId ||
     r.type === "turn_context" || r.type === "event_msg" && (r.payload?.type === "task_complete" ||
       r.payload?.item?.type === "FileChange"));
@@ -321,13 +367,14 @@ export async function readCodexChild(root: string, parent: Row[], id: string,
       }
     }
   }
-  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(), receivedAt };
+  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(),
+    receivedAt, targets: [childId, taskName, start.item.agent_path] };
 }
 
 function blocks(row: Row): Row[] {
   return Array.isArray(row.message?.content) ? row.message.content : [];
 }
-export async function readClaudeChild(root: string, parent: Row[], id: string,
+async function claudeSpawn(root: string, parent: Row[], id: string,
   q: DelegatedChildQuery, branch: Branch) {
   const spawn = one(parent.filter(r => r.sessionId === id && r.type === "assistant").flatMap(blocks)
     .filter(b => b.type === "tool_use" && b.name === "Agent" && marker(b.input?.prompt, q.deliveryId, branch.id)), "assignment");
@@ -337,7 +384,6 @@ export async function readClaudeChild(root: string, parent: Row[], id: string,
       b.tool_use_id === spawn.id && !b.is_error)));
   const receipt = receiptRow.toolUseResult;
   const receivedAt = receiptRow.logOrdinal;
-  requireEvidence(receipt.resolvedModel === branch.model, "completion");
   const childId: string = receipt.agentId;
   requireEvidence(typeof childId === "string" && /^[a-z\d]{1,80}$/i.test(childId));
   const dir = path.join(root, id, "subagents");
@@ -346,6 +392,13 @@ export async function readClaudeChild(root: string, parent: Row[], id: string,
   requireEvidence(info.finished === true && info.spawnDepth === 1 && info.toolUseId === spawn.id &&
     info.agentType === (spawn.input.subagent_type ?? "general-purpose") &&
     (!receipt.agentType || info.agentType === receipt.agentType), "completion");
+  return { base, childId, receivedAt, receipt, targetName: spawn.input?.name };
+}
+
+export async function readClaudeChild(root: string, parent: Row[], id: string,
+  q: DelegatedChildQuery, branch: Branch) {
+  const { base, childId, receivedAt, receipt, targetName } = await claudeSpawn(root, parent, id, q, branch);
+  requireEvidence(receipt.resolvedModel === branch.model, "completion");
   const rows = await records(root, base + ".jsonl", r => r.sessionId === id && r.agentId === childId && r.isSidechain === true &&
     (r.type === "assistant" && (r.message?.stop_reason === "end_turn" || blocks(r).some(b => b.type === "tool_use" &&
       (b.name === "Write" || b.name === "Edit"))) || r.type === "user" && blocks(r).some(b => b.type === "tool_result")));
@@ -374,5 +427,61 @@ export async function readClaudeChild(root: string, parent: Row[], id: string,
       }
     }
   }
-  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(), receivedAt };
+  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(),
+    receivedAt, targets: [childId, targetName] };
+}
+
+
+/** Recovery requires an exhaustive set of immediate writers, including provider children omitted by a report. */
+async function codexChildren(home: string, id: string): Promise<string[]> {
+  requireEvidence(uuid.test(id));
+  const db = await checkedFile(home, path.join(home, "state_5.sqlite"));
+  const { stdout } = await exec("sqlite3", ["-batch", "-init", "/dev/null", "-readonly", "-json", db,
+    `SELECT child_thread_id FROM thread_spawn_edges WHERE parent_thread_id='${id}'`], { timeout: 5_000, maxBuffer: 65536 });
+  return (JSON.parse(stdout || "[]") as Row[]).map(row => row.child_thread_id);
+}
+
+export async function settledChildWriters(provider: Provider, parent: Awaited<ReturnType<typeof parentRecord>>,
+  id: string, query: DelegatedChildQuery) {
+  requireEvidence(parent.spawnCount === query.branches.length && !parent.earlierSpawn && !parent.resumed && parent.readsSettled);
+  const assigned = new Set<string>();
+  for (const branch of query.branches) {
+    if (provider === "claude") {
+      const { base, childId } = await claudeSpawn(parent.root, parent.rows, id, query, branch);
+      let ended = false;
+      await records(parent.root, base + ".jsonl", row => {
+        if (row.type !== "assistant" && row.type !== "user") return false;
+        requireEvidence(row.sessionId === id && row.agentId === childId && row.isSidechain === true);
+        requireEvidence(!opaqueParentCall(provider, row) && !blocks(row).some(b => b.type === "tool_use" && ["Agent", "SendMessage"].includes(b.name)));
+        ended = row.type === "assistant" && row.message?.stop_reason === "end_turn";
+        return false;
+      });
+      requireEvidence(ended);
+      assigned.add(childId);
+    } else {
+      const { start, activities, childId } = codexSpawn(parent.rows, id, query, branch);
+      const native = await codexRecords(parent.root, childId, row => {
+        requireEvidence(!opaqueParentCall(provider, row) && !(row.type === "response_item" &&
+          ["spawn_agent", "followup_task", "resume_agent", "send_input", "send_message"].includes(row.payload?.name)));
+        return row.type === "session_meta" || row.type === "turn_context" || row.type === "event_msg" &&
+          ["task_started", "task_complete", "turn_aborted"].includes(row.payload?.type);
+      });
+      const end = native.at(-1)?.payload;
+      requireEvidence(meta(native, childId).parent_thread_id === id && end?.type === "task_complete" && end.turn_id);
+      const last = activities.filter(a => a.item.agent_thread_id === childId).at(-1);
+      requireEvidence(last?.item.kind === "completed" && last.item.id === "subagent-completed-" + end.turn_id &&
+        last.logOrdinal > start.logOrdinal && !(await codexChildren(parent.root, childId)).length);
+      assigned.add(childId);
+    }
+  }
+  requireEvidence(assigned.size === query.branches.length);
+  if (provider === "codex") {
+    const children = await codexChildren(parent.root, id);
+    requireEvidence(children.length === assigned.size && children.every(child => assigned.has(child)));
+  } else {
+    const dir = path.join(parent.root, id, "subagents");
+    const expected = new Set([...assigned].flatMap(child => ["agent-" + child + ".jsonl", "agent-" + child + ".meta.json"]));
+    const entries = await readdir(dir, { withFileTypes: true });
+    requireEvidence(entries.length === expected.size && entries.every(e => e.isFile() && expected.has(e.name)));
+  }
 }

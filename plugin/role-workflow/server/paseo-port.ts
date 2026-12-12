@@ -1,4 +1,4 @@
-import { currentDelegationAvailable, observeDelegatedChildren } from "./delegated-children";
+import { currentDelegationAvailable, delegatedWritersSettled, observeDelegatedChildren } from "./delegated-children";
 import { resolveModelFromCatalog } from "./model-resolution";
 import { federationAvailability } from "./federation";
 import { contextUsage, contextRatio } from "../shared/compression";
@@ -730,6 +730,7 @@ export function createPort(
   const waitCards = createWaitCardPresence();
   return {
     currentDelegationAvailable: (id, pick) => currentDelegationAvailable(getApi(), id, pick),
+    delegatedWritersSettled: query => delegatedWritersSettled(getApi(), query),
     observeDelegatedChildren: query => observeDelegatedChildren(getApi(), query),
     syncProjectTitles: createProjectTitleSync(getApi),
     federationAvailability: (cwd) => federationAvailability(getApi(), cwd),
@@ -1245,6 +1246,7 @@ async function limitedUsage(api: OperationalApi) {
 export const CALL_BUDGETS_MS = {
   currentDelegationAvailable: 20_000,
   observeDelegatedChildren: 60_000,
+  delegatedWritersSettled: 60_000,
   inspect: 20_000,
   send: 20_000,
   rename: 20_000,

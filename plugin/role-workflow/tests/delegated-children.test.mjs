@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { currentDelegationAvailable, observeDelegatedChildren } from "../server/delegated-children.ts";
+import { currentDelegationAvailable, delegatedWritersSettled, observeDelegatedChildren } from "../server/delegated-children.ts";
 
 const parent = "12345678-1111-4222-8111-0123456789ab", child = "12345678-1111-4222-8111-0123456789ac";
 const assignment = "Implement the assigned file.\npaseo-assignment delivery A";
@@ -26,7 +27,7 @@ function fixture(t, provider) {
   process.env.PASEO_HOME = temp;
   const key = provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
   writeFileSync(path.join(temp, "config.json"), JSON.stringify({ agents: { providers: { [provider]: { env: { [key]: home } } } } }));
-  const agent = { id: "agent", cwd, provider, persistence: { provider, nativeHandle: parent, sessionId: parent },
+  const agent = { id: "agent", cwd, provider, status: "idle", activeTurn: null, updatedAt: "2026-01-01T00:00:00Z", persistence: { provider, nativeHandle: parent, sessionId: parent },
     currentModeId: provider === "codex" ? "full-access" : "bypassPermissions", pendingPermissions: [] };
   const api = { agents: { ref: () => ({ refresh: async () => ({ agent }) }) },
     providers: { listModels: async () => ({ models: [{ id: "chosen", thinkingOptions: [{ id: "high" }] }] }) } };
@@ -41,7 +42,7 @@ function fixture(t, provider) {
     parentFile = path.join(dir, "rollout-2026-" + parent + ".jsonl");
     childFile = path.join(dir, "rollout-2026-" + child + ".jsonl");
     execFileSync("sqlite3", [path.join(home, "state_5.sqlite"),
-      `create table threads(id primary key, rollout_path); insert into threads values('${parent}','${parentFile}'),('${child}','${childFile}');`]);
+      `create table thread_spawn_edges(parent_thread_id, child_thread_id); insert into thread_spawn_edges values('${parent}','${child}'); create table threads(id primary key, rollout_path); insert into threads values('${parent}','${parentFile}'),('${child}','${childFile}');`]);
     const meta = (id, more) => ({ type: "session_meta", payload: { id, cwd, ...more } });
     const event = (thread_id, turn_id, item) => ({ type: "event_msg", payload: { type: "item_completed", thread_id, turn_id, item } });
     const activity = (id, kind) => event(parent, "p", { type: "SubAgentActivity", id, kind, agent_thread_id: child,
@@ -76,7 +77,7 @@ function fixture(t, provider) {
   else parentRows.unshift({ type: "user", cwd, sessionId: parent, permissionMode: "acceptEdits", message: { content: dispatch } });
   const persist = () => { save(parentFile, parentRows); save(childFile, childRows); };
   persist();
-  return { api, agent, query, file, parentRows, childRows, persist };
+  return { api, agent, query, file, home, childFile, dispatch, parentRows, childRows, persist };
 }
 
 for (const provider of ["claude", "codex"]) {
@@ -230,3 +231,81 @@ test("Claude async launch plus a user-written notification cannot attest parent 
   assert.equal(observation.kind, "unavailable");
   assert.match(observation.reason, /완료 수신/);
 });
+
+for (const provider of ["claude", "codex"]) {
+  test(provider + " releases only a hash-bound idle writer with exhaustively finished children, never the failed result", async t => {
+    const f = fixture(t, provider);
+    f.query.branches[0].model = "different-from-runtime";
+    const settled = () => delegatedWritersSettled(f.api, f.query);
+    assert.equal(await settled(), false, "no fixed dispatch hash");
+    f.query.deliveryHash = createHash("sha256").update(f.dispatch).digest("hex");
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
+    assert.equal(await settled(), true, "terminal child independent of implementation credit");
+    f.query.deliveryHash = "0".repeat(64);
+    assert.equal(await settled(), false, "wrong dispatch checksum");
+    f.query.deliveryHash = createHash("sha256").update(f.dispatch).digest("hex");
+    f.agent.activeTurn = { id: "another-turn" };
+    assert.equal(await settled(), false);
+    f.agent.activeTurn = null;
+    const last = f.childRows.pop();
+    f.persist();
+    assert.equal(await settled(), false, "incomplete child");
+    f.childRows.push(last);
+    f.persist();
+    if (provider === "codex") {
+      execFileSync("sqlite3", [path.join(f.home, "state_5.sqlite"),
+        `INSERT INTO thread_spawn_edges VALUES('${parent}','12345678-1111-4222-8111-0123456789ad')`]);
+    } else writeFileSync(path.join(path.dirname(f.childFile), "agent-extra.meta.json"), '{"finished":false}');
+    assert.equal(await settled(), false, "unaccounted sibling");
+  });
+}
+
+for (const provider of ["claude", "codex"]) {
+  test(provider + " failed evidence can release a writer after an attested foreground git status", async t => {
+    const f = fixture(t, provider);
+    f.query.deliveryHash = createHash("sha256").update(f.dispatch).digest("hex");
+    let shell, receipt;
+    if (provider === "claude") {
+      shell = { type: "assistant", sessionId: parent, cwd: f.query.cwd,
+        message: { content: [{ type: "tool_use", id: "status", name: "Bash", input: { command: "git status" } }] } };
+      receipt = { type: "user", sessionId: parent, message: { content: [result("status", "status output")] },
+        toolUseResult: { stdout: "status output", stderr: "", interrupted: false } };
+    } else {
+      shell = { type: "response_item", payload: { type: "function_call", name: "exec_command",
+        call_id: "status", arguments: JSON.stringify({ cmd: "git status" }) } };
+      receipt = { type: "response_item", payload: { type: "function_call_output", call_id: "status", output: "done" } };
+    }
+    f.parentRows.splice(provider === "claude" ? 1 : 3, 0, shell);
+    f.persist();
+    assert.equal(await delegatedWritersSettled(f.api, f.query), false);
+    if (provider === "codex") f.parentRows.push({ type: "event_msg", payload: { type: "item_completed", thread_id: parent,
+      item: { type: "CommandExecution", cwd: f.query.cwd, status: "completed", exit_code: 0,
+        command: ["/bin/zsh", "-lc", "git status"] } } });
+    f.parentRows.push(receipt);
+    f.persist();
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
+    assert.equal(await delegatedWritersSettled(f.api, f.query), true);
+    if (provider === "claude") shell.message.content[0].input.command += " &";
+    else shell.payload.arguments = '{"cmd":"git status && something-else"}';
+    f.persist();
+    assert.equal(await delegatedWritersSettled(f.api, f.query), false);
+  });
+}
+
+for (const provider of ["claude", "codex"]) {
+  test(provider + " rejects unassigned launches and reactivation past a child's terminal receipt", async t => {
+    const f = fixture(t, provider);
+    const extra = provider === "codex" ? { type: "response_item", payload: { type: "function_call", name: "spawn_agent",
+      call_id: "extra", arguments: JSON.stringify({ message: "unassigned" }) } } : { type: "assistant", sessionId: parent,
+      message: { content: [{ type: "tool_use", name: "Agent", id: "extra", input: { prompt: "unassigned" } }] } };
+    f.parentRows.push(extra);
+    f.persist();
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
+    f.parentRows.pop();
+    f.parentRows.push(provider === "codex" ? { type: "response_item", payload: { type: "function_call", name: "followup_task",
+      arguments: JSON.stringify({ target: child, message: "more work" }) } } : { type: "assistant", sessionId: parent,
+      message: { content: [{ type: "tool_use", name: "SendMessage", input: { to: "acaccab" } }] } });
+    f.persist();
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
+  });
+}

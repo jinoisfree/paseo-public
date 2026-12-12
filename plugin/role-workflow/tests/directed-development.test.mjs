@@ -321,3 +321,34 @@ test("a verified commit reported as complete still waits for its actual push app
   assert.equal(w.pushApprovalPending, true);
   assert.equal(w.pushTargets[0].commit, git(f, "rev-parse", "HEAD"));
 });
+
+test("a failed implementation releases its folder only on a separate provider observation of all writers settling", async t => {
+  const { f, runs, deliveryId } = await started(t, ["A", "B"]);
+  f.port.observeDelegatedChildren = async () => ({ kind: "unavailable", reason: "unattributed parent tool" });
+  const competing = { ...await f.live(), id: "competing-writer" };
+  let settled = false;
+  f.port.delegatedWritersSettled = async query => {
+    assert.equal(query.deliveryId, deliveryId);
+    assert.match(query.deliveryHash, /^[0-9a-f]{64}$/);
+    return settled;
+  };
+  for (let i = 0; i < 4; i++) await answerMain(f, "plan", "result", { subagentRuns: runs });
+  const previous = (await f.live()).subagents.issue;
+  assert.equal((await f.live()).delegatedExecution.phase, "blocked");
+  await f.engine.tick();
+  assert.equal(JSON.parse(await readFile(f.file)).version, 2);
+  assert.equal((await f.engine.busyWriter(competing))?.id, f.id);
+  await assert.rejects(f.engine.archives.removeUndecided(await f.live()), /보호 중/);
+  settled = true;
+  await f.engine.tick();
+  assert.equal(JSON.parse(await readFile(f.file)).version, 1);
+  await f.restart();
+  assert.equal((await f.live()).delegatedExecution.settledWriteDelivery, deliveryId);
+  assert.equal((await f.live()).delegatedExecution.phase, "blocked");
+  assert.equal((await f.live()).subagents.issue, previous);
+  assert.deepEqual((await f.live()).delegatedExecution.evidenceRefs, []);
+  assert.deepEqual((await f.live()).pushTargets, []);
+  assert.equal((await f.live()).pushApprovalPending, false);
+  assert.equal(await f.engine.busyWriter(competing), null);
+  assert.equal(await f.engine.placementBlocker(competing), null);
+});

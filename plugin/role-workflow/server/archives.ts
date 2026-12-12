@@ -37,6 +37,7 @@ export class Archives {
   }
   async removeUndecided(w: Workflow, entry?: ArchiveEntry) {
     const db = await this.host.db();
+    if (db.childWriteDeliveries?.[w.id]) throw new Error("자식 쓰기 보호 중인 작업은 보관하거나 삭제할 수 없습니다.");
     const previous = db.workflows;
     const previousArchives = db.archives;
     db.workflows = previous.filter((candidate) => candidate.id !== w.id);
@@ -100,7 +101,7 @@ export class Archives {
   async archiveRows(progress: "done" | "pushed", ids?: readonly string[]) {
     const db = await this.host.db();
     const workflows = db.workflows.filter(
-      (w) => isFinished(w) && w.progress === progress && !archiveBlockReason(w) && (!ids || ids.includes(w.id)),
+      (w) => !db.childWriteDeliveries?.[w.id] && isFinished(w) && w.progress === progress && !archiveBlockReason(w) && (!ids || ids.includes(w.id)),
     );
     if (!workflows.length) return [];
     const workspaceIds = [
@@ -118,7 +119,7 @@ export class Archives {
       db.settings.archiveAfterDays,
       Date.now(),
       ids,
-    );
+    ).filter(row => !db.childWriteDeliveries?.[row.id]);
   }
   async applyArchive(rows: ArchiveCandidate[], progress: "done" | "pushed") {
     const archivedIds: string[] = [];
@@ -148,8 +149,9 @@ export class Archives {
   }
   archiveFinished(apply = false, ids: readonly string[] = []) {
     return this.host.serial(async () => {
-      const blocked = (await this.host.db()).workflows.flatMap(w => {
-        const reason = archiveBlockReason(w);
+      const db = await this.host.db();
+      const blocked = db.workflows.flatMap(w => {
+        const reason = db.childWriteDeliveries?.[w.id] ? "자식 쓰기 보호 중입니다." : archiveBlockReason(w);
         return isFinished(w) && reason && (!apply || ids.includes(w.id))
           ? [{ id: w.id, number: w.number, title: w.title, reason }] : [];
       });

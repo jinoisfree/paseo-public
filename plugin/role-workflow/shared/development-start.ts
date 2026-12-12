@@ -29,6 +29,8 @@ export const delegatedExecutionSchema = z.object({
   generation: z.number().int().positive(),
   riskLevel: z.enum(["low", "medium", "high"]).optional(),
   implementationCommit: z.string().regex(FULL_OID).optional(),
+  deliveryHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  settledWriteDelivery: z.string().min(1).optional(),
   reviewRepairs: z.number().int().nonnegative().optional(),
   reviewIssue: z.string().optional(),
   assignments: z.array(z.object({ branch: z.string().min(1), deliveryId: z.string().min(1), childId: z.string().min(1).optional() }).strict()),

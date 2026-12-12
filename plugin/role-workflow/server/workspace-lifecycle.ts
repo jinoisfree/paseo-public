@@ -9,11 +9,12 @@ import { DaemonClient } from "@getpaseo/client/internal/daemon-client";
 
 import type { PaseoApi } from "@getpaseo/client";
 import type { Workflow } from "./engine";
+import { pathsOverlap, resolvedFolder } from "./workspaces";
 import type { PushReviewPort } from "./push-review";
 
 export type CleanupReadiness = { stage: "ready" | "pending" | "skipped" | "done" | "failed"; detail: string; ownedPinAt?: string };
 export interface LifecyclePolicy {
-  db(): Promise<{ workflows: Workflow[] }>;
+  db(): Promise<{ workflows: Workflow[]; childWriteDeliveries?: Record<string, string> }>;
   cleanupReadiness?(w: Workflow): Promise<CleanupReadiness>;
 }
 
@@ -76,6 +77,15 @@ export class WorkspaceLifecycle {
     const agents = inspection.conversations.filter(a => a.workspaceId === id);
     if (!workspace || workspace.pinnedAt !== null || workspace.archiving || !agents.length || agents.some(a =>
       a.archived !== true && (a.activeTurn !== false || a.permission !== false || !["idle", "closed"].includes(a.status)))) return null;
+    const db = await this.#policyState.db();
+    if (db.childWriteDeliveries) {
+      const cwd = workspace.cwd && await resolvedFolder(workspace.cwd);
+      for (const job of db.workflows.filter(w => db.childWriteDeliveries?.[w.id])) {
+        if ([job.plan, job.execute, job.reviewer].some(m => m?.workspaceId === id) || !cwd) return null;
+        const scopes = await Promise.all([job.cwd, ...job.repositories].map(resolvedFolder));
+        if (scopes.some(scope => pathsOverlap(scope, cwd))) return null;
+      }
+    }
     return agents;
   }
   async archive(id: string): Promise<void> {
