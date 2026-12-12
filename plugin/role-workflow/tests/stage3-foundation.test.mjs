@@ -82,21 +82,24 @@ test("S3-02 the task's new fields are stored, restored, and absent bytes stay th
   const f = await fixture(t, { contract: 10 });
   // Writes the loaded rows again (the key order of a loaded row is its schema's order, not the enrollment's).
   const rewrite = async () => {
-    const row = (await f.engine.db()).workflows[0];
-    row.detail += " ";
-    await f.engine.save();
-    row.detail = row.detail.slice(0, -1);
-    await f.engine.save();
+    await f.settle();
+    await f.engine.serial(async () => {
+      const row = (await f.engine.db()).workflows[0];
+      row.detail += " ";
+      await f.engine.save();
+      row.detail = row.detail.slice(0, -1);
+      await f.engine.save();
+    });
     return readFile(f.file, "utf8");
   };
   await f.restart();
   const before = await rewrite();
   for (const key of [...Object.keys(stage3Fields()), "autoResent"]) assert.equal(before.includes(`"${key}"`), false, key);
 
-  const w = await f.live();
-  Object.assign(w, stage3Fields());
-  Object.assign(w.planReview, reviewFields);
-  await f.engine.save();
+  await edit(f, w => {
+    Object.assign(w, stage3Fields());
+    Object.assign(w.planReview, reviewFields);
+  });
   const stored = await f.state();
   assert.deepEqual(stored.reviewGaps, stage3Fields().reviewGaps);
   assert.deepEqual(stored.followUpSkip, stage3Fields().followUpSkip);
@@ -108,9 +111,10 @@ test("S3-02 the task's new fields are stored, restored, and absent bytes stay th
   assert.deepEqual(back.followUpSkip, stage3Fields().followUpSkip);
   for (const [key, value] of Object.entries(reviewFields)) assert.equal(back.planReview[key], value, key);
 
-  for (const key of Object.keys(stage3Fields())) delete back[key];
-  for (const key of Object.keys(reviewFields)) delete back.planReview[key];
-  await f.engine.save();
+  await edit(f, w => {
+    for (const key of Object.keys(stage3Fields())) delete w[key];
+    for (const key of Object.keys(reviewFields)) delete w.planReview[key];
+  });
   assert.equal(await readFile(f.file, "utf8"), before, "without the new fields the state file is byte for byte the same");
 
   // The earlier build writes the same bytes for the same task.
