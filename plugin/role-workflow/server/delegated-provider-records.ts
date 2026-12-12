@@ -441,6 +441,25 @@ async function codexChildren(home: string, id: string): Promise<string[]> {
   return (JSON.parse(stdout || "[]") as Row[]).map(row => row.child_thread_id);
 }
 
+// Some Claude child transcripts omit toolUseResult. For byte inspections the native call
+// and its directly linked successful result still identify a completed, read-only action.
+function childByteInspection(row: Row, cwd: string, branch: Branch) {
+  const call = one(blocks(row).filter(b => b.type === "tool_use"));
+  requireEvidence(call.name === "Bash" && typeof call.id === "string" && call.id &&
+    uuid.test(row.uuid) && typeof row.cwd === "string" && path.isAbsolute(row.cwd) &&
+    call.input && typeof call.input.command === "string" &&
+    Object.keys(call.input).every(k => ["command", "description", "timeout", "run_in_background"].includes(k)) &&
+    [undefined, false].includes(call.input.run_in_background));
+  for (const step of call.input.command.split(/;|&&/)) {
+    // xxd accepts an optional output argument; only one input and no options are supported here.
+    const m = /^(?:xxd[ \t]+|wc[ \t]+-c[ \t]+<[ \t]*)([\p{L}\p{N}_./][\p{L}\p{N}_./-]*)$/u.exec(step.trim());
+    requireEvidence(m);
+    const relative = path.relative(cwd, path.resolve(row.cwd, m[1]));
+    requireEvidence(branch.files.some(owned => within(owned, relative)));
+  }
+  return { uuid: row.uuid as string, call: call.id as string };
+}
+
 export async function settledChildWriters(provider: Provider, parent: Awaited<ReturnType<typeof parentRecord>>,
   id: string, query: DelegatedChildQuery) {
   requireEvidence(parent.spawnCount === query.branches.length && !parent.earlierSpawn && !parent.resumed);
@@ -452,14 +471,25 @@ export async function settledChildWriters(provider: Provider, parent: Awaited<Re
       requireEvidence(!branch.childId || branch.childId === childId);
       lastReceipt = Math.max(lastReceipt, receivedAt);
       let ended = false;
+      let inspection: ReturnType<typeof childByteInspection> | undefined;
       await records(parent.root, base + ".jsonl", row => {
         if (row.type !== "assistant" && row.type !== "user") return false;
         requireEvidence(row.sessionId === id && row.agentId === childId && row.isSidechain === true);
-        requireEvidence(!opaqueParentCall(provider, row) && !blocks(row).some(b => b.type === "tool_use" && ["Agent", "SendMessage"].includes(b.name)));
+        if (inspection) {
+          const result = one(blocks(row).filter(b => b.type === "tool_result"));
+          requireEvidence(row.type === "user" && row.sourceToolAssistantUUID === inspection.uuid &&
+            row.parentUuid === inspection.uuid && result.tool_use_id === inspection.call && result.is_error === false &&
+            typeof result.content === "string" && result.content.trim().split(/\r?\n/).every((line: string) =>
+              /^\s*\d+\s*$/.test(line) || /^[0-9a-f]{8,16}: [0-9a-f]{2}/i.test(line)));
+          inspection = undefined;
+        } else if (opaqueParentCall(provider, row)) {
+          inspection = childByteInspection(row, query.cwd, branch);
+        }
+        requireEvidence(!blocks(row).some(b => b.type === "tool_use" && ["Agent", "SendMessage"].includes(b.name)));
         ended = row.type === "assistant" && row.message?.stop_reason === "end_turn";
         return false;
       });
-      requireEvidence(ended);
+      requireEvidence(ended && !inspection);
       assigned.add(childId);
     } else {
       const { start, activities, childId } = codexSpawn(parent.rows, id, query, branch);

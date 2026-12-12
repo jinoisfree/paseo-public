@@ -808,7 +808,7 @@ export function createPort(
         cwd: agent.cwd,
         title: agent.title || workspace?.name || "작업",
         status: agent.status,
-        activeTurn: !!agent.activeTurn,
+        activeTurn: observedActiveTurn(agent),
         archived: !!agent.archivedAt,
         archivedAt: agent.archivedAt ?? null,
         permission: agent.pendingPermissions.length > 0,
@@ -1116,12 +1116,22 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
+/** Live snapshots carry activeTurn. The 0.21 stored projection omits it on closed conversations. */
+function observedActiveTurn(agent: PaseoAgent): boolean | undefined {
+  if ("nextTurnPending" in agent && agent.nextTurnPending === true) return true;
+  if (agent.activeTurn !== undefined) return agent.activeTurn !== null;
+  if (agent.status === "closed" && "waitingOn" in agent && agent.waitingOn === 0 &&
+      Array.isArray(agent.pendingPermissions) && agent.pendingPermissions.length === 0) return false;
+  return undefined;
+}
+
 async function archiveConversation(
   api: OperationalApi | PaseoApi,
   a: PaseoAgent,
   timeoutMs: number,
 ): Promise<ArchiveConversation> {
   let lastActivityAt: string | null = null;
+  let activeTurn = a.activeTurn === undefined ? undefined : a.activeTurn !== null;
   try {
     // Daemons may project this request; merged rows retain their latest update timestamp.
     const tail = await withTimeout(
@@ -1137,6 +1147,7 @@ async function archiveConversation(
       lastActivityAt = new Date(Math.max(...times.map(Date.parse))).toISOString();
     // Use the snapshot from the same timeline query for current permissions and runs.
     const archivedAt = a.archivedAt;
+    activeTurn = observedActiveTurn(tail.agent);
     Object.assign(a, tail.agent);
     if (archivedAt) a.archivedAt = archivedAt;
   } catch {
@@ -1148,7 +1159,7 @@ async function archiveConversation(
     archived: !!a.archivedAt,
     status: a.status,
     permission: Array.isArray(a.pendingPermissions) ? a.pendingPermissions.length > 0 : null,
-    activeTurn: a.activeTurn === undefined ? null : a.activeTurn !== null,
+    activeTurn: activeTurn ?? null,
     lastActivityAt,
   };
 }

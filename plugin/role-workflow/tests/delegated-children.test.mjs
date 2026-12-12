@@ -366,3 +366,28 @@ for (const provider of ["claude", "codex"]) {
     assert.equal(await check(rows(cmd)), false, "fixed branch child ID differs");
   });
 }
+
+test("settling a Claude child byte inspection requires its scoped foreground call and matching native receipt", async t => {
+  const f = fixture(t, "claude");
+  f.query.deliveryHash = createHash("sha256").update(f.dispatch).digest("hex");
+  const original = structuredClone(f.childRows), childRow = original[0];
+  const assistantId = "47652eef-fee0-4d21-9006-2b09b4f09eb6";
+  const shell = { type: "tool_use", name: "Bash", id: "inspect-bytes", input: { command: "xxd a.txt; wc -c < a.txt" } };
+  const finish = { type: "tool_result", tool_use_id: shell.id, is_error: false, content: "00000000: 7477 6f0a  two.\n4" };
+  async function check(command, receipt = { sourceToolAssistantUUID: assistantId }, tool = finish, background = false) {
+    const call = { ...childRow, uuid: assistantId, message: { content: [{ ...shell, input: { command, run_in_background: background } }] } };
+    const received = { ...original[1], ...receipt, parentUuid: assistantId, message: { content: [tool] } };
+    f.childRows.splice(0, f.childRows.length, ...original.slice(0, -1), call, received, original.at(-1));
+    f.persist();
+    return delegatedWritersSettled(f.api, f.query);
+  }
+  const cmd = shell.input.command;
+  assert.equal(await check(cmd), true);
+  assert.equal(await check(cmd, { sourceToolAssistantUUID: "some-other-call" }), false);
+  assert.equal(await check(cmd, undefined, { ...finish, tool_use_id: "someone-else" }), false);
+  assert.equal(await check(cmd, undefined, { ...finish, content: "Task is running in the background" }), false);
+  assert.equal(await check(cmd, undefined, { ...finish, is_error: true }), false);
+  assert.equal(await check(cmd, undefined, finish, true), false);
+  for (const bad of ["xxd a.txt > output", "xxd a.txt other", "xxd a.txt &", "wc -c < ../other", "xxd a.txt; echo more"])
+    assert.equal(await check(bad), false, bad);
+});

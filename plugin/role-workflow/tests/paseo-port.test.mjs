@@ -113,6 +113,41 @@ test("archive port reads pins, canonical activity and all tabs across directory 
     { limit: 1, projection: "canonical" },
   ]);
 });
+test("archive and inspect distinguish live and stored snapshots across daemon versions", async () => {
+  const identity = { id: "executor", workspaceId: "worktree", pendingPermissions: [] };
+  let agent;
+  const api = {
+    workspaces: {
+      list: async () => ({ entries: [], pageInfo: {} }),
+      ref: () => ({ refresh: async () => ({ id: "worktree" }) }),
+    },
+    agents: {
+      list: async () => ({ entries: [{ agent: { ...agent } }], pageInfo: {} }),
+      ref: () => ({
+        refresh: async () => ({ agent }),
+        timeline: { refetch: async () => ({ agent, entries: [], error: null, hasNewer: false, gap: false }) },
+      }),
+    },
+  };
+  const port = createPort(() => api);
+  for (const [fields, expected] of [
+    [{ status: "closed", activeTurn: null }, false],
+    [{ status: "idle", activeTurn: null }, false],
+    [{ status: "closed", waitingOn: 0 }, false],
+    [{ status: "closed" }, undefined],
+    [{ status: "closed", waitingOn: 1 }, undefined],
+    [{ status: "closed", waitingOn: 0, pendingPermissions: [{ kind: "question" }] }, undefined],
+    [{ status: "idle", waitingOn: 0 }, undefined],
+    [{ status: "running", waitingOn: 0 }, undefined],
+    [{ status: "running", activeTurn: { turnId: "active" } }, true],
+    [{ status: "closed", waitingOn: 0, nextTurnPending: true }, true],
+  ]) {
+    agent = { ...identity, ...fields };
+    assert.equal((await port.inspect(agent.id)).activeTurn, expected, JSON.stringify(fields));
+    const result = await readArchiveInspection(api, [identity.workspaceId]);
+    assert.equal(result.conversations[0].activeTurn, expected ?? null, JSON.stringify(fields));
+  }
+});
 test("archive port excludes failed, missing and malformed timelines without guessing from updatedAt", async () => {
   const api = {
     workspaces: { list: async () => ({ entries: [], pageInfo: {} }) },
