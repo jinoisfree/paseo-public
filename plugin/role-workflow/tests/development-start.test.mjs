@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { test } from "node:test";
 import { choice, fixture } from "./brainstorm-fixture.mjs";
 
@@ -149,10 +151,21 @@ test("T01 ending brainstorming preserves the discussion and reopening only start
 
 for (const stage of ["queued", "sending"]) test(`T06 restoring a simple start at ${stage} submits one delivery ID`, async t => {
   const f = await fresh(t);
+  let snapshot;
+  const save = f.engine.store.write.bind(f.engine.store);
+  f.engine.store.write = async db => {
+    await save(db);
+    const guard = db.workflows.find(w => w.id === f.id);
+    const hash = /\[development-start:v1:([0-9a-f]{64})\]$/.exec(guard.detail)?.[1];
+    if (!hash || snapshot) return;
+    const file = path.join(f.dir, "development-start", f.id, hash + ".json");
+    const bytes = await readFile(file);
+    const checkpoint = JSON.parse(bytes);
+    if (checkpoint.startSelection.requestId === simple.requestId && checkpoint.pending?.stage === stage)
+      snapshot = { db: structuredClone(db), file, bytes };
+  };
   assert.equal((await f.engine.startDevelopment(f.id, simple)).ok, true);
   const original = f.sent[0];
-  const snapshot = f.writes.find(db => db.workflows.find(w =>
-    w.id === f.id && w.startSelection?.requestId === simple.requestId && w.pending?.stage === stage));
   assert.ok(snapshot, stage);
   if (stage === "queued") {
     // Death before transport. The fake transport has observed no request yet.
@@ -160,11 +173,26 @@ for (const stage of ["queued", "sending"]) test(`T06 restoring a simple start at
     f.histories.clear();
     f.agents.get("A").status = "idle";
   }
-  await f.restart(snapshot);
+  await writeFile(snapshot.file, snapshot.bytes);
+  await f.restart(snapshot.db);
   await f.engine.tick();
   await f.engine.tick();
   assert.equal(f.sent.length, 1);
   assert.equal(f.sent[0].messageId, original.messageId);
   assert.deepEqual(f.created, []);
   assert.deepEqual((await f.live()).startSelection, simple);
+});
+
+test("mentioning future push approval in an initial conversation never opens approval", async t => {
+  const f = await fresh(t);
+  const text = "시작 화면에서 선택한 뒤 구현하고 푸시 승인 대기 상태에서 멈춥니다.";
+  f.histories.set("A", { text, key: "initial", failed: null, messageIds: [] });
+  await f.engine.ended("A", "initial", text, null, "구현해 주세요");
+  await f.settle();
+  assert.equal((await f.live()).pushApprovalPending, false);
+  // A task loaded from an earlier candidate may already have the stale flag.
+  (await f.live()).pushApprovalPending = true;
+  assert.equal((await f.engine.startDevelopment(f.id, separate)).ok, true);
+  assert.equal((await f.live()).pushApprovalPending, false);
+  assert.deepEqual((await f.live()).pushTargets, []);
 });

@@ -192,13 +192,14 @@
     "parallel-v3": "lockers",
     "follow-up": "lockers",
         "result-delivery": "lockers",
+        "development-start": "lockers",
         "pushes": "lockers",
         "evidence": "lockers",
         "artifacts": "lockers",
         "task-artifacts": "lockers",
         "rules-status.json": "facility-generated"
       },
-      "migration": "state.json.settings는 롤백용 동결 사본. 현재 설정은 owner/policy.json; projects 기억은 사물함 유지. 계약11의 시작 선택(startSelection)과 위임 실행 상태(delegatedExecution)는 호스트가 기록하며 작업과 수명이 같다"
+      "migration": "state.json.settings는 롤백용 동결 사본. 현재 설정은 owner/policy.json; projects 기억은 사물함 유지. 계약11의 시작 선택(startSelection)과 위임 실행 상태(delegatedExecution)는 호스트가 기록하며 작업과 수명이 같다. childWriteDeliveries는 최초 전달 전부터 실제 자식의 결과 대조까지 같은 사물함에 보존한다"
     },
     "pipeline": {
       "slot": "installation",
@@ -373,6 +374,7 @@
     "$PASEO_HOME/role-workflow/guides/": "facility-generated",
     "$PASEO_HOME/role-workflow/run-guard/": "facility-generated",
     "$PASEO_HOME/role-workflow/result-delivery/": "lockers",
+    "$PASEO_HOME/role-workflow/development-start/": "lockers",
     "~/Library/LaunchAgents/": "schedule",
     "~/Library/Application Support/paseo-public/": "installation",
     "~/Library/Logs/paseo-public/": "installation",

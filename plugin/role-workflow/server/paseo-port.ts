@@ -1,3 +1,4 @@
+import { currentDelegationAvailable, observeDelegatedChildren } from "./delegated-children";
 import { resolveModelFromCatalog } from "./model-resolution";
 import { federationAvailability } from "./federation";
 import { contextUsage, contextRatio } from "../shared/compression";
@@ -728,6 +729,8 @@ export function createPort(
   // Process memory only: where an unsettled check continues, and which wait cards are known to be in their timeline.
   const waitCards = createWaitCardPresence();
   return {
+    currentDelegationAvailable: (id, pick) => currentDelegationAvailable(getApi(), id, pick),
+    observeDelegatedChildren: query => observeDelegatedChildren(getApi(), query),
     syncProjectTitles: createProjectTitleSync(getApi),
     federationAvailability: (cwd) => federationAvailability(getApi(), cwd),
     async authFingerprint(provider) {
@@ -1240,6 +1243,8 @@ async function limitedUsage(api: OperationalApi) {
  * confirms it from history instead of sending again. Calls with their own bounds are omitted.
  */
 export const CALL_BUDGETS_MS = {
+  currentDelegationAvailable: 20_000,
+  observeDelegatedChildren: 60_000,
   inspect: 20_000,
   send: 20_000,
   rename: 20_000,

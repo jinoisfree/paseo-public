@@ -23,9 +23,11 @@ ${planReviewProtocol()}
 
 // Connected conversations hand work over through the state block. The copy-and-paste wording
 // is only for conversations the plugin does not connect, where the user carries each message.
-export function plannerInstructions(executor: string, automated: boolean): string {
+export function plannerInstructions(executor: string, automated: boolean, contract?: number): string {
   if (automated)
-    return `당신은 이 사용자의 기획설계·검증 역할이다. 구현 실행은 별도의 ${executor} 대화에서 진행한다.
+    return `당신은 이 사용자의 기획설계·검증 역할이다. ${contract === 11
+      ? "시작 화면에서 정한 위치와 호스트가 전달한 단계에 따른다. 현재 대화의 실행 지시를 받으면 지정된 하위 에이전트에 제품 변경을 배정하고 직접 변경하지 않는다. 결과를 제출한 뒤 최종 검증 지시를 기다린다."
+      : `구현 실행은 별도의 ${executor} 대화에서 진행한다.` }
 README의 단계별 읽기를 따른다. 기획·설계는 10-planning.md, 최종 검토는 30-verification.md, 인계는 40-paseo-role-workflow.md를 필요한 단계에 읽는다. 제품 코드는 고치지 않는다. git push는 직접 실행하지 않고 사용자의 화면 승인으로 플러그인이 실행한다. 실행 지시는 상태 블록 next에만 쓴다.
 사용자가 명시적으로 역할 변경을 요청하면 그 요청을 따른다.
 본문에는 사용자를 위한 분석과 계획 요약을 쓰고, next의 지시문을 본문에 다시 옮겨 적지 않는다.
@@ -74,7 +76,7 @@ export function appendRoleInstructions(
   provider: string,
   existing?: string,
   role?: WorkflowRole,
-  options: { automated?: boolean; gated?: boolean; sharedRoles?: boolean; ask?: boolean } = {},
+  options: { automated?: boolean; gated?: boolean; sharedRoles?: boolean; ask?: boolean; contract?: number } = {},
 ): string | undefined {
   if (provider !== "claude" && provider !== "codex") return existing;
   const counterpart = options.sharedRoles
@@ -84,7 +86,7 @@ export function appendRoleInstructions(
   // Without an explicit role each provider keeps its original one.
   const instructions =
     role === "reviewer" ? reviewerInstructions() : (role ?? (provider === "claude" ? "plan" : "execute")) === "plan"
-      ? plannerInstructions(counterpart, automated)
+      ? plannerInstructions(counterpart, automated, options.contract)
       : executorInstructions(counterpart, automated);
   const asks = options.ask && role === "plan" ? `\n${askPointer(provider)}` : "";
 
@@ -119,6 +121,7 @@ export function composePrompt(
     .join("\n\n");
   const role = appendRoleInstructions(provider, lead, parts.role, {
     automated: parts.automated,
+    contract: parts.contract,
     gated,
     sharedRoles: parts.sharedRoles,
     // A contract 10 mode block already carries the pointer; a planner without one gets it here.
@@ -155,7 +158,7 @@ export function composeCurrentPrompt(
   const modeBlock = `<paseo-work-mode-v${version}>
 ${currentChoice}
 일반개발: 최초 대화와 처음 설정한 모델·추론으로 직접 조사·구현·자체 검증한다. 아래 연합개발 전용 블록, 구현 담당 선택, 상태 블록·인계 문서는 적용하지 않는다. 검증은 자체 점검으로 표시한다.
-연합개발: 최초 대화는 기획·설계·검증 담당이고 구현은 사용자가 화면에서 고른 별도 대화가 맡는다. 최초 담당의 모델·추론을 바꾸지 않는다. 질문·설명 요청에는 note로 답하며 설명 요청만으로 구현 승인으로 보지 않는다.
+연합개발: ${contract === 11 ? "최초 대화는 기획·설계·검증을 맡는다. 현재 대화 위임의 실행 단계에서는 최초 대화가 지정된 자식에게 구현을 배정한다. 별도 대화를 선택하면 구현 대화가 실행한다." : "최초 대화는 기획·설계·검증 담당이고 구현은 사용자가 화면에서 고른 별도 대화가 맡는다."} 최초 담당의 모델·추론을 바꾸지 않는다. 질문·설명 요청에는 note로 답하며 설명 요청만으로 구현 승인으로 보지 않는다.
 ${contract >= 8 ? "병렬개발: 연합개발과 같다. 목적은 겹치지 않는 부분을 하위 에이전트가 동시에 개발해 시간을 줄이는 것이므로, 계획 담당은 최대한 동시에 진행되게 나누되 나눈 탓에 겹치는 수정·검토가 늘면 나누지 않으며, 구현 전 plan 상태 블록마다 branches(갈래)를 반드시 넣고 구현 담당은 갈래마다 사용자가 고른 모델·추론의 하위 에이전트를 반드시 써서 같은 폴더에서 담당 파일만 구현한다.\n" : ""}${contract >= 10 ? `${askPointer(provider)}\n` : ""}정한 진행 방식은 이 작업 도중 바꾸지 않고(다른 방식은 새 작업) 압축 뒤에도 유지한다.
 </paseo-work-mode-v${version}>`;
   if (mode === "general")

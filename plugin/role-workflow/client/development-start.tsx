@@ -3,8 +3,8 @@ import { Text, View } from "react-native";
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc, type PluginHostProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
-import { models, selectMode, startDevelopment, type ExecutorModel, type workflowViewSchema } from "../shared/contracts";
-import { CURRENT_DELEGATION_PROVIDERS, type StartSelection } from "../shared/development-start";
+import { currentDelegationSupport, models, selectMode, startDevelopment, type ExecutorModel, type workflowViewSchema } from "../shared/contracts";
+import type { StartSelection } from "../shared/development-start";
 import { generalAgentLabel } from "../shared/general-agent";
 import { pickerThinking } from "../shared/executor-picker";
 import { PlanReviewPicker, usePickerOptions, type ReviewChoice } from "./executor-picker";
@@ -72,7 +72,18 @@ function StartForm({ workflow, theme, onChanged }: Props) {
   const [attempt, setAttempt] = useState(0);
   const { styles, line, option, action } = usePickerOptions(theme, busy);
   const plannerProvider = workflow.plannerAgent?.provider;
-  const supported = !!plannerProvider && CURRENT_DELEGATION_PROVIDERS.some(p => p === plannerProvider);
+  const readSupport = useRpc(currentDelegationSupport);
+  const [support, setSupport] = useState<"checking" | "yes" | "no">("checking");
+  const delegated = mode === "single" || mode === "parallel";
+  useEffect(() => {
+    if (!delegated || !plannerProvider) return;
+    let live = true;
+    Promise.resolve(readSupport({ id: workflow.id })).then(result => {
+      if (live) setSupport(result?.supported === true ? "yes" : "no");
+    }).catch(() => { if (live) setSupport("no"); });
+    return () => { live = false; };
+  }, [delegated, plannerProvider, readSupport, workflow.id, workflow.turns]);
+  const supported = support === "yes";
   const activeProvider = location === "current" ? plannerProvider : provider;
   useEffect(() => {
     if (!location || !activeProvider || (location === "current" && !supported)) return;
@@ -160,9 +171,9 @@ function StartForm({ workflow, theme, onChanged }: Props) {
       {mode === "simple" ? <Text style={styles.muted}>현재 대화의 담당자가 직접 구현하고 점검합니다.</Text> : <>
         {line("실행 위치", (["current", "separate"] as const).map(value => option(value === "current" ? "현재 대화" : "별도 구현 대화",
           value === location, () => { setLocation(value); setWorker(null); setBranch(null); }, value, value === "current" && !supported)))}
-        {!supported && <Text style={styles.muted}>현재 대화에서 선택 모델과 추론으로 하위 에이전트가 실행되는지 확인되지 않았습니다.</Text>}
+        {!supported && <Text style={styles.muted}>{support === "checking" && plannerProvider ? "현재 대화의 실행 권한을 확인하는 중…" : "현재 대화를 사용하려면 이 작업 폴더에 쓸 수 있는 권한과 제공자의 실행 기록을 모두 확인할 수 있어야 합니다."}</Text>}
         {location === "current" && <Text style={styles.muted}>고위험 작업은 구현에 참여하지 않은 다른 모델의 최종 검증을 받아야 완료할 수 있습니다.</Text>}
-        {location === "separate" && mode === "parallel" && <Text style={styles.todo}>시작과 갈래 배정까지 시험할 수 있습니다. 각 갈래에서 실제로 사용한 모델과 추론 수준을 제공자 기록으로 확인할 수 없어 결과 검증에서 중단됩니다.</Text>}
+        {location === "separate" && mode === "parallel" && <Text style={styles.todo}>호스트가 구현 담당의 자식 실행 기록에서 갈래별 모델·추론과 변경 파일을 확인합니다. 실행 기록을 확인할 수 없으면 결과 검증에서 대기합니다.</Text>}
         {location === "separate" && line("구현 제품", (["codex", "claude"] as const).map(p => option(providerNames[p], p === provider,
           () => { setProvider(p); setWorker(null); setBranch(null); }, p)))}
         {location && activeProvider && <>

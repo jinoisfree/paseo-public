@@ -242,6 +242,11 @@ export const setRepositories = defineRpc({
   input: z.object({ id: z.string(), paths: repositoryPathsSchema }),
   output: z.object({ repositories: repositoryPathsSchema }),
 });
+export const currentDelegationSupport = defineRpc({
+  name: "workflow.current-delegation-support",
+  input: z.object({ id: z.string().min(1) }).strict(),
+  output: z.object({ supported: z.boolean() }),
+});
 export const startDevelopment = defineRpc({
   name: "workflow.start-development",
   input: z.object({ id: z.string().min(1), selection: startSelectionSchema }).strict(),

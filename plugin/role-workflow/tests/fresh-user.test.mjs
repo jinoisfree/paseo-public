@@ -319,3 +319,19 @@ test("AC-P1 creation seed carries an available first prompt through enrollment w
  assert.equal(result.state.mode,"federated");assert.equal(result.state.goal,"연합개발로 진행해줘. 첫 요청");
  assert.equal(result.state.turns,0);assert.equal(result.state.heldApproval,null);assert.equal(result.state.execute,null);
 });
+
+test("candidate host enrolls new conversations through the start screen with saved general defaults", async t => {
+  const saved = process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT;
+  t.after(() => {
+    if (saved === undefined) delete process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT;
+    else process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT = saved;
+  });
+  process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT = "11";
+  const f = await freshUser(t, { general: true });
+  const { state, prompt } = await f.enroll("codex", null, "요청 범위");
+  assert.equal(state.contract, 11);
+  assert.equal(state.mode, "undecided");
+  assert.match(prompt, /첫 선택은 호스트의 개발 시작 화면/);
+  assert.match(prompt, /현재 대화의 실행 지시/);
+  assert.doesNotMatch(prompt, /구현 실행은 별도의/);
+});

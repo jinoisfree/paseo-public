@@ -1,8 +1,8 @@
 import { z } from "zod";
+import { FULL_OID } from "./git-oid";
 import { subagentChoiceSchema } from "./subagent-plan";
 
 const worker = subagentChoiceSchema.extend({ provider: z.enum(["claude", "codex"]) }).strict();
-export const CURRENT_DELEGATION_PROVIDERS: readonly ("claude" | "codex")[] = [];
 
 export const startSelectionSchema = z.object({
   scope: z.string().trim().min(1).max(16000),
@@ -27,6 +27,10 @@ export type StartSelection = z.infer<typeof startSelectionSchema>;
 export const delegatedExecutionSchema = z.object({
   phase: z.enum(["reserved", "executing", "verifying", "blocked"]),
   generation: z.number().int().positive(),
-  assignments: z.array(z.object({ branch: z.string().min(1), deliveryId: z.string().min(1) }).strict()),
+  riskLevel: z.enum(["low", "medium", "high"]).optional(),
+  implementationCommit: z.string().regex(FULL_OID).optional(),
+  reviewRepairs: z.number().int().nonnegative().optional(),
+  reviewIssue: z.string().optional(),
+  assignments: z.array(z.object({ branch: z.string().min(1), deliveryId: z.string().min(1), childId: z.string().min(1).optional() }).strict()),
   evidenceRefs: z.array(z.string().min(1)),
 }).strict();

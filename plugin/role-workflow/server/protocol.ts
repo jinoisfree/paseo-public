@@ -67,6 +67,8 @@ export function automationBlock(gated = false, contract = 0): string {
   // Contract 10: the planner or single conversation asks through the question tool first (rules 00-common 10); input is the fallback.
   if (contract >= 10) instructions = instructions.replace(INPUT_GUIDE,
     "- 사용자 정보·승인 필요, 요청이 불명확하거나 자동 진행 중단 요청으로 사용자의 답이 있어야만 진행할 수 있으면 계획 담당·단일 대화는 먼저 질문 도구로 묻고, 답을 받으면 같은 턴에서 계속한다. 질문 도구를 쓸 수 없거나 답 없이 끝났을 때만 input으로 멈추고 next에는 필요한 질문을 쓴다. 푸시 승인 대기는 종전대로 input으로 기다린다.");
+  if (contract === 11) instructions = instructions.replace("</paseo-automation-v1>",
+    "현재 대화 위임을 선택한 경우 호스트가 실행 단계로 전달한 지시에 한해 이 대화가 구현을 지휘하고 지정된 자식이 파일을 수정한다. 계획에 riskLevel(low|medium|high)과 단일·병렬의 갈래별 소유 파일을 기록한다. 각 자식의 최초 지시에 호스트가 발급한 배정 식별 줄을 포함하고, 동일 대화에서 실행 결과는 result로, 후속 최종 검증은 검증 지시 수신 후 보고한다.\n</paseo-automation-v1>");
   return gated
     ? instructions.replace(AUTOMATION_OPEN, `${AUTOMATION_OPEN}\n${FEDERATED_ONLY}`)
     : instructions;

@@ -10,6 +10,8 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { choice, fixture } from "../plugin/role-workflow/tests/brainstorm-fixture.mjs";
+import { answerMain } from "../plugin/role-workflow/tests/follow-up-fixture.mjs";
+import { createRepoProbe } from "../plugin/role-workflow/server/git.ts";
 import { WorkflowEngine } from "../plugin/role-workflow/server/engine.ts";
 import { previousBuild } from "../plugin/role-workflow/tests/previous-build.mjs";
 
@@ -21,7 +23,7 @@ const selection = {
   workerChoice: choice, branchDefault: choice, reviewChoice: null, placement: "wait", requestId: "rollback-start",
 };
 const execution = {
-  phase: "executing", generation: 1, assignments: [{ branch: "A", deliveryId: "in-flight-A" }],
+  phase: "verifying", generation: 1, assignments: [{ branch: "A", deliveryId: "verified-A", childId: "joined-A" }],
   evidenceRefs: [],
 };
 
@@ -57,7 +59,6 @@ test("T09 a mixed snapshot survives the previous build's actual updater decision
   mixed.workflows.push(proposed);
   await f.restart(mixed);
   await f.engine.save();
-  const released = JSON.parse(await readFile(f.file, "utf8"));
   assert.deepEqual((await f.engine.db()).workflows.find(w => w.id === proposed.id)?.startSelection, selection);
   await writeFile(path.join(f.dir, "child-work.txt"), "partial child work\n");
   const original = await fingerprints(f.dir);
@@ -71,6 +72,19 @@ test("T09 a mixed snapshot survives the previous build's actual updater decision
   await mkdir(path.dirname(legacy));
   await writeFile(legacy, legacyBackup);
   const openCopy = file => new previous.WorkflowEngine(file, f.port, async () => {}, null);
+  const unguarded = path.join(scratch, "negative", "state.json");
+  await mkdir(path.dirname(unguarded));
+  await writeFile(unguarded, JSON.stringify({ ...JSON.parse(legacyBackup), workflows: [proposed] }));
+  const negative = openCopy(unguarded);
+  try {
+    await negative.list();
+    await negative.save();
+    const [lost] = JSON.parse(await readFile(unguarded)).workflows;
+    assert.equal(lost.contract, 11);
+    assert.equal(lost.startSelection, undefined, "negative control must reproduce the old field loss");
+    assert.equal(lost.delegatedExecution, undefined);
+  } finally { await negative.close(); }
+
   const old = openCopy(legacy);
   try {
     const snapshot = await old.list();
@@ -89,22 +103,28 @@ test("T09 a mixed snapshot survives the previous build's actual updater decision
     "print(json.dumps(busy_workflows(Path(sys.argv[2]))))",
   ].join("\n"), scripts, home], { env: { PATH: process.env.PATH, HOME: home, PASEO_HOME: home } })).stdout);
   const blocked = await busy();
+  assert.ok(blocked.includes(mixed.workflows[0].number), "existing protected delivery must still hold the updater");
   const oldWrites = f.sent.length;
   const mixedState = path.join(copy, "state.json");
   try {
-    if (!blocked.includes(proposed.number)) {
-      // The other workflow may hold the updater separately. Probe again after that independent work ends.
-      await writeFile(mixedState, JSON.stringify({ ...released, workflows: released.workflows.filter(w => w.id === proposed.id) }));
-      assert.deepEqual(await busy(), [], "updater unexpectedly refused the standalone running workflow");
-      const disposable = openCopy(mixedState);
-      try {
-        await disposable.list();
-        await disposable.save();
-      } finally { await disposable.close(); }
-    }
+    // Even when an earlier updater permits rollback, keep both rows and exercise a real old-build write.
+    const disposable = openCopy(mixedState);
+    try {
+      const snapshot = await disposable.list();
+      assert.equal(snapshot.workflows.find(w => w.id === proposed.id).retired, true);
+      const legacyPlanner = { ...f.agents.get("A"), id: "legacy-edit", workspaceId: "legacy-space" };
+      await disposable.enroll(legacyPlanner, f.config, {}, "general", true, 10);
+      await disposable.save();
+      assert.ok(JSON.parse(await readFile(mixedState)).workflows.some(w => w.plan?.id === legacyPlanner.id));
+    } finally { await disposable.close(); }
     const resumed = new WorkflowEngine(mixedState, f.port, async () => {}, null);
     try {
-      const recovered = (await resumed.db()).workflows.find(w => w.id === proposed.id);
+      const restored = (await resumed.db()).workflows;
+      const recovered = restored.find(w => w.id === proposed.id);
+      assert.equal(restored.find(w => w.plan?.id === "legacy-edit")?.contract, 10, "old-build enrollment was lost");
+      const previousTask = restored.find(w => w.id === f.id);
+      assert.equal(previousTask.pending.id, (await f.live()).pending.id);
+      assert.equal(previousTask.execute.id, (await f.live()).execute.id);
       assert.deepEqual(recovered?.startSelection, selection, "rollback recovery lost the selection");
       assert.deepEqual(recovered?.delegatedExecution, execution, "rollback recovery lost the live assignment");
       assert.equal(await readFile(path.join(copy, "child-work.txt"), "utf8"), "partial child work\n");
@@ -113,4 +133,167 @@ test("T09 a mixed snapshot survives the previous build's actual updater decision
     assert.equal(f.sent.length, oldWrites, "rollback replayed an ambiguous delivery");
     assert.deepEqual(await fingerprints(f.dir), original, "the source or protected result generation was modified");
   }
+});
+
+test("T09 an active result generation survives a real previous-build save without replaying the assignment", async t => {
+  const previous = await previousBuild(base);
+  t.after(() => previous.dispose());
+  const f = await fixture(t, { contract: 10 });
+  f.port.readDeliveryTurn = async () => ({ kind: "waiting", reason: "running" });
+  await f.say("", "plan");
+  const holdId = (await f.live()).heldApproval.id;
+  await f.engine.selectPlanReview(f.id, { enabled: false, holdId });
+  assert.equal((await f.engine.selectExecutor(f.id, { ...choice, holdId })).ok, true);
+  const workflow = await f.live();
+  Object.assign(workflow, { contract: 11, startSelection: { ...selection, location: "separate" }, delegatedExecution: execution });
+  await f.engine.save();
+  const receipts = structuredClone(f.sent);
+  const before = await f.state();
+  const marker = /\[result-delivery:v1:(\d+):[0-9a-f]{64}\]$/.exec(before.detail);
+  assert.ok(marker);
+  const generation = path.join(f.dir, "result-delivery", f.id, marker[1] + ".json");
+  const original = await readFile(generation);
+  const protectedRow = JSON.parse(original).workflow;
+  assert.equal(protectedRow.execute.id, workflow.execute.id, "updater lost the protected executor");
+  assert.equal(protectedRow.status, workflow.status, "updater lost the actual protected status");
+  await f.restart(undefined, previous.WorkflowEngine);
+  assert.equal((await f.live()).status, "needs_input");
+  await f.engine.tick();
+  await f.engine.save();
+  assert.deepEqual(await readFile(generation), original, "old build rewrote the protected generation");
+  await f.restart();
+  assert.deepEqual((await f.live()).startSelection, { ...selection, location: "separate" });
+  assert.deepEqual((await f.live()).delegatedExecution, execution);
+  assert.deepEqual(f.sent, receipts);
+});
+
+for (const issue of ["corrupt", "missing"]) test(`T09 a ${issue} checkpoint keeps its guard across restart`, async t => {
+  const f = await fixture(t, { contract: 11 });
+  const row = await f.live();
+  Object.assign(row, { startSelection: selection, delegatedExecution: execution });
+  await f.engine.save();
+  const guard = await f.state();
+  const hash = /\[development-start:v1:([0-9a-f]{64})\]$/.exec(guard.detail)[1];
+  const file = path.join(f.dir, "development-start", f.id, hash + ".json");
+  const original = await readFile(file);
+  if (issue === "missing") await rm(file);
+  else await writeFile(file, JSON.stringify({ ...JSON.parse(original), detail: "changed bytes" }));
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await f.restart();
+    assert.equal((await f.live()).status, "needs_input");
+    assert.match((await f.live()).detail, /복구 기록을 확인/);
+    await f.engine.tick();
+    await f.engine.save();
+    assert.deepEqual(f.sent, []);
+    assert.deepEqual(f.created, []);
+  }
+  await writeFile(file, original);
+  await f.restart();
+  assert.deepEqual((await f.live()).delegatedExecution, execution);
+  // Explicit workflow removal commits before reclaiming its checkpoint.
+  await f.engine.archives.removeUndecided(await f.live());
+  assert.deepEqual((await f.engine.db()).workflows, []);
+  await assert.rejects(readFile(file), { code: "ENOENT" });
+  await f.restart();
+  assert.deepEqual((await f.engine.db()).workflows, []);
+});
+
+test("T09 a failed pointer write leaves the previously committed assignment authoritative", async t => {
+  const f = await fixture(t, { contract: 11 });
+  const row = await f.live();
+  Object.assign(row, { startSelection: selection, delegatedExecution: structuredClone(execution) });
+  await f.engine.save();
+  const before = await readFile(f.file);
+  row.delegatedExecution.generation++;
+  f.engine.store.write = async () => { throw new Error("interrupted state commit"); };
+  await assert.rejects(f.engine.save(), /interrupted state commit/);
+  assert.deepEqual(await readFile(f.file), before);
+  await f.restart();
+  assert.deepEqual((await f.live()).delegatedExecution, execution);
+  assert.deepEqual(f.sent, []);
+  await f.engine.save();
+  assert.equal((await readdir(path.join(f.dir, "development-start", f.id))).length, 1);
+});
+
+test("T09 an actual old writer cannot open an in-flight child assignment and can save again after verified completion", async t => {
+  const previous = await previousBuild(base);
+  t.after(() => previous.dispose());
+  const f = await fixture(t, { contract: 11, mode: "undecided", probe: createRepoProbe() });
+  const git = (...args) => run("git", ["-C", f.dir, "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", ...args]);
+  await git("init", "-q", "-b", "main");
+  await writeFile(path.join(f.dir, ".git/info/exclude"), "*\n!A.txt\n");
+  await git("commit", "--allow-empty", "-qm", "Initial");
+  const worker = { ...choice, provider: "claude" };
+  const branch = { id: "A", title: "A", files: ["A.txt"], dependsOn: [], difficulty: "보통" };
+  const reported = { branch: "A", provider: worker.provider, model: worker.model, effort: worker.thinking, files: branch.files };
+  f.port.currentDelegationAvailable = async () => true;
+  f.port.observeDelegatedChildren = async () => ({ kind: "unavailable", reason: "child still running" });
+  const accepted = await f.engine.startDevelopment(f.id, { ...selection, mode: "single", workerChoice: worker, branchDefault: null });
+  assert.equal(accepted.ok, true, accepted.detail);
+  const reads = async () => JSON.parse(await readFile(f.file));
+  assert.equal((await reads()).version, 1, "a reservation cannot block a quiescent downgrade");
+  const send = f.port.send;
+  let dispatch;
+  f.port.send = async (id, text, messageId) => {
+    if (text.includes("paseo-assignment " + messageId + " A")) {
+      const beforeTransport = await reads();
+      assert.equal(beforeTransport.version, 2);
+      assert.deepEqual(beforeTransport.childWriteDeliveries, { [f.id]: messageId });
+      dispatch = messageId;
+    }
+    await send(id, text, messageId);
+  };
+  await answerMain(f, "plan", "plan", { riskLevel: "low", branches: [branch] });
+  assert.ok(dispatch, "first child dispatch did not run");
+  const competing = { ...f.agents.get("A"), id: "old-competing-writer", workspaceId: "legacy-writer-space" };
+  const refuseOldWriter = async () => {
+    const old = new previous.WorkflowEngine(f.file, f.port);
+    const original = await readFile(f.file);
+    try {
+      await assert.rejects(old.enroll(competing, f.config, {}, "general", true, 10), error =>
+        error.issues?.some(issue => issue.path.join(".") === "version"));
+      await assert.rejects(old.save());
+      assert.deepEqual(await readFile(f.file), original);
+      assert.equal(f.sent.some(item => item.id === competing.id), false);
+    } finally { await old.close(); }
+  };
+  await refuseOldWriter();
+  const state = await reads(), [guard] = state.workflows;
+  const hash = /\[development-start:v1:([0-9a-f]{64})\]$/.exec(guard.detail)[1];
+  const checkpoint = path.join(f.dir, "development-start", f.id, hash + ".json");
+  const original = await readFile(checkpoint);
+  await writeFile(checkpoint, "{}");
+  const damaged = new WorkflowEngine(f.file, f.port);
+  try {
+    await assert.rejects(damaged.list(), /쓰.*보호 기록/);
+    await assert.rejects(damaged.save(), /쓰.*보호 기록/);
+    assert.deepEqual(await reads(), state);
+    await refuseOldWriter();
+  } finally {
+    await damaged.close();
+    await writeFile(checkpoint, original);
+  }
+  await f.restart();
+  f.agents.get("A").status = "idle";
+  const competitor = { ...await f.live(), id: competing.id };
+  assert.equal((await f.engine.busyWriter(competitor))?.id, f.id, "idle parent must reserve its writing child's folder");
+  await writeFile(path.join(f.dir, "A.txt"), "A");
+  await git("add", "--", "A.txt");
+  await git("commit", "-qm", "Child changes");
+  await answerMain(f, "plan", "result", { subagentRuns: [reported] });
+  assert.equal((await reads()).version, 2, "a self-report must not release the write fence");
+  await refuseOldWriter();
+  f.port.observeDelegatedChildren = async () => ({ kind: "observed", children: [{ ...reported, childId: "actual-child-A" }] });
+  await answerMain(f, "plan", "result", { subagentRuns: [reported] });
+  assert.equal((await f.live()).delegatedExecution.assignments[0].childId, "actual-child-A");
+  assert.equal((await reads()).version, 1);
+  assert.equal((await reads()).childWriteDeliveries, undefined);
+  await f.restart(undefined, previous.WorkflowEngine);
+  await f.engine.enroll(competing, f.config, {}, "general", true, 10);
+  await f.engine.save();
+  await f.restart();
+  assert.ok((await f.engine.db()).workflows.some(w => w.plan?.id === competing.id));
+  assert.equal((await f.live()).delegatedExecution.assignments[0].childId, "actual-child-A");
+  assert.equal(f.sent.filter(item => item.messageId === dispatch).length, 1);
 });

@@ -37,6 +37,7 @@ const handlers = {
   'workflow.control': async input => { window.calls.push(input); return { ok: true, status: 'active', detail: '재개' }; },
   'workflow.models': async () => ({ models: [{ id: 'builder', label: 'Builder', thinkingOptions: [{ id: 'high', label: 'High' }] }], error: null }),
   'workflow.review-options': async () => ({ providers: [] }),
+  'workflow.current-delegation-support': async () => ({ supported: false }),
 };
 window.rpc = new Proxy(handlers, { get: (target, name) => target[name] ?? (async input => { window.calls.push({ rpc: name, input }); throw new Error('unexpected ' + String(name)); }) });
 const theme = { colors: { foreground: '#111', foregroundMuted: '#555', border: '#aaa', surface0: '#fff', surface1: '#eee',
@@ -233,4 +234,24 @@ test("T01/T03 a contract 11 start can be cancelled, then submitted once and rest
   assert.equal(await saved.getByRole("button").count(), 0);
   assert.equal(await page.getByTestId("development-start").count(), 0);
   assert.equal(await page.evaluate(() => window.calls.length), 1);
+}));
+
+test("current conversation can start only when that host can observe its children", { timeout: 60_000 }, () => each(async (page, open) => {
+  const row = { id: "host-capability", contract: 11, mode: "undecided", status: "active",
+    plannerAgent: { provider: "codex", model: "builder", thinking: "high" }, startScope: "시험" };
+  for (const supported of [false, true]) {
+    await page.evaluate(value => {
+      window.rpc["workflow.current-delegation-support"] = async () => ({ supported: value });
+    }, supported);
+    await open([{ ...row, id: row.id + "-" + supported }]);
+    const form = page.getByTestId("development-start");
+    await form.getByRole("button", { name: "위임 개발(병렬)", exact: true }).click();
+    const location = form.getByRole("button", { name: "현재 대화", exact: true });
+    assert.equal(await location.isEnabled(), supported);
+    if (supported) {
+      await location.click();
+      await form.getByText("고위험 작업은", { exact: false }).waitFor();
+      await form.getByText("모든 갈래의 하위 에이전트", { exact: true }).waitFor();
+    }
+  }
 }));

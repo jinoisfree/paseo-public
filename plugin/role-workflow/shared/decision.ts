@@ -11,6 +11,7 @@ import {
 
 export const decisionSchema = z
   .object({
+    riskLevel: z.enum(["low", "medium", "high"]).optional(),
     executorThinking: z
       .string()
       .regex(/^[A-Za-z0-9_.-]{1,40}$/)

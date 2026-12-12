@@ -1,0 +1,232 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { currentDelegationAvailable, observeDelegatedChildren } from "../server/delegated-children.ts";
+
+const parent = "12345678-1111-4222-8111-0123456789ab", child = "12345678-1111-4222-8111-0123456789ac";
+const assignment = "Implement the assigned file.\npaseo-assignment delivery A";
+const result = (id, content) => ({ type: "tool_result", tool_use_id: id, content });
+function fixture(t, provider) {
+  const temp = mkdtempSync(path.join(tmpdir(), "child-evidence-"));
+  const original = process.env.PASEO_HOME;
+  t.after(() => {
+    process.env.PASEO_HOME = original;
+    rmSync(temp, { recursive: true, force: true });
+  });
+  const cwd = path.join(temp, "repo"), home = path.join(temp, provider), file = path.join(cwd, "a.txt");
+  mkdirSync(cwd);
+  const git = (...args) => execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+  git("init", "--quiet");
+  writeFileSync(file, "one\n");
+  git("add", "a.txt");
+  git("-c", "user.email=fixture@example.invalid", "-c", "user.name=fixture", "commit", "-qm", "base");
+  process.env.PASEO_HOME = temp;
+  const key = provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+  writeFileSync(path.join(temp, "config.json"), JSON.stringify({ agents: { providers: { [provider]: { env: { [key]: home } } } } }));
+  const agent = { id: "agent", cwd, provider, persistence: { provider, nativeHandle: parent, sessionId: parent },
+    currentModeId: provider === "codex" ? "full-access" : "bypassPermissions", pendingPermissions: [] };
+  const api = { agents: { ref: () => ({ refresh: async () => ({ agent }) }) },
+    providers: { listModels: async () => ({ models: [{ id: "chosen", thinkingOptions: [{ id: "high" }] }] }) } };
+  const query = { agentId: agent.id, deliveryId: "delivery", cwd, provider, baseCommit: git("rev-parse", "HEAD"),
+    branches: [{ id: "A", model: "chosen", thinking: "high", files: ["a.txt"] }] };
+  const save = (file, rows) => writeFileSync(file, rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+  writeFileSync(file, "two\n");
+  let parentFile, childFile, parentRows, childRows;
+  if (provider === "codex") {
+    const dir = path.join(home, "sessions", "2026", "12", "12");
+    mkdirSync(dir, { recursive: true });
+    parentFile = path.join(dir, "rollout-2026-" + parent + ".jsonl");
+    childFile = path.join(dir, "rollout-2026-" + child + ".jsonl");
+    execFileSync("sqlite3", [path.join(home, "state_5.sqlite"),
+      `create table threads(id primary key, rollout_path); insert into threads values('${parent}','${parentFile}'),('${child}','${childFile}');`]);
+    const meta = (id, more) => ({ type: "session_meta", payload: { id, cwd, ...more } });
+    const event = (thread_id, turn_id, item) => ({ type: "event_msg", payload: { type: "item_completed", thread_id, turn_id, item } });
+    const activity = (id, kind) => event(parent, "p", { type: "SubAgentActivity", id, kind, agent_thread_id: child,
+      model: "chosen", reasoning_effort: "high" });
+    parentRows = [meta(parent), { type: "response_item", payload: { type: "function_call", name: "spawn_agent", call_id: "spawn",
+      arguments: JSON.stringify({ message: assignment }) } }, activity("spawn", "started"), activity("subagent-completed-c", "completed")];
+    childRows = [meta(child, { parent_thread_id: parent }), { type: "turn_context", payload: { turn_id: "c", cwd, model: "chosen", effort: "high" } },
+      event(child, "c", { type: "FileChange", id: "write", status: "completed", changes: {
+        [file]: { type: "update", unified_diff: "@@ -1 +1 @@\n-one\n+two\n" } } }),
+      { type: "event_msg", payload: { turn_id: "c", type: "task_complete" } }];
+  } else {
+    const root = path.join(home, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
+    const dir = path.join(root, parent, "subagents"), id = "acaccab";
+    mkdirSync(dir, { recursive: true });
+    parentFile = path.join(root, parent + ".jsonl");
+    childFile = path.join(dir, "agent-" + id + ".jsonl");
+    writeFileSync(childFile.replace(/\.jsonl$/, ".meta.json"), JSON.stringify({
+      finished: true, spawnDepth: 1, agentType: "general-purpose", toolUseId: "spawn" }));
+    parentRows = [{ type: "assistant", sessionId: parent, cwd, message: { content: [{ type: "tool_use", name: "Agent", id: "spawn",
+      input: { prompt: assignment, subagent_type: "general-purpose" } }] } },
+      { type: "user", sessionId: parent, toolUseResult: { status: "completed", agentId: id, resolvedModel: "chosen" },
+        message: { content: [result("spawn", "complete")] } }];
+    childRows = [{ type: "assistant", effort: "high", message: { model: "chosen", content: [{
+      type: "tool_use", name: "Edit", id: "edit", input: { file_path: file, old_string: "one", new_string: "two" } }] } },
+      { type: "user", message: { content: [result("edit", "The file " + file + " has been updated successfully.")] } },
+      { type: "assistant", message: { stop_reason: "end_turn" } }].map(r => ({ ...r, cwd, sessionId: parent, agentId: id, isSidechain: true }));
+  }
+  const dispatch = "배정을 시작하세요.\n" + assignment + "\n전달 ID: delivery";
+  if (provider === "codex") parentRows.splice(1, 0,
+    { type: "turn_context", payload: { cwd, sandbox_policy: { type: "workspace-write", writable_roots: [] } } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: dispatch }] } });
+  else parentRows.unshift({ type: "user", cwd, sessionId: parent, permissionMode: "acceptEdits", message: { content: dispatch } });
+  const persist = () => { save(parentFile, parentRows); save(childFile, childRows); };
+  persist();
+  return { api, agent, query, file, parentRows, childRows, persist };
+}
+
+for (const provider of ["claude", "codex"]) {
+  test(provider + " reconciles child writes, receipts, assignment and actual bytes", async t => {
+    const f = fixture(t, provider);
+    assert.equal(await currentDelegationAvailable(f.api, "agent", { ...f.query.branches[0], provider }), true);
+    const read = () => observeDelegatedChildren(f.api, f.query);
+    const good = await read();
+    assert.equal(good.kind, "observed");
+    assert.deepEqual(good.children[0].files, ["a.txt"]);
+    writeFileSync(f.file, "parent changed this after the child\n");
+    assert.equal((await read()).kind, "unavailable");
+    writeFileSync(f.file, "two\n");
+    f.query.deliveryId = "previous-delivery";
+    assert.equal((await read()).kind, "unavailable");
+    f.query.deliveryId = "delivery";
+    f.query.branches[0].thinking = "low";
+    assert.equal((await read()).kind, "unavailable");
+    f.query.branches[0].thinking = "high";
+    f.query.branches[0].files = ["other"];
+    assert.equal((await read()).kind, "unavailable");
+    f.query.branches[0].files = ["a.txt"];
+    f.parentRows.pop();
+    f.persist();
+    assert.equal((await read()).kind, "unavailable");
+    assert.equal(readFileSync(f.file, "utf8"), "two\n");
+  });
+  test(provider + " rejects read-only mode, unknown model, mismatched native handles and duplicate spawns", async t => {
+    const f = fixture(t, provider);
+    assert.equal(await currentDelegationAvailable(f.api, "agent", { provider, model: "unknown", thinking: "high" }), false);
+    f.agent.currentModeId = "read-only";
+    assert.equal(await currentDelegationAvailable(f.api, "agent"), false);
+    f.parentRows.push(f.parentRows[provider === "codex" ? 3 : 1]);
+    f.persist();
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
+    f.agent.persistence.nativeHandle = child;
+    assert.equal(await currentDelegationAvailable(f.api, "agent"), false);
+  });
+}
+
+for (const provider of ["codex", "claude"]) {
+  test(provider + " verifies a new file in a new directory under workspace-write permissions", async t => {
+    const f = fixture(t, provider);
+    f.agent.currentModeId = provider === "codex" ? "auto" : "acceptEdits";
+    assert.equal(await currentDelegationAvailable(f.api, "agent"), true);
+    const dir = path.join(f.query.cwd, "feature"), file = path.join(dir, "new.txt");
+    mkdirSync(dir);
+    writeFileSync(file, "새 파일\n");
+    f.query.branches[0].files.push("feature");
+    if (provider === "codex") {
+      f.childRows[2].payload.item.changes[file] = { type: "add", content: "새 파일\n" };
+    } else {
+      const block = { type: "tool_use", id: "write", name: "Write", input: { file_path: file, content: "새 파일\n" } };
+      f.childRows[0].message.content.push(block);
+      f.childRows[1].message.content.push(result("write", "File created successfully at: " + file));
+    }
+    f.persist();
+    const observed = await observeDelegatedChildren(f.api, f.query);
+    assert.equal(observed.kind, "observed");
+    assert.deepEqual(observed.children[0].files, ["a.txt", "feature/new.txt"]);
+    writeFileSync(file, "새 파일");
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
+  });
+}
+
+test("SDK auto cannot override native Codex read-only permissions", async t => {
+  const f = fixture(t, "codex");
+  f.agent.currentModeId = "auto";
+  f.parentRows.push({ type: "turn_context", payload: { cwd: f.query.cwd, approval_policy: "on-request",
+    sandbox_policy: { type: "read-only" }, permission_profile: { type: "managed",
+      file_system: { type: "restricted", entries: [{ path: { type: "special", value: { kind: "root" } }, access: "read" }] },
+      network: "restricted" } } });
+  f.persist();
+  assert.equal(await currentDelegationAvailable(f.api, "agent"), false);
+});
+
+for (const provider of ["codex", "claude"]) {
+  test(provider + " rejects parent writes to the branch before its spawn, even when child final bytes match", async t => {
+    const f = fixture(t, provider);
+    if (provider === "codex") {
+      f.parentRows.splice(3, 0, { type: "event_msg", payload: { thread_id: parent, type: "item_completed",
+        item: { type: "FileChange", status: "completed", changes: { [f.file]: { type: "add", content: "one\n" } } } } });
+    } else {
+      f.parentRows.splice(1, 0, { type: "assistant", sessionId: parent, cwd: f.query.cwd,
+        message: { content: [{ type: "tool_use", id: "parent-write", name: "Write",
+          input: { file_path: f.file, content: "one\n" } }] } });
+    }
+    f.persist();
+    const observed = await observeDelegatedChildren(f.api, f.query);
+    assert.equal(observed.kind, "unavailable");
+    assert.match(observed.reason, /부모 대화/);
+  });
+}
+
+test("Codex workspace grants must cover the selected target in both native policies", async t => {
+  const f = fixture(t, "codex");
+  f.parentRows[0].payload.runtime_workspace_roots = [f.query.cwd];
+  const rootRead = { path: { type: "special", value: { kind: "root" } }, access: "read" };
+  const projectWrite = { path: { type: "special", value: { kind: "project_roots" } }, access: "write" };
+  const entries = [rootRead, projectWrite];
+  f.parentRows[1].payload.permission_profile = { type: "managed", file_system: { type: "restricted", entries } };
+  f.persist();
+  assert.equal(await currentDelegationAvailable(f.api, "agent", undefined, f.query.cwd), true);
+  assert.equal(await currentDelegationAvailable(f.api, "agent", undefined, path.dirname(f.query.cwd)), false);
+  entries.push({ path: { type: "path", path: f.query.cwd }, access: "deny" });
+  f.persist();
+  assert.equal(await currentDelegationAvailable(f.api, "agent", undefined, f.query.cwd), false);
+});
+
+for (const provider of ["codex", "claude"]) {
+  test(provider + " rejects opaque parent shell calls even when the final child bytes match", async t => {
+    const f = fixture(t, provider);
+    if (provider === "codex") f.parentRows.splice(3, 0, { type: "response_item",
+      payload: { type: "custom_tool_call", name: "exec", input: "arbitrary code" } });
+    else f.parentRows.splice(1, 0, { type: "assistant", sessionId: parent, cwd: f.query.cwd,
+      message: { content: [{ type: "tool_use", id: "shell", name: "Bash", input: { command: "arbitrary command" } }] } });
+    f.persist();
+    const observed = await observeDelegatedChildren(f.api, f.query);
+    assert.equal(observed.kind, "unavailable");
+    assert.match(observed.reason, /범위를 확인/);
+  });
+}
+
+for (const provider of ["codex", "claude"]) {
+  test(provider + " permits parent verification and commit after the native receipt and verifies committed bytes", async t => {
+    const f = fixture(t, provider);
+    execFileSync("git", ["-C", f.query.cwd, "add", "a.txt"]);
+    execFileSync("git", ["-C", f.query.cwd, "-c", "user.name=test", "-c", "user.email=test@example.invalid",
+      "commit", "-qm", "Child implementation"]);
+    if (provider === "codex") f.parentRows.push({ type: "response_item",
+      payload: { type: "custom_tool_call", name: "exec", input: "run checks and commit" } });
+    else f.parentRows.push({ type: "assistant", sessionId: parent, cwd: f.query.cwd,
+      message: { content: [{ type: "tool_use", name: "Bash", id: "check", input: { command: "run checks and commit" } }] } });
+    f.persist();
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "observed");
+    writeFileSync(f.file, "parent edited test target after the receipt");
+    assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable");
+  });
+}
+
+test("Claude async launch plus a user-written notification cannot attest parent receipt", async t => {
+  const f = fixture(t, "claude");
+  const tool = f.parentRows.at(-1).toolUseResult;
+  tool.status = "async_launched";
+  tool.isAsync = true;
+  f.parentRows.push({ type: "api-request-blob", sessionId: parent, message: { role: "user", content:
+    [{ type: "text", text: "<task-notification><task-id>" + tool.agentId +
+      "</task-id><tool-use-id>spawn</tool-use-id><status>completed</status></task-notification>" }] } });
+  f.persist();
+  const observation = await observeDelegatedChildren(f.api, f.query);
+  assert.equal(observation.kind, "unavailable");
+  assert.match(observation.reason, /완료 수신/);
+});

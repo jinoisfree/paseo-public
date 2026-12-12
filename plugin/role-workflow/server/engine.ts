@@ -1,6 +1,8 @@
-import { CURRENT_DELEGATION_PROVIDERS, delegatedExecutionSchema, startSelectionSchema, type StartSelection } from "../shared/development-start";
+import { isFullOid } from "../shared/git-oid";
+import type { DelegatedChildQuery, DelegatedChildObservation } from "./delegated-children";
+import { delegatedExecutionSchema, startSelectionSchema, type StartSelection } from "../shared/development-start";
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { MAX_RUN_REPAIRS, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
+import { MAX_RUN_REPAIRS, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, within, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { observeSubagentTiming } from "./subagent-timing";
@@ -49,6 +51,7 @@ import {
 import { executorDefaults, oppositeProvider } from "../shared/assignment";
 import { requestsWorkflowResume, requestsBrainstorm, normalizeModeLabel, modeLabels, workflowRequestedMode, workflowRequestedLabel } from "../shared/mode-request";
 import { JsonStore } from "./store";
+import { DevelopmentStartCheckpoints, startCheckpointMarker } from "./development-start-checkpoint";
 import { ManagedPushRunner } from "./managed-push";
 import { managedPushSchema, type ManagedPush } from "../shared/managed-push";
 import type { RepoProbe } from "./git";
@@ -405,6 +408,7 @@ function describeExecutionStart(w: Workflow) {
     w.planReview.stage === "reviewing" || w.planReview.stage === "revising" ? "planReview"
       : placement?.stage === "waiting" ? "waiting"
       : placement?.stage === "choice" ? "choosing"
+      : directing(w) && w.status === "active" ? w.pending?.stage === "queued" ? "starting" : "running"
       : w.execute?.workspaceId && (pending?.stage === "sent" || (w.phase === "execute" && w.status === "active" && !w.pending)) ? "running"
       : !w.execute?.workspaceId && pending?.stage === "queued" ? "starting"
       : reserved ? "reserved"
@@ -489,7 +493,9 @@ const guardId = (id: string, role: Role) => `rollback-guard:${id}:${role}`;
 const databaseSchema = z.object({
   /** An earlier build's inline parallel runtime; kept verbatim, never read. */
   parallelRuntime: z.unknown().optional(),
-  version: z.literal(1),
+  version: z.union([z.literal(1), z.literal(2)]),
+  // Actual current-planner dispatches whose children have not all returned verified results.
+  childWriteDeliveries: z.record(z.string().min(1), z.string().min(1)).optional(),
   // Counts one-time conversions of stored flows; see migrate().
   revision: z.number().int().nonnegative().default(0),
   // The last number given out before numbering went per project; kept for the earlier version.
@@ -506,7 +512,8 @@ const databaseSchema = z.object({
       ? { ...raw, ...raw.planReviewRuntime } : raw;
   }, workflowSchema)),
   archives: z.array(archiveEntrySchema).max(500).default([]),
-});
+}).refine(db => (db.version === 2) === (Object.keys(db.childWriteDeliveries ?? {}).length > 0),
+  "자식 쓰기 보호 기록과 상태 형식이 다릅니다.");
 export type Database = z.infer<typeof databaseSchema>;
 export interface Snapshot {
   id: string;
@@ -563,7 +570,16 @@ type DeliveryFailure = { message: string; code?: string; observedAt?: number };
 export type WaitCard =
   | { id: string; kind: "follow-up-wait"; data: z.infer<typeof followUpWaitCardSchema> }
   | { id: string; kind: "push-approval"; data: z.infer<typeof pushApprovalCardSchema> };
+function directsChildren(w: Workflow) {
+  return w.contract === 11 && w.startSelection?.location === "current" && w.startSelection.mode !== "simple";
+}
+function directing(w: Workflow) {
+  return directsChildren(w) && w.phase === "execute" && w.delegatedExecution?.phase === "executing";
+}
+
 export interface WorkflowPort {
+  currentDelegationAvailable?(agentId: string, pick?: NonNullable<StartSelection["workerChoice"]>): Promise<boolean>;
+  observeDelegatedChildren?(query: DelegatedChildQuery): Promise<DelegatedChildObservation>;
   reviewerModes?(provider: "codex" | "claude", cwd: string): Promise<{ enabled: boolean; modes: string[] }>;
   federationAvailability?(cwd?: string): Promise<{ available: boolean; reason: string | null }>;
   models?(provider: "codex" | "claude", cwd: string): Promise<readonly ExecutorModel[]>;
@@ -635,6 +651,7 @@ export interface NotificationEvent {
   workspaceId: string;
 }
 
+const UNVERIFIED_PUSH_NOTICE = "최초 계획 담당이 구현 결과, 변경본, 시험 로그, 판정 보고서를 검증한 뒤 푸시를 요청하세요.";
 const REVIEW =
   "구현 결과를 검토하세요. 규칙 30-verification 3.2–7절에 따라 handoff·impl-report와 실제 변경 파일·시험을 직접 확인하고, 설계 적합성(4.2)을 따로 판정한 뒤 작업 문서 폴더에 verdict.md를 쓰세요. 완료 조건 충족 시 complete, 부분 완료·미완료면 원인을 분류해 구체적 수정 계획과 함께 plan을 반환하세요.";
 const REPAIR = "작업을 다시 하지 말고, 직전 응답의 결과를 그대로 반영한 상태 블록만 출력하세요.";
@@ -668,6 +685,16 @@ function slimConfig(config: PaseoAgentConfig): PaseoAgentConfig {
     ...(config.modeId ? { modeId: config.modeId } : {}),
     ...(config.thinkingOptionId ? { thinkingOptionId: config.thinkingOptionId } : {}),
   };
+}
+function validateChildWriteOwners(db: Database) {
+  for (const [id, delivery] of Object.entries(db.childWriteDeliveries ?? {})) {
+    const job = db.workflows.find(w => w.id === id);
+    const assignments = job?.delegatedExecution?.assignments;
+    if (!job || !directsChildren(job) || !assignments?.length ||
+        !assignments.every(a => a.deliveryId === delivery)) {
+      throw new Error("자식 쓰기 보호 기록의 작업과 배정을 복구할 수 없습니다. 상태 원본을 보존합니다.");
+    }
+  }
 }
 function migrate(db: Database): Database {
   for (const w of db.workflows) {
@@ -795,6 +822,7 @@ export class WorkflowEngine {
   // The conversation that last reported a push approval wait, by task; after a restart the planner is assumed.
   private readonly pushReporters = new Map<string, string>();
   private savedDatabase: string | undefined;
+  private readonly startCheckpoints: DevelopmentStartCheckpoints;
   private readonly savedHandoffs = new Map<string, string>();
   private readonly scopeCache = new Map<string, Promise<string>>();
   private readonly managedRunner: ManagedPushRunner;
@@ -939,6 +967,7 @@ export class WorkflowEngine {
     bindWorkspaceLifecycle(this.lifecycle, { db: () => this.db(), cleanupReadiness: w => this.worktreeCleanup.verifyForArchive(w) });
     this.managedRunner =
       managedRunner ?? new ManagedPushRunner(path.join(path.dirname(file), "pushes"));
+    this.startCheckpoints = new DevelopmentStartCheckpoints(path.join(path.dirname(file), "development-start"));
     this.resultJournal = new ResultDeliveryJournal(path.join(path.dirname(file), "result-delivery"));
     this.store = new JsonStore<Database>(
       file,
@@ -969,7 +998,10 @@ export class WorkflowEngine {
       .read()
       .then(db => this.restoreResultDeliveries(db))
       .then(db => this.restoreFollowUps(db))
-      .then(migrate)
+      .then(db => {
+        validateChildWriteOwners(db);
+        return migrate(db);
+      })
       .catch((error: unknown) => {
         this.loading = null;
         throw error;
@@ -998,11 +1030,31 @@ export class WorkflowEngine {
   private async pruneResultDelivery(id: string, active?: StagedResultDelivery) {
     await this.resultJournal.prune(id, active).catch(error => console.error("role-workflow: result-delivery cleanup:", error));
   }
+  private async openStartCheckpoint(guard: Workflow) {
+    const marker = startCheckpointMarker.exec(guard.detail);
+    if (!marker || guard.contract !== 11 || guard.plan?.id !== guardId(guard.id, "plan"))
+      throw new Error("개발 시작 복구 작업 표지가 다릅니다.");
+    const restored = workflowSchema.parse(await this.startCheckpoints.read(guard.id, marker[1]));
+    if (restored.id !== guard.id || restored.contract !== 11 || !restored.startSelection ||
+        restored.projectId !== guard.projectId || restored.cwd !== guard.cwd || inertRecord(restored))
+      throw new Error("개발 시작 복구 기록의 작업이 다릅니다.");
+    return restored;
+  }
   private async restoreResultDeliveries(db: Database) {
     for (let i = 0; i < db.workflows.length; i++) {
       const w = db.workflows[i];
       if (!hasResultDeliveryMarker(w.detail)) {
-        if (!retiredParallel(w)) {
+        if (w.contract === 11 && !w.startSelection && w.detail.includes("[development-start:")) {
+          try {
+            if (w.status !== "needs_input" || w.execute || w.pending || w.inbox)
+              throw new Error("개발 시작 대기 행이 다릅니다.");
+            db.workflows[i] = await this.openStartCheckpoint(w);
+          } catch {
+            const marker = w.detail.slice(w.detail.indexOf("[development-start:"));
+            db.workflows[i] = this.resultDeliverySafeWait(w, marker, `개발 시작 복구 기록을 확인하세요. ${marker}`);
+          }
+        }
+        if (!retiredParallel(db.workflows[i])) {
           const history = await this.resultJournal.history(w.id);
           this.coordinationHistory.set(w.id, history.flatMap(record => record.coordination.items));
           await this.pruneResultDelivery(w.id);
@@ -1011,7 +1063,9 @@ export class WorkflowEngine {
       }
       try {
         const { delivery, workflow, staged } = await this.resultJournal.read(w.id, w.detail);
-        const restored = workflowSchema.parse(workflow);
+        const inner = workflowSchema.parse(workflow);
+        const restored = inner.contract === 11 && !inner.startSelection && inner.detail.includes("[development-start:")
+          ? await this.openStartCheckpoint(inner) : inner;
         const pending = restored.pending;
         if (restored.id !== w.id || retiredParallel(restored) || !restored.plan || restored.execute?.id !== delivery.agentId ||
           w.plan?.id !== guardId(w.id, "plan") || w.plan.workspaceId !== null || w.plan.config.provider !== restored.plan.config.provider ||
@@ -1158,6 +1212,12 @@ export class WorkflowEngine {
     const plan = w.subagents?.plan;
     const ids = (d.branches ?? []).map(row => row && typeof row === "object" && !Array.isArray(row) ? String((row as { id?: unknown }).id ?? "") : "");
     if (plan && d.branches && !same(ids, plan.branches.map(row => row.id))) reasons.push({ kind: "branches", text: "갈래 구성이 바뀝니다." });
+    if (directsChildren(w) && plan && d.branches) {
+      const revised = subagentPlanProblem(d);
+      if ("plan" in revised && revised.plan.branches.some(b => b.files.some(file =>
+        !plan.branches.find(original => original.id === b.id)?.files.some(owner => within(owner, file)))))
+        reasons.push({ kind: "branches", text: "이전에 승인한 갈래의 소유 경로가 확장됩니다." });
+    }
     return reasons;
   }
   /** Whether the flow the reviewed plan targets can take its instruction now; `limit` explains a hold by the cycle limit. */
@@ -1174,7 +1234,9 @@ export class WorkflowEngine {
   /** Hands the passed plan to the flow's own path; true only when the executor's instruction is really queued. */
   private async followUpEnact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean> {
     await this.plan(w, d, `${d.summary}\n${d.handoff}\n검증:\n${d.checks.join("\n")}`, inbox, false);
-    const queued = w.pending?.role === "execute" && w.pending.prompt.startsWith(d.next);
+    const queued = directsChildren(w)
+      ? w.pending?.role === "plan" && w.pending.instruction && w.pending.prompt.includes(d.next)
+      : w.pending?.role === "execute" && w.pending.prompt.startsWith(d.next);
     // The executor's text carries the fixed copies; the flow still compares against the planner's own instruction.
     if (queued) w.lastInstruction = instruction;
     return queued;
@@ -1289,6 +1351,7 @@ export class WorkflowEngine {
   }
   private async save() {
     const db = await this.db();
+    validateChildWriteOwners(db);
     const events: NotificationEvent[] = [];
     const marked: [Workflow, Workflow["notifiedStatus"]][] = [];
     const markedWaits = this.markWriterWaits(db, events);
@@ -1327,16 +1390,30 @@ export class WorkflowEngine {
     for (const w of pickers) w.pickerPosted = true;
     const authorities: Record<string, FollowUpAuthority> = {};
     const stagedDeliveries: StagedResultDelivery[] = [];
+    const stagedStarts = new Map<string, string>();
     const roots = db.workflows.filter(w => !w.parentId);
     const persisted = { ...db, settings: this.frozenSettings, workflows: (await Promise.all(roots.map(async w => {
       // A retired parallel task is written back exactly as it was read; its runtime files are never touched.
       if (inertRecord(w)) return w;
       const delivery = this.resultDeliveries.get(w.id);
-      if (delivery) {
-        const staged = await this.resultJournal.stage(delivery, delivery.ended ? { id: w.id } : withoutEmptyOptionals(w));
-        stagedDeliveries.push(staged);
-        if (!delivery.ended) return this.resultDeliverySafeWait(w, resultDeliveryMarker(staged.pointer));
+      let startGuard: Workflow | undefined;
+      if (w.contract === 11 && w.startSelection) {
+        const hash = await this.startCheckpoints.stage(withoutEmptyOptionals(w));
+        stagedStarts.set(w.id, hash);
+        const marker = `[development-start:v1:${hash}]`;
+        startGuard = this.resultDeliverySafeWait(w, marker, `개발 시작 작업은 지원 버전에서 이어집니다. ${marker}`);
+        delete startGuard.startSelection;
+        delete startGuard.delegatedExecution;
       }
+      if (delivery) {
+        // Old updaters inspect status and executor on the inner result generation. Old engines
+        // reject its retired planner, leaving both the journal pointer and start checkpoint intact.
+        const inner = startGuard ? { ...startGuard, execute: w.execute, status: w.status } : withoutEmptyOptionals(w);
+        const staged = await this.resultJournal.stage(delivery, delivery.ended ? { id: w.id } : inner);
+        stagedDeliveries.push(staged);
+        if (!delivery.ended) return this.resultDeliverySafeWait(startGuard ?? w, resultDeliveryMarker(staged.pointer));
+      }
+      if (startGuard) return startGuard;
       if (this.followUpRuntime(w)) {
         authorities[w.id] = this.followUpAuthority(w);
         return this.followUpSafeWait(w);
@@ -1366,6 +1443,8 @@ export class WorkflowEngine {
           this.savedAuthorityIds.add(id);
         }
         await this.store.write(persisted as Database);
+        await this.startCheckpoints.committed(stagedStarts, new Set(roots.map(w => w.id)))
+          .catch(error => console.error("role-workflow: development-start cleanup:", error));
         for (const [id, record] of Object.entries(authorities)) {
           this.savedAuthorities.set(id, structuredClone(record));
           await rm(this.authorityPredecessorStore(id).file, { force: true })
@@ -1900,11 +1979,24 @@ export class WorkflowEngine {
       this.newPushPhase(w);
   }
   private needsFinalDevelopmentReview(w: Workflow) {
-    return w.contract === 11 && w.mode === "federated" &&
-      (w.delegatedExecution?.phase !== "verifying" || !w.delegatedExecution.evidenceRefs.length);
+    return w.contract === 11 && (w.mode === "undecided" || w.mode === "federated" &&
+      (w.delegatedExecution?.phase !== "verifying" || !w.delegatedExecution.evidenceRefs.length));
   }
 
   private async verifiedDevelopmentTargets(w: Workflow, targets: PushTarget[]) {
+    if (directsChildren(w)) {
+      if (!targets.length) return false;
+      const cwd = await resolvedFolder(workFolder(w));
+      const expected = w.delegatedExecution?.implementationCommit;
+      const snapshot = await this.probe?.snapshot(cwd).catch(() => null);
+      if (!expected || !snapshot || snapshot.head !== expected || snapshot.incomplete || snapshot.dirty.length) return false;
+      const checkedRoots = await Promise.all(w.verification.filter(item => item.state === "matched" && item.commit === expected)
+        .map(item => resolvedFolder(item.cwd)));
+      if (!checkedRoots.includes(cwd)) return false;
+      for (const target of targets) {
+        if (await resolvedFolder(path.resolve(w.cwd, target.repository)) !== cwd || target.commit !== expected) return false;
+      }
+    }
     if (!targets.length) return true;
     const repository = async (directory: string) => {
       const root = await this.probe?.repository?.(directory).catch(() => null);
@@ -1918,6 +2010,61 @@ export class WorkflowEngine {
       if (!root || !records.some(item => item.root === root && item.commit === commit)) return false;
     }
     return true;
+  }
+
+  private developmentReviewGuide(w: Workflow) {
+    const condition = directsChildren(w) ? "자체 점검" :
+      w.execute?.config.provider === w.plan?.config.provider ? "단일 모델" : "교차 모델";
+    return [
+      "검토한 커밋은 재커밋·amend하지 마세요. git rev-parse HEAD와 git status --porcelain을 확인하고, 실제 검사 로그와 존재하는 verdict.md를 읽으세요. 로그가 없으면 원래 검사를 실행해 실제 출력과 종료 코드를 남기세요.",
+      "푸시 승인 요청은 input 상태 블록에 verification, pushTargets, verdict를 함께 넣으세요. checks는 요약입니다. cwd는 검사한 저장소 루트, logPath는 그 cwd 기준의 실제 로그 상대 경로입니다. verification.commit과 pushTargets.commit은 검증한 동일한 전체 해시입니다.",
+      `필드 예시(꺾쇠를 실제 값으로 바꾸세요): {"verification":[{"command":"<실행한 검사>","cwd":"<저장소 루트>","commit":"<전체 해시>","exitCode":0,"logPath":"<로그 상대 경로>","criterion":"<검사한 조건>"}],"pushTargets":[{"repository":"<저장소 루트>","remote":"<원격>","branch":"<브랜치>","commit":"<전체 해시>"}],"verdict":{"path":"<실제 verdict.md>","judgement":"완료","condition":"${condition}"}}`,
+      "호스트가 증거와 대상을 대조한 뒤 사용자에게 푸시 승인을 표시합니다. 검사 실패나 실제 사용자 결정이 필요하면 해당 이유로 input을 제출하세요.",
+    ].join("\n");
+  }
+
+  private finalPushRequest(d: Decision, text: string) {
+    if (d.status !== "input") return false;
+    if (/\/push\b|푸시\s*대상\s*확인/.test(d.next) || pushPending(d.next)) return true;
+    if (/[?？]/.test(d.next)) return false;
+    return pushPending(text);
+  }
+
+  private repairFinalApproval(w: Workflow, reason: string) {
+    const final = w.delegatedExecution!;
+    w.pushApprovalPending = false;
+    w.asker = null;
+    w.artifactNotice = reason;
+    if (directsChildren(w) && final.riskLevel === "high" || w.verification.some(item => item.state === "failed") ||
+        (final.reviewRepairs ?? 0) >= 2) {
+      w.status = "needs_input";
+      this.touch(w, "최종 검증 중단 · " + reason);
+    } else {
+      final.reviewRepairs = (final.reviewRepairs ?? 0) + 1;
+      w.status = "active";
+      this.queue(w, "plan", reason + "\n" + this.developmentReviewGuide(w), "review");
+      this.touch(w, `계획 담당에게 최종 검증 기록 정정을 요청했습니다 (${final.reviewRepairs}/2). ${reason}`);
+    }
+  }
+
+  private async finalReviewProblem(w: Workflow, d: Decision, targets: PushTarget[]) {
+    const current = directsChildren(w);
+    if (current && w.delegatedExecution?.riskLevel === "high") return "고위험 구현의 독립 최종 검증이 필요합니다.";
+    if (!d.verification?.length) return "상태 블록에 구조화된 verification 검사 기록이 없습니다.";
+    const issue = w.verification.find(item => item.state !== "matched");
+    if (issue) return issue.detail;
+    if (current && (!d.pushTargets?.length || !targets.length)) return "상태 블록에 검증할 pushTargets가 없습니다.";
+    if (current && d.verdict?.condition !== "자체 점검") return "현재 대화의 최종 점검을 verdict.condition에 자체 점검으로 기록하세요.";
+    const verdict = await verdictProblem(w.cwd, d.verdict);
+    if (verdict) return verdict;
+    if (current) {
+      if (!w.subagents || !w.delegatedExecution || !["low", "medium"].includes(w.delegatedExecution.riskLevel ?? "") ||
+          !w.delegatedExecution.assignments.length || w.delegatedExecution.assignments.some(a => !a.childId))
+        return "확인된 자식 배정과 계획 위험도 기록이 필요합니다.";
+      const problems = await this.checkDelegatedChildren(w, subagentRuns(w.subagents), true);
+      if (problems.length) return problems.join(" ");
+    }
+    return await this.verifiedDevelopmentTargets(w, targets) ? "" : "검사한 커밋·저장소와 푸시 대상이 일치하지 않습니다.";
   }
 
   /** Records evidence, never executes reported commands or interprets a report as approval. */
@@ -1948,19 +2095,26 @@ export class WorkflowEngine {
     const readOnlyReview = isReadOnlyReview(w, agentId, decision, evidence);
     const development = w.contract === 11 && w.mode === "federated";
     const finalReview = development && w.phase === "review" && w.delegatedExecution?.phase === "verifying" &&
-      w.plan?.id === agentId && !!w.lastResult && !!decision && ["input", "complete"].includes(decision.status);
-    if (decision?.verification && finalReview)
+      w.plan?.id === agentId && !!w.lastResult && !!decision && (decision.status === "complete" ||
+        decision.status === "input" && (!!decision.verification?.length || this.finalPushRequest(decision, text)));
+    if (finalReview)
       w.verification = await Promise.all(
-        decision.verification.map((item) => inspectVerification(this.probe, w.cwd, item)),
+        (decision?.verification ?? []).map((item) => inspectVerification(this.probe, w.cwd, item)),
       );
     if (development && w.delegatedExecution) {
       if (evidence?.changed || progress === "active" || progress === "plan" || finalReview)
         w.delegatedExecution.evidenceRefs = [];
       const targets = decision?.pushTargets ?? prose.pushTargets;
-      if (finalReview && decision?.verification?.length && w.verification.every(item => item.state === "matched") &&
-          await this.verifiedDevelopmentTargets(w, targets ?? w.pushTargets) &&
-          !(await verdictProblem(w.cwd, decision.verdict)))
-        w.delegatedExecution.evidenceRefs = [turnKey];
+      if (finalReview && decision) {
+        const issue = await this.finalReviewProblem(w, decision, targets ?? w.pushTargets);
+        w.delegatedExecution.reviewIssue = issue;
+        if (issue) {
+          w.pushApprovalPending = false;
+          w.pushTargets = [];
+        } else {
+          w.delegatedExecution.evidenceRefs = [turnKey];
+        }
+      }
       else if (targets?.length && w.delegatedExecution.evidenceRefs.length &&
           !await this.verifiedDevelopmentTargets(w, targets)) {
         w.delegatedExecution.evidenceRefs = [];
@@ -1978,8 +2132,10 @@ export class WorkflowEngine {
     } else {
       // Repository scopes still pass through the ordinary path validation during implementation.
       await this.captureTargets(w, { ...prose, pushTargets: undefined }, decision && { ...decision, pushTargets: undefined }, evidence);
-      if (pushPending(evidence?.report ?? text) || decision?.pushTargets?.length)
-        w.artifactNotice = "최초 계획 담당이 구현 결과, 변경본, 시험 로그, 판정 보고서를 검증한 뒤 푸시를 요청하세요.";
+      if (finalReview && w.delegatedExecution?.reviewIssue)
+        w.artifactNotice = w.delegatedExecution.reviewIssue;
+      else if (pushPending(evidence?.report ?? text) || decision?.pushTargets?.length)
+        w.artifactNotice = UNVERIFIED_PUSH_NOTICE;
     }
     if (!development && decision?.verification)
       w.verification = await Promise.all(decision.verification.map(item => inspectVerification(this.probe, w.cwd, item)));
@@ -1997,6 +2153,11 @@ export class WorkflowEngine {
   }
   private recordVerdict(w: Workflow, verdict: Decision["verdict"]) {
     if (!verdict) return;
+    if (directsChildren(w) && w.delegatedExecution?.riskLevel === "high" && verdict.judgement === "완료") {
+      w.verdict = { ...verdict, condition: "자체 점검", judgement: "부분 완료", recordedAt: new Date().toISOString() };
+      w.verdictIssue = "고위험 구현의 독립 최종 검증이 필요합니다.";
+      return;
+    }
     w.verdict = { ...verdict, recordedAt: new Date().toISOString() };
     w.verdictIssue = "";
   }
@@ -2030,6 +2191,16 @@ export class WorkflowEngine {
     }
     return [...observed.values()];
   }
+  private awaitPushApproval(w: Workflow, agentId: string, progress: Workflow["progress"] | null) {
+    // Repeated approval wording for the existing preview must not discard it.
+    if (w.managedPush?.state !== "prepared") this.newPushPhase(w);
+    this.invalidatePush(w);
+    w.progress = progress === "active" || progress === "plan" ? progress : "done";
+    w.pushApprovalPending = true;
+    this.pushReporters.set(w.id, agentId);
+    w.artifactNotice =
+      "푸시 승인 또는 실행을 기다립니다. 다른 작업의 원격 반영으로 완료 처리하지 않습니다.";
+  }
   private async capturePushEvidence(
     w: Workflow,
     evidence: TurnEvidence,
@@ -2039,14 +2210,7 @@ export class WorkflowEngine {
     progress: Workflow["progress"] | null,
   ) {
     if (pushPending(evidence.report)) {
-      // Repeated approval wording for the existing preview must not discard it.
-      if (w.managedPush?.state !== "prepared") this.newPushPhase(w);
-      this.invalidatePush(w);
-      w.progress = progress === "active" || progress === "plan" ? progress : "done";
-      w.pushApprovalPending = true;
-      this.pushReporters.set(w.id, agentId);
-      w.artifactNotice =
-        "푸시 승인 또는 실행을 기다립니다. 다른 작업의 원격 반영으로 완료 처리하지 않습니다.";
+      this.awaitPushApproval(w, agentId, progress);
       return;
     }
     if (!evidence.pushes.length || w.invalidTargets) return;
@@ -3806,6 +3970,16 @@ export class WorkflowEngine {
     if ((mode === "federated" || established) && w.titled)
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
   }
+  private async currentParentFolder(w: Workflow) {
+    const snapshot = w.plan && await this.port.inspect(w.plan.id).catch(() => null);
+    return !!snapshot && !snapshot.archived && await resolvedFolder(snapshot.cwd) === await resolvedFolder(w.cwd);
+  }
+  async currentDelegationSupport(id: string): Promise<boolean> {
+    const w = (await this.db()).workflows.find(workflow => workflow.id === id);
+    return !!(w?.contract === 11 && w.plan && !inertRecord(w) && this.port.observeDelegatedChildren && await this.currentParentFolder(w) &&
+      await this.port.currentDelegationAvailable?.(w.plan.id).catch(() => false));
+  }
+
   /** The start form owns the initial selection. Persist its reservation and first delivery together. */
   startDevelopment(id: string, input: StartSelection) {
     return this.serial(async () => {
@@ -3826,9 +4000,10 @@ export class WorkflowEngine {
         const provider = w.plan.config.provider.split("/")[0];
         if (provider !== selection.workerChoice?.provider)
           return { ok: false, detail: "현재 대화와 같은 제품의 구현 모델을 선택하세요." };
-        if (!CURRENT_DELEGATION_PROVIDERS.some(supported => supported === provider))
+        const pick = selection.branchDefault ?? selection.workerChoice!;
+        if (!this.port.observeDelegatedChildren || !await this.currentParentFolder(w) ||
+            !await this.port.currentDelegationAvailable?.(w.plan.id, pick).catch(() => false))
           return { ok: false, detail: "현재 대화의 하위 에이전트 실행 권한과 모델·추론을 실제 제공자에서 확인하지 못했습니다." };
-        return { ok: false, detail: "현재 대화의 실행 기록과 배정을 연결할 수 없습니다." };
       }
       const draft = executorSelectionSchema.parse({});
       const review = reviewSelectionSchema.parse({ enabled: !!selection.reviewChoice });
@@ -3848,6 +4023,9 @@ export class WorkflowEngine {
           return { ok: false, detail: error instanceof Error ? error.message : String(error) };
         }
       }
+      // An older candidate may have interpreted the first prompt as a push request.
+      this.newPushPhase(w);
+      w.pushTargets = [];
       w.startSelection = selection;
       w.goal = selection.scope;
       w.brainstorm = false;
@@ -3863,11 +4041,13 @@ export class WorkflowEngine {
         w.delegatedExecution = { phase: "reserved", generation: 1, assignments: [], evidenceRefs: [] };
         w.implementationReserved = true;
         w.reservedPlacement = selection.placement;
-        if (selection.mode === "parallel") w.subagents = subagentStateSchema.parse({ enabled: true });
+        if (selection.mode === "parallel" || selection.location === "current") w.subagents = subagentStateSchema.parse({ enabled: true });
       }
       const instruction = selection.mode === "simple"
         ? "단순 개발을 시작합니다. 현재 대화에서 아래 범위를 직접 구현하고 자체 검증하세요."
-        : selection.mode === "parallel"
+        : selection.location === "current"
+          ? `현재 대화에서 하위 에이전트에게 맡길 개발 계획을 작성하세요. plan에 ${selection.mode === "single" ? "하나의" : "각"} 갈래와 소유 파일을 branches로 기록하고 sharedFiles는 비워 두세요. riskLevel은 00-common 4절에 따라 low(경미)·medium(일반)·high(고위험)로 명시하세요. 고위험은 독립 최종 검증 전까지 부분 완료입니다.`
+          : selection.mode === "parallel"
           ? "병렬개발 계획을 작성하고 plan에 갈래별 소유 경로를 포함하세요. 별도 구현 담당과 모든 갈래의 모델·추론은 시작 화면에서 선택했습니다."
           : "단일 개발 계획을 작성하세요. 계획은 시작 화면에서 선택한 별도 구현 담당에게 전달됩니다.";
       this.queue(w, "plan", instruction + "\n\n사용자가 승인한 범위\n" + selection.scope, "plan");
@@ -4067,16 +4247,17 @@ export class WorkflowEngine {
     if (automates(w)) await this.keepMoving(w);
     return w.status;
   }
-  /**
-   * A parallel task stopped after its last sub-agent return: the user's resume grants a fresh set of returns and sends the
-   * same reasons to the executor again, instead of waiting on a planner that has nothing to answer.
-   */
+  private childRepair(w: Workflow, problems: string[]) {
+    if (w.contract < 11) return subagentReturn(problems);
+    return "배정한 자식을 다시 실행하지 마세요. 같은 전달 ID에 대해 기존 자식과 파일 기록을 확인하고 result에 정정한 subagentRuns를 제출하세요.\n" + problems.join("\n");
+  }
   private retrySubagentReturn(w: Workflow) {
     const stopped = w.subagents;
-    if (!stopped?.issue || stopped.repairs <= MAX_RUN_REPAIRS || w.pending || w.inbox || !w.execute) return;
+    if (!stopped?.issue || stopped.repairs <= MAX_RUN_REPAIRS || w.pending || w.inbox || (!w.execute && !directsChildren(w))) return;
+    if (w.delegatedExecution?.phase === "blocked") w.delegatedExecution.phase = "executing";
     stopped.repairs = 0;
     w.asker = null;
-    this.queue(w, "execute", subagentReturn(stopped.issue.split("\n")), "execute", true);
+    this.queue(w, directsChildren(w) ? "plan" : "execute", this.childRepair(w, stopped.issue.split("\n")), "execute", w.contract < 11);
   }
   /** Returns a notice the resume must show, when it discarded something the user should know about. */
   private async prepareResume(w: Workflow, automatic: boolean, message = ""): Promise<string | null> {
@@ -4255,7 +4436,7 @@ export class WorkflowEngine {
       }
       // One workflow's failed read must not skip the others or the final save.
       for (const w of (await this.db()).workflows)
-        await this.syncWorkflow(w).catch((error) =>
+        await this.syncWorkflow(w, restart).catch((error) =>
           console.error(`role-workflow: #${w.number} sync failed; will retry:`, error),
         );
       await this.archives.checkArchives().catch((error) =>
@@ -4282,8 +4463,22 @@ export class WorkflowEngine {
       await this.save();
     });
   }
-  private async syncWorkflow(w: Workflow) {
+  private async syncWorkflow(w: Workflow, restart: boolean) {
     if (inertRecord(w)) return;
+    if (restart && directsChildren(w) && w.status === "needs_input" && w.asker === "plan" && w.phase === "review" &&
+        !w.pending && !w.inbox && w.plan?.lastTurnKey && w.delegatedExecution?.phase === "verifying" &&
+        w.delegatedExecution.reviewIssue === undefined && !w.delegatedExecution.evidenceRefs.length &&
+        !w.pushApprovalPending && !w.pushTargets.length && w.artifactNotice === UNVERIFIED_PUSH_NOTICE) {
+      // Old builds stored the planner's approval wording even if verification was missing. Only recover that exact turn.
+      const history = await this.port.history(w.plan.id).catch(() => null);
+      const d = history?.key === w.plan.lastTurnKey && history.failed === null && this.sideDecision(w, "plan", history.text);
+      if (d && w.detail === (d.next || d.summary) && this.finalPushRequest(d, history!.text) && !d.verification?.length) {
+        w.delegatedExecution.reviewIssue = w.delegatedExecution.riskLevel === "high" ? "고위험 구현의 독립 최종 검증이 필요합니다." :
+          "상태 블록에 구조화된 verification 검사 기록이 없습니다.";
+        this.repairFinalApproval(w, w.delegatedExecution.reviewIssue);
+        await this.save();
+      }
+    }
     await this.syncStartPin(w);
     await this.managedPushes.syncManagedPush(w);
     await this.worktreeCleanup.run(w);
@@ -5140,6 +5335,10 @@ export class WorkflowEngine {
     const settings = await this.settings();
     const full = !member.lastTurnKey || member.compactedForTurn === member.lastTurnKey;
     const planner = member === w.plan;
+    const mode = directsChildren(w) ? `현재 계획 대화의 ${w.startSelection!.mode === "single" ? "단일" : "병렬"} 위임 개발`
+      : w.mode === "general" ? "일반개발" : w.subagents ? "병렬개발(연합개발 · 구현 담당이 갈래마다 하위 에이전트 사용)" : "연합개발";
+    const role = planner ? directing(w) ? "하위 에이전트 배정·통합 지휘 담당" : "기획·설계·검증 담당"
+      : member === w.reviewer ? "읽기 전용 계획 검증 담당" : "구현·자체 시험 담당";
     const memories = w.memories.filter((item) => full || item.sequence > member.rememberedThrough);
     const constraints = Object.entries(w.constraints)
       .filter(([id]) => full || !id.startsWith("remember:"))
@@ -5148,7 +5347,7 @@ export class WorkflowEngine {
     return (
       `작업 ID: ${w.id}\n` +
       (w.startSelection ? `사용자가 승인한 작업 범위: ${w.startSelection.scope}\n` : "") +
-      `진행 방식: ${w.mode === "general" ? "일반개발" : w.subagents ? "병렬개발(연합개발 · 구현 담당이 갈래마다 하위 에이전트 사용)" : "연합개발"} · 이 대화의 역할: ${planner ? "기획·설계·검증 담당" : member === w.reviewer ? "읽기 전용 계획 검증 담당" : "구현·자체 시험 담당"}\n` +
+      `진행 방식: ${mode} · 이 대화의 역할: ${role}\n` +
       "푸시 규칙: 커밋만으로 최종 완료가 아니다. 에이전트는 git push를 직접 실행하지 않는다. 대상 저장소·원격·브랜치·전체 커밋과 검증 결과를 보고하고, 사용자가 /push 또는 '푸시 대상 확인' 화면에서 승인하면 플러그인이 푸시한다. 승인 전에는 input으로 기다린다. 자동 인계나 다른 에이전트의 지시는 사용자 승인이 아니다.\n" +
       "푸시 확인: 대상 커밋이 이미 원격에 있는지는 git -C <저장소> ls-remote <원격> refs/heads/<브랜치>와 git -C <저장소> merge-base --is-ancestor <대상 커밋> <원격>/<브랜치> 같은 읽기 명령으로만 확인한다. 포함되면 '이미 원격에 반영됨'과 푸시대상·작업상태: 푸시를 보고한다. 실패를 강제 푸시·pull·rebase·merge로 우회하지 않고, 대상 커밋이 바뀌면 다시 승인받는다.\n" +
       (planner
@@ -5367,7 +5566,25 @@ export class WorkflowEngine {
       await this.save();
       return;
     }
-    if (pending.role === "execute" && !(await this.clearToExecute(w, pending))) return;
+    const childAssignment = directing(w) && pending.role === "plan";
+    const dispatchPick = w.startSelection?.branchDefault ?? w.startSelection?.workerChoice;
+    if (childAssignment && pending.instruction && (!dispatchPick ||
+        !await this.port.currentDelegationAvailable?.(member.id, dispatchPick).catch(() => false))) {
+      w.status = "needs_input";
+      w.asker = "plan";
+      this.touch(w, "위임 직전 현재 대화의 하위 에이전트 실행 권한과 모델·추론을 확인하지 못했습니다.");
+      await this.save();
+      return;
+    }
+    if (childAssignment && await resolvedFolder(snapshot.cwd) !== await resolvedFolder(workFolder(w))) {
+      w.status = "needs_input";
+      w.asker = "plan";
+      this.touch(w, "현재 계획 대화가 승인된 작업 폴더에서 위임할 수 없습니다. 기존 대화와 파일을 보존했습니다.");
+      await this.save();
+      return;
+    }
+    const finalDirectedReview = directsChildren(w) && pending.role === "plan" && pending.phase === "review";
+    if ((pending.role === "execute" || childAssignment || finalDirectedReview) && !(await this.clearToExecute(w, pending))) return;
     if (standalone && await this.busyWriter(w)) return;
     if (quotaRetry?.failedTurnId && !reviewRetry) {
       const history = await this.port.history(member.id);
@@ -5405,27 +5622,60 @@ export class WorkflowEngine {
       }
       if (w.recoveryCheck?.reason.startsWith("후속 검토 원본 확인 대기")) w.recoveryCheck = null;
     }
+    const parallelEvidence = pending.role === "execute" || childAssignment ? w.subagents?.evidence : undefined;
+    if (parallelEvidence && parallelEvidence.baseline === undefined) {
+      const baseline = await this.probe?.captureSubagentBaseline?.(workFolder(w)).catch(() => null) ?? null;
+      if (childAssignment) {
+        const docs = baseline ? this.subagentDocumentPaths(w, baseline.root) : [];
+        const owners = w.subagents?.plan?.branches.flatMap(branch => branch.files) ?? [];
+        if (!baseline || baseline.dirty.some(([file]) => owners.some(owner => within(owner, file)) ||
+            !docs.some(doc => within(doc, file)))) {
+          w.status = "needs_input";
+          w.asker = "plan";
+          this.touch(w, "위임 전 Git 기준에 기존 미커밋 변경이 있거나 기준을 확인하지 못했습니다. 기존 파일을 보존하고 지시를 보내지 않았습니다.");
+          await this.save();
+          return;
+        }
+      }
+      parallelEvidence.baseline = baseline;
+    }
     pending.rememberedThrough = w.memorySequence;
     if (!standalone && !pendingCharged(pending)) w.turns++;
     pending.budgetCharged = !standalone;
     pending.sourcePendingId ??= pending.id;
     pending.stage = "sending";
     this.recoveryRetryIds.delete(pending.id);
-    const parallelEvidence = pending.role === "execute" ? w.subagents?.evidence : undefined;
-    if (parallelEvidence && parallelEvidence.baseline === undefined)
-      parallelEvidence.baseline = await this.probe?.captureSubagentBaseline?.(workFolder(w)).catch(() => null) ?? null;
     const guarded = primaryExecute || primaryReview;
-    const tracked = !!channel || guarded;
+    const childDispatch = w.contract === 11 && (childAssignment || pending.role === "execute") &&
+      !!w.delegatedExecution?.assignments.length;
+    const initialDispatch = childDispatch && !pending.retry && w.delegatedExecution!.assignments.every(a => a.deliveryId === pending.id);
+    const childTools = initialDispatch && this.executorProvider(w) === "claude"
+      ? "각 갈래를 같은 메시지의 동기 Agent 도구 호출로 배정하세요(run_in_background=false). 자식은 Write/Edit로 파일을 변경합니다."
+      : "각 갈래의 spawn_agent에 선택한 모델·추론을 명시하세요. 자식은 파일 변경 도구를 사용합니다.";
+    const tracked = !!channel || guarded || childAssignment;
     if (!tracked) await this.save();
     const continuation = "현재 대화의 상태와 이미 끝낸 작업을 확인하고 사용 한도에 막힌 지점부터 이어가세요. 완료한 명령·변경·푸시를 반복하지 말고, 새 질문이나 승인이 필요하면 기다리세요.";
     const simpleStart = standalone && w.startSelection?.mode === "simple" && !pending.retry;
     const prompt = standalone ? (simpleStart ? pending.prompt : continuation) : (await this.context(w, member)) +
-      (quotaRetry ? "\n사용 한도 복구: " + continuation : "") + "\n이번 지시:\n" + pending.prompt +
-      (pending.role === "execute" && w.subagents?.plan ? "\n\n" + subagentAssignment(w.subagents.plan, w.subagents.choices, this.executorProvider(w)) : "") +
+      (quotaRetry ? "\n사용 한도 복구: " + continuation : "") + "\n이번 지시:\n" + (childDispatch && pending.retry
+        ? this.childRepair(w, ["이전 지시의 실행 결과를 확인하고 보고하세요."]) : pending.prompt) +
+      ((pending.role === "execute" || childAssignment) && w.subagents?.plan && (w.contract < 11 || initialDispatch)
+        ? "\n\n" + subagentAssignment(w.subagents.plan, w.subagents.choices, this.executorProvider(w)) +
+          (w.contract === 11 ? "\n" + childTools + " 부모는 자식이 끝난 뒤 검사·커밋하고 실행 중에는 조회·대기만 합니다. 각 자식에게 배정한 지시에 다음 줄을 그대로 넣으세요. 각 갈래를 한 번만 실행하고 결과를 수신한 뒤 result로 보고하세요.\n" +
+            w.delegatedExecution?.assignments.map(a => `paseo-assignment ${a.deliveryId} ${a.branch}`).join("\n") : "") : "") +
       (primaryExecute && w.contract >= 4 ? `\n조정 대상 작업 ID: ${this.coordinationScope(w, pending.id).targets.join(", ")}. 사용자 제품 결정은 coordination_submit으로 질문을 등록하고, 독립 작업을 계속하세요. 작업 경계에서 coordination_checkpoint를 확인하고 실제 수신과 반영을 coordination_ack로 각각 기록하세요.` : "");
     const delivery = tracked ? prompt + "\n전달 ID: " + pending.id : prompt;
     if (tracked) {
       pending.deliveryHash = createHash("sha256").update(delivery).digest("hex");
+      if (childAssignment && initialDispatch) {
+        const db = await this.db();
+        db.childWriteDeliveries ??= {};
+        const active = db.childWriteDeliveries[w.id];
+        if (active && active !== pending.id) throw new Error("이전 자식 배정이 아직 파일을 쓸 수 있습니다.");
+        db.childWriteDeliveries[w.id] = pending.id;
+        // The ordinary state save below must finish before transport. Older writers only accept version 1.
+        db.version = 2;
+      }
       if (primaryExecute) {
         const protection = resultDelivery || this.startResultDelivery(w, pending);
         protection.deliveryHash = pending.deliveryHash;
@@ -5460,6 +5710,7 @@ export class WorkflowEngine {
     this.touch(
       w,
       simpleStart ? "현재 대화에서 단순 개발을 시작했습니다." : standalone ? "같은 대화에서 사용 한도로 중단된 작업을 이어가고 있습니다." :
+        childAssignment ? "현재 계획 대화가 하위 에이전트의 구현을 지휘하고 있습니다." :
         pending.role === "reviewer" ? `${w.planReview.error ? w.planReview.error + "\n" : ""}계획 검증 중 (${w.planReview.round}/${w.planReview.maxRounds})` : answering ? "계획 담당이 답변을 처리하고 있습니다." : descriptions[pending.phase],
     );
     await this.save();
@@ -5484,6 +5735,8 @@ export class WorkflowEngine {
       throw new Error("담당 대화가 아직 응답 중입니다. 응답이 끝난 뒤 다시 확인하세요.");
     const history = await this.port.history(member.id, pending.id);
     if (!this.deliveryReceipt(pending, history)) {
+      if (directsChildren(w) && w.delegatedExecution?.assignments.some(a => a.deliveryId === pending.id))
+        throw new Error("자식 생성 지시의 도착 여부를 확인할 수 없습니다. 기존 실행을 보존하고 재전송을 중지합니다.");
       pending.budgetCharged = pendingCharged(pending);
       pending.stage = "queued";
     }
@@ -5544,8 +5797,15 @@ export class WorkflowEngine {
   }
   /** False while another flow writes in the folder; otherwise marks where this run starts. */
   private async clearToExecute(w: Workflow, pending: Pending): Promise<boolean> {
-    const busy = await this.busyWriter(w);
+    const initialAssignment = directing(w) && w.delegatedExecution!.assignments.some(a => a.deliveryId === pending.id);
+    const busy = initialAssignment ? await this.placementBlocker(w) : await this.busyWriter(w);
     if (busy) {
+      if (initialAssignment && w.reservedPlacement === "worktree") {
+        w.status = "needs_input";
+        w.asker = "plan";
+        this.touch(w, "같은 폴더의 작업과 충돌합니다. 현재 대화의 자식을 다른 작업 폴더에 배정할 수 없습니다.");
+        return false;
+      }
       // Unchanged text must not move updatedAt, or every tick would rewrite the state file.
       const waiting = `같은 저장소의 다른 작업 #${busy.number} ${busy.title} 진행 후 #${w.number} ${w.title} 진행 예정입니다. 해당 대화의 응답이 끝나면 자동 전달합니다.`;
       w.conflict = waiting;
@@ -5580,17 +5840,15 @@ export class WorkflowEngine {
   /** Unlike busyWriter, an unfinished writer between turns still owns this folder. */
   private async placementBlocker(w: Workflow): Promise<Workflow | null> {
     const scopes = await this.scopes(w);
-    for (const other of (await this.db()).workflows) {
+    const db = await this.db();
+    for (const other of db.workflows) {
       const writer = this.writer(other);
-      if (
-        other.id === w.id ||
-        !writer?.workspaceId ||
-        other.status === "completed" ||
-        isFinished(other)
-      )
-        continue;
-      const snapshot = await this.port.inspect(writer.id);
-      if (!snapshot || snapshot.archived) continue;
+      if (other.id === w.id) continue;
+      if (!db.childWriteDeliveries?.[other.id]) {
+        if (!writer?.workspaceId || other.status === "completed" || isFinished(other)) continue;
+        const snapshot = await this.port.inspect(writer.id);
+        if (!snapshot || snapshot.archived) continue;
+      }
       const others = await this.scopes(other);
       if (scopes.some(left => others.some(right => pathsOverlap(left, right)))) return other;
     }
@@ -5598,22 +5856,28 @@ export class WorkflowEngine {
   }
   private async busyWriter(w: Workflow): Promise<Workflow | null> {
     const scopes = await this.scopes(w);
-    for (const other of (await this.db()).workflows) {
+    const db = await this.db();
+    for (const other of db.workflows) {
       const writer = this.writer(other);
-      if (other.id === w.id || !writer?.workspaceId) continue;
-      const active = await this.port.inspect(writer.id);
-      if (
-        !active ||
-        active.archived ||
-        (!active.permission && active.status !== "running" && active.status !== "initializing")
-      )
-        continue;
+      if (other.id === w.id) continue;
+      if (!db.childWriteDeliveries?.[other.id]) {
+        if (!writer?.workspaceId) continue;
+        const active = await this.port.inspect(writer.id);
+        if (!active || active.archived ||
+            (!active.permission && active.status !== "running" && active.status !== "initializing")) continue;
+      }
       const others = await this.scopes(other);
       if (scopes.some((left) => others.some((right) => pathsOverlap(left, right)))) return other;
     }
     return null;
   }
   private writer(w: Workflow) {
+    if (directsChildren(w) && w.delegatedExecution?.assignments.length) {
+      // Keep the folder through verification and commit. An unsent reservation has not acquired it yet.
+      const pending = w.pending;
+      const waiting = pending?.stage === "queued" && w.delegatedExecution.assignments.some(a => a.deliveryId === pending.id);
+      return waiting ? null : w.plan;
+    }
     const member = automates(w) ? w.execute : w.plan;
     return member?.config.modeId === "plan" || member?.config.modeId === "read-only"
       ? null
@@ -5783,7 +6047,8 @@ export class WorkflowEngine {
     if (d.planReview) return "assignmentError: planReview는 계획 검증 담당만 사용할 수 있습니다.";
     if (
       (d.status === "plan" && role !== "plan") ||
-      (d.status === "result" && role !== "execute") ||
+      (d.status === "result" && role !== "execute" && !(role === "plan" && directing(w))) ||
+      (role === "plan" && directing(w) && (d.status === "plan" || d.status === "complete")) ||
       (d.status === "complete" && role === "execute" && (w.plan || w.parentId))
     )
       return "담당 역할과 완료 상태가 맞지 않습니다. 대화 내용을 확인하세요.";
@@ -6078,6 +6343,12 @@ export class WorkflowEngine {
       if (w.subagents && role === "plan" && d.status === "plan") {
         const checked = subagentPlanProblem(d);
         if ("problem" in checked) throw new DecisionError(`병렬개발 갈래 계획 오류: ${checked.problem}`);
+        if (directsChildren(w)) {
+          if (!d.riskLevel) throw new DecisionError("현재 대화 위임 계획에 riskLevel이 필요합니다.");
+          if (checked.plan.sharedFiles.length) throw new DecisionError("현재 대화의 모든 제품 파일에 자식 갈래를 배정하세요.");
+          if (w.startSelection?.mode === "single" && checked.plan.branches.length !== 1)
+            throw new DecisionError("현재 대화 단일 위임은 갈래 하나가 필요합니다.");
+        }
         if (this.firstPlan(w)) this.adoptSubagentPlan(w, checked.plan, decisionHash(d));
       }
       const assignmentError = this.assignmentError(w, role, d);
@@ -6188,6 +6459,83 @@ export class WorkflowEngine {
     }
     return choices;
   }
+  private async checkDelegatedChildren(w: Workflow, runs: ReturnType<typeof subagentRuns>, final: boolean) {
+    const state = w.subagents;
+    const plan = state?.plan;
+    const execution = w.delegatedExecution;
+    const parent = directsChildren(w) ? w.plan : w.execute;
+    const folder = workFolder(w);
+    const provider = this.executorProvider(w);
+    const deliveryId = execution?.assignments[0]?.deliveryId;
+    const baseline = state?.evidence?.baseline;
+    const baseCommit = baseline && typeof baseline === "object" ? unknownData(baseline, "head") : null;
+    if (!plan || !execution || !parent || !deliveryId || typeof baseCommit !== "string" || !isFullOid(baseCommit) ||
+        execution.phase !== (final ? "verifying" : "executing") || execution.assignments.length !== plan.branches.length ||
+        !plan.branches.every(branch => execution.assignments.some(a => a.branch === branch.id && a.deliveryId === deliveryId)))
+      return ["자식 실행과 승인된 배정·Git 기준을 연결할 수 없습니다."];
+    const before = final ? await this.probe?.snapshot(folder).catch(() => null) : null;
+    if (final && (!before || before.incomplete || before.dirty.length)) return ["최종 커밋과 깨끗한 작업 폴더를 먼저 확인하세요."];
+    const observation = await this.port.observeDelegatedChildren?.({
+      agentId: parent.id, cwd: folder, provider, deliveryId, baseCommit,
+      branches: plan.branches.map(branch => ({ id: branch.id, ...state.choices[branch.id], files: branch.files })),
+    }).catch(() => null);
+    if (observation?.kind !== "observed") {
+      const reason = observation?.reason || "제공자의 실제 자식 실행 ID·모델·추론을 확인하지 못했습니다.";
+      return plan.branches.map(b => `갈래 ${b.id}: ${reason} 기존 실행을 보존하세요.`);
+    }
+    const children = observation.children;
+    if (children.length !== plan.branches.length || new Set(children.map(c => c.childId)).size !== plan.branches.length)
+      return ["배정과 실제 자식의 수 또는 고유 ID가 일치하지 않습니다."];
+    const problems: string[] = [];
+    for (const assignment of execution.assignments) {
+      const child = children.find(c => c.branch === assignment.branch);
+      const choice = state.choices[assignment.branch];
+      const files = new Set(runs.filter(run => run.branch === assignment.branch).flatMap(run => run.files));
+      if (!child?.childId || final && child.childId !== assignment.childId ||
+          !choice || child.model !== choice.model || child.effort !== choice.thinking ||
+          !child.files.length || child.files.length !== files.size || new Set(child.files).size !== files.size ||
+          child.files.some(file => !files.has(file)))
+        problems.push(`갈래 ${assignment.branch}: 제공자가 관측한 실제 자식 ID·모델·추론·변경 파일이 배정과 결과에 일치하지 않습니다.`);
+    }
+    if (problems.length) return problems;
+    if (directsChildren(w)) {
+      const revision = await this.probe?.snapshot(folder).catch(() => null);
+      if (!revision || revision.incomplete || final && before?.head !== revision.head)
+        return ["제공자 조회 전후 동일한 구현 변경본을 확인하지 못했습니다."];
+      if (final || revision.head !== baseCommit) {
+        const info = await this.probe?.commitInfo?.(folder, revision.head).catch(() => null);
+        if (revision.dirty.length || !info || info.parents.length !== 1 || info.parents[0] !== baseCommit ||
+            execution.implementationCommit && revision.head !== execution.implementationCommit)
+          return ["승인한 시작 커밋에서 자식 변경을 한 번 커밋한 깨끗한 변경본이 필요합니다."];
+        if (final) {
+          const changed = await this.probe?.compareSubagentBaseline?.(folder, baseline).catch(() => null);
+          if (!changed) return ["최종 커밋을 승인한 작업 기준과 대조하지 못했습니다."];
+          const allowed = this.subagentDocumentPaths(w, (await this.probe?.identity?.(folder))?.root ?? folder);
+          const issues = subagentRunProblems({ plan, provider, choices: state.choices, runs, changed, exact: true, allowed });
+          if (issues.length) return issues;
+        }
+        execution.implementationCommit = revision.head;
+      }
+    }
+    if (!final) {
+      for (const assignment of execution.assignments)
+        assignment.childId = children.find(child => child.branch === assignment.branch)!.childId;
+      const db = await this.db();
+      if (db.childWriteDeliveries?.[w.id] === deliveryId) {
+        delete db.childWriteDeliveries[w.id];
+        if (!Object.keys(db.childWriteDeliveries).length) {
+          delete db.childWriteDeliveries;
+          db.version = 1;
+        }
+      }
+    }
+    return [];
+  }
+  private subagentDocumentPaths(w: Workflow, root: string) {
+    const folder = w.subagents?.evidence?.documentFolder ?? planDocumentFolder(w.id, { next: w.lastInstruction, handoff: "" });
+    const docs = path.relative(root, path.resolve(root, folder));
+    return docs && docs !== ".." && !docs.startsWith(".." + path.sep) && !path.isAbsolute(docs) ? [docs] : [];
+  }
   /**
    * Compares the executor's sub-agent report with the plan, the user's choices and the files that really changed since
    * the instruction left. A mismatch is sent back to the executor with every reason (at most MAX_RUN_REPAIRS times; then
@@ -6210,11 +6558,9 @@ export class WorkflowEngine {
     const previous = subagentRuns(state);
     const merged = reported?.success ? replaceSubagentRuns(previous, reported.data) : previous;
     const root = (await this.probe?.identity?.(folder))?.root ?? folder;
-    const documentFolder = evidence?.documentFolder ?? planDocumentFolder(w.id, { next: w.lastInstruction, handoff: "" });
-    const docs = path.relative(root, path.resolve(root, documentFolder));
     const problems = subagentRunProblems({ plan, choices: state.choices, provider,
       runs: reported && !reported.success ? d.subagentRuns : merged.length || reported ? merged : undefined,
-      changed, exact, allowed: docs && docs !== ".." && !docs.startsWith(".." + path.sep) && !path.isAbsolute(docs) ? [docs] : [] });
+      changed, exact, allowed: this.subagentDocumentPaths(w, root) });
     if (reported?.success) {
       const valid = reportSchema.safeParse(merged.filter(run => plan.branches.some(branch => branch.id === run.branch)));
       if (valid.success) {
@@ -6225,12 +6571,8 @@ export class WorkflowEngine {
         if (evidence) evidence.runs = legacyCompatible ? undefined : valid.data;
       }
     }
-    if (w.contract === 11) {
-      // The public SDK's sub_agent record exposes a child ID, but neither its execution model
-      // nor its reasoning level. A parent's declared run cannot fill in either missing field.
-      for (const branch of plan.branches)
-        problems.push(`갈래 ${branch.id}: 제공자의 실제 자식 실행 ID·모델·추론을 이 배정에 연결하지 못했습니다. 기존 실행 기록을 보존하고 자식을 다시 실행하지 마세요.`);
-    }
+    if (w.contract === 11 && changed !== null && !problems.length)
+      problems.push(...await this.checkDelegatedChildren(w, merged, false));
     if (evidence) evidence.comparison = changed === null ? "unavailable" : undefined;
     if (changed === null) problems.push(exact
       ? evidence?.baseline != null
@@ -6256,21 +6598,28 @@ export class WorkflowEngine {
       w.asker = null;
       // The rule stays; an approved change outside every branch is resolved by a new plan that lists the file.
       const unowned = problems.some(problem => problem.includes(UNOWNED_FILE));
+      const advice = directsChildren(w) ? "승인된 변경이면 계획에 해당 경로를 소유하는 자식 갈래를 명시하세요." : UNOWNED_FILE_ADVICE;
       this.touch(w, `하위 에이전트 실행 기록이 ${MAX_RUN_REPAIRS}회 되돌린 뒤에도 배정과 맞지 않습니다. 확인 후 재개하세요.` +
-        (unowned ? ` ${UNOWNED_FILE_ADVICE}` : "") + `\n${state.issue}`);
+        (unowned ? ` ${advice}` : "") + `\n${state.issue}`);
       return true;
     }
-    this.queue(w, "execute", subagentReturn(problems), "execute", true);
+    this.queue(w, directsChildren(w) ? "plan" : "execute", this.childRepair(w, problems), "execute", w.contract < 11);
     this.touch(w, `하위 에이전트 대조 실패로 구현 담당에게 되돌렸습니다 (${state.repairs}/${MAX_RUN_REPAIRS}).`);
     return true;
   }
   private async act(w: Workflow, role: Role, d: Decision, report: string, inbox: Inbox) {
     // Contract 10: a result that does not match the sub-agent assignment goes back to the executor, not to the planner.
-    if (role === "execute" && d.status === "result" && w.subagents?.plan && await this.returnSubagentResult(w, d)) return;
+    const childResult = (role === "execute" || role === "plan" && directing(w)) && d.status === "result" && !d.planReview;
+    if (childResult && w.subagents?.plan && await this.returnSubagentResult(w, d)) return;
+    if (role === "plan" && d.status === "plan" && (await this.db()).childWriteDeliveries?.[w.id]) {
+      w.status = "needs_input";
+      this.touch(w, "현재 자식의 실행 결과를 확인하기 전에 배정을 교체할 수 없습니다.");
+      return;
+    }
     // A later plan from the planner is judged by the follow-up review before any flow can deliver it.
     if (role === "plan" && d.status === "plan" && await this.planReviewGate.holdFollowUp(w, inbox, d)) return;
     if (await this.planReviewGate.receive(w, role, d)) return;
-    if (role === "execute" && d.status === "result" && w.delegatedExecution?.phase === "executing")
+    if (childResult && w.delegatedExecution?.phase === "executing")
       w.delegatedExecution.phase = "verifying";
     if (role === "plan" && d.status === "plan" && w.planConflict &&
         w.planConflict.stage !== "resolved") {
@@ -6283,6 +6632,23 @@ export class WorkflowEngine {
       w.status = "needs_input";
       this.touch(w, "기존 실행 결과와 보존된 충돌 계획을 먼저 검토해야 새 계획을 실행할 수 있습니다.");
       return;
+    }
+    const final = w.contract === 11 && role === "plan" && w.phase === "review" &&
+      w.delegatedExecution?.phase === "verifying" ? w.delegatedExecution : null;
+    const prematureComplete = directsChildren(w) && d.status === "complete" && d.pushTargets?.length && w.progress !== "pushed";
+    if (final && (prematureComplete || this.finalPushRequest(d, inbox.text))) {
+      if (final.reviewIssue || !final.evidenceRefs.length || !w.pushTargets.length || w.invalidTargets) {
+        this.repairFinalApproval(w, final.reviewIssue || "상태 블록에 유효한 pushTargets와 검증된 대상 커밋이 필요합니다.");
+        return;
+      }
+      delete final.reviewRepairs;
+      if (!w.pushApprovalPending) this.awaitPushApproval(w, inbox.agentId, "done");
+      if (prematureComplete) {
+        w.status = "needs_input";
+        w.asker = "plan";
+        this.touch(w, "최종 검증을 확인했습니다. 푸시 대상 확인에서 승인하세요.");
+        return;
+      }
     }
     if (d.status === "input") {
       w.status = "needs_input";
@@ -6323,7 +6689,13 @@ export class WorkflowEngine {
       const branches = subagents.plan.branches.map(branch => branch.id).join(", ");
       parallel = `\n\n병렬개발 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
     }
-    this.queue(w, "plan", instruction + parallel + (await this.evidence(w)) + conflict, "review");
+    const verification = directsChildren(w)
+      ? "\n현재 대화가 지휘한 구현입니다. 승인된 변경과 시험을 확인하고 판정 문서를 작성하세요. 아직 커밋 전이면 수락한 변경을 한 번 커밋하세요. 그 커밋을 검증 기록에 연결하고 condition은 자체 점검으로 기록하세요." +
+        (w.delegatedExecution?.riskLevel === "high" ? " 고위험은 독립 최종 검증 전까지 부분 완료로 기록하고 input으로 대기하세요." : "")
+      : "";
+    const guide = w.contract === 11 && !(directsChildren(w) && w.delegatedExecution?.riskLevel === "high")
+      ? "\n" + this.developmentReviewGuide(w) : "";
+    this.queue(w, "plan", instruction + verification + guide + parallel + (await this.evidence(w)) + conflict, "review");
     const delivery = this.resultDeliveries.get(w.id);
     if (delivery?.phase === "captured" && delivery.turnKey && w.processed.includes(delivery.turnKey)) {
       delivery.phase = "forwarding";
@@ -6340,7 +6712,10 @@ export class WorkflowEngine {
         w.plan.config.provider === w.execute.config.provider &&
         d.verdict?.condition !== "단일 모델"
       ) problem = "같은 모델의 별도 대화 검증은 단일 모델로 보고해야 합니다.";
-      w.verdict = d.verdict ? { ...d.verdict, recordedAt: new Date().toISOString() } : null;
+      if (d.verdict) this.recordVerdict(w, d.verdict);
+      else w.verdict = null;
+      if (directsChildren(w) && w.delegatedExecution?.riskLevel === "high")
+        problem = "고위험 구현의 독립 최종 검증이 필요합니다.";
       w.verdictIssue = problem;
       if (problem && w.completeRepairs === 0) {
         w.completeRepairs++;
@@ -6425,6 +6800,15 @@ export class WorkflowEngine {
       w.asker = "plan";
       return;
     }
+    if (directsChildren(w) && w.lastInstruction && !(w.followUp?.scopeApproved && w.followUp.enacted && w.followUp.version?.inboxKey === inbox.key)) {
+      const issues = await this.followUpScope(w, d);
+      if (issues.length) {
+        w.status = "needs_input";
+        w.asker = "plan";
+        this.touch(w, issues.map(issue => issue.text).join(" ") + " 후속 계획의 범위 변경 승인이 필요합니다.");
+        return;
+      }
+    }
     const settings = await this.startSettings(w.cwd, w.plan?.config.provider ?? "claude");
     if (this.firstPlan(w) && w.heldApproval?.inboxKey !== inbox.key) {
       this.invalidateApproval(w);
@@ -6503,7 +6887,7 @@ export class WorkflowEngine {
       }
       // Reset the cleanup budget, but snapshot retention outlives targets/receipts and cycles.
       if (!w.worktreeCleanup?.preserveSnapshot) w.worktreeCleanup = null;
-      if (!w.execute) {
+      if (!w.execute && !directsChildren(w)) {
         const defaults = executorDefaults(settings, this.executorChoice.executorProvider(w));
         const selected = this.executorChoice.selectedExecutor(w);
         const model = selected
@@ -6551,10 +6935,14 @@ export class WorkflowEngine {
         w.planReview.stage = "done"; w.reviewPlan = null;
       }
       w.resumeNote = "";
-      this.queue(w, "execute", note ? `${d.next}\n\n${note}` : d.next, "execute", true);
+      const instruction = (directsChildren(w)
+        ? "이 계획 대화가 지금부터 배정된 자식의 구현을 지휘합니다. 자식이 담당 파일을 수정하게 하고 부모는 제품 파일을 직접 쓰지 마세요. 자식 완료 후 전체 diff와 시험을 확인하고 result로 보고하세요. 호스트가 결과를 대조하면 최종 검증 지시가 도착합니다.\n" : "") + d.next;
+      this.queue(w, directsChildren(w) ? "plan" : "execute", note ? `${instruction}\n\n${note}` : instruction, "execute", true);
       if (w.delegatedExecution) {
         w.delegatedExecution = {
           phase: "executing", generation: w.cycles,
+          ...(directsChildren(w) ? { riskLevel: w.delegatedExecution.riskLevel === "high" || d.riskLevel === "high" ? "high" :
+            w.delegatedExecution.riskLevel === "medium" || d.riskLevel === "medium" ? "medium" : d.riskLevel } : {}),
           assignments: (w.subagents?.plan?.branches ?? []).map(({ id }) => ({ branch: id, deliveryId: w.pending!.id })),
           evidenceRefs: [],
         };

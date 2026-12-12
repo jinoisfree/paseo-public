@@ -1,0 +1,378 @@
+import { execFile } from "node:child_process";
+import { createReadStream } from "node:fs";
+import { createInterface } from "node:readline";
+import { readFile, realpath, stat } from "node:fs/promises";
+import { homedir, tmpdir } from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { within } from "../shared/subagent-plan";
+import type { DelegatedChildQuery } from "./delegated-children";
+import { DelegatedFiles, EvidenceFailure, requireEvidence } from "./delegated-file-evidence";
+import { paseoHome } from "./paths";
+
+const exec = promisify(execFile);
+const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
+type Row = Record<string, any>;
+type Provider = DelegatedChildQuery["provider"];
+type Branch = DelegatedChildQuery["branches"][number];
+
+function one<T>(values: T[], stage: EvidenceFailure["stage"] = "completion"): T {
+  requireEvidence(values.length === 1, stage);
+  return values[0];
+}
+
+async function checkedFile(directory: string, file: string) {
+  const root = await realpath(directory);
+  const resolved = await realpath(file);
+  const relative = path.relative(root, resolved);
+  requireEvidence(relative && !relative.split(path.sep).includes("..") && !path.isAbsolute(relative));
+  const info = await stat(resolved);
+  requireEvidence(info.isFile());
+  return resolved;
+}
+
+async function records(root: string, file: string, select: (row: Row) => boolean, first = false): Promise<Row[]> {
+  const stream = createReadStream(await checkedFile(root, file), { encoding: "utf8" });
+  const lines = createInterface({ input: stream, crlfDelay: Infinity });
+  const matched: Row[] = [];
+  try {
+    for await (const line of lines) {
+      if (!line) continue;
+      const row = JSON.parse(line);
+      if (!select(row)) continue;
+      matched.push(row);
+      if (first) break;
+    }
+  } finally {
+    lines.close();
+    stream.destroy();
+  }
+  return matched;
+}
+
+async function providerHome(provider: Provider) {
+  let configured: string | undefined;
+  const envKey = provider === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+  try {
+    const config = JSON.parse(await readFile(path.join(paseoHome(), "config.json"), "utf8"));
+    configured = config.agents?.providers?.[provider]?.env?.[envKey];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const home = configured === undefined ? process.env[envKey] ?? path.join(homedir(), "." + provider) : configured;
+  requireEvidence(typeof home === "string" && path.isAbsolute(home));
+  return home;
+}
+
+async function codexRecords(home: string, id: string, select: (row: Row) => boolean, first = false) {
+  requireEvidence(uuid.test(id));
+  const db = await checkedFile(home, path.join(home, "state_5.sqlite"));
+  const { stdout } = await exec("sqlite3", ["-batch", "-init", "/dev/null", "-readonly", "-json", db,
+    `SELECT rollout_path FROM threads WHERE id = '${id}'`], { timeout: 5_000, maxBuffer: 64 * 1024 });
+  const file = one<{ rollout_path: string }>(JSON.parse(stdout)).rollout_path;
+  requireEvidence(typeof file === "string" && path.isAbsolute(file) && path.basename(file).endsWith("-" + id + ".jsonl"));
+  return records(path.join(home, "sessions"), file, select, first);
+}
+function meta(rows: Row[], id: string) {
+  return one(rows.filter(row => row.type === "session_meta" && row.payload?.id === id)).payload;
+}
+
+function projectKey(cwd: string) {
+  const escaped = cwd.replace(/[^a-zA-Z0-9]/g, "-");
+  if (escaped.length <= 200) return escaped;
+  let hash = 0;
+  for (let i = 0; i < cwd.length; i++) hash = (31 * hash + cwd.charCodeAt(i)) | 0;
+  return escaped.slice(0, 200) + "-" + Math.abs(hash).toString(36);
+}
+
+function dispatchText(provider: Provider, row: Row): string[] {
+  if (provider === "codex") {
+    const p = row.payload;
+    return row.type === "response_item" && p?.type === "message" && p.role === "user" && Array.isArray(p.content) ?
+      p.content.filter((b: Row) => b.type === "input_text").map((b: Row) => b.text) : [];
+  }
+  if (row.type !== "user" || row.toolUseResult) return [];
+  if (typeof row.message?.content === "string") return [row.message.content];
+  return blocks(row).filter(b => b.type === "text").map(b => b.text);
+}
+
+// Native receipts describe patch tools. A shell, custom execution tool or MCP invocation
+// can write without a FileChange receipt, so the parent cannot claim exclusive child authorship.
+function opaqueParentCall(provider: Provider, row: Row) {
+  if (provider === "claude") {
+    if (row.type !== "assistant") return false;
+    const observed = ["Agent", "Write", "Edit", "Read", "Glob", "Grep", "TaskCreate", "TaskGet",
+      "TaskList", "TaskUpdate", "TaskOutput", "TaskStop", "SendMessage", "TodoWrite", "ToolSearch", "AskUserQuestion"];
+    return blocks(row).some(b => b.type === "tool_use" && !observed.includes(b.name));
+  }
+  const p = row.payload;
+  if (row.type !== "response_item" || !["function_call", "custom_tool_call", "local_shell_call"].includes(p?.type))
+    return false;
+  if (p.namespace === "collaboration" || p.namespace == null) {
+    if (["spawn_agent", "list_agents", "wait_agent", "interrupt_agent", "send_message", "followup_task",
+      "wait", "send_input", "close_agent", "resume_agent"].includes(p.name)) return false;
+  }
+  if (p.name === "apply_patch" && (p.namespace == null || p.namespace === "functions")) return false;
+  if (p.namespace === "clock" && p.name === "sleep") return false;
+  return !["request_user_input", "request_user_input_async"].includes(p.name);
+}
+
+export async function parentRecord(provider: Provider, id: string, cwd: string, deliveryId?: string) {
+  requireEvidence(uuid.test(id) && path.isAbsolute(cwd));
+  const home = await providerHome(provider);
+  let nativeMode: Row | undefined;
+  let dispatches = 0;
+  let ordinal = 0;
+  let firstOpaque = Infinity;
+  const active = (row: Row) => {
+    row.logOrdinal = ++ordinal;
+    if (!deliveryId) return false;
+    if (dispatchText(provider, row).some(text => typeof text === "string" &&
+        text.split(/\r?\n/).includes("전달 ID: " + deliveryId))) dispatches++;
+    return dispatches === 1;
+  };
+  if (provider === "codex") {
+    const rows = await codexRecords(home, id, row => {
+      if (row.type === "turn_context") nativeMode = row.payload;
+      const sent = active(row);
+      if (sent && opaqueParentCall(provider, row)) firstOpaque = Math.min(firstOpaque, ordinal);
+      const p = row.payload;
+      if (row.type === "session_meta" && p?.id === id) return true;
+      if (!sent) return false;
+      return row.type === "response_item" && p?.type === "function_call" && p.name === "spawn_agent" &&
+        p.arguments?.includes(deliveryId) || row.type === "event_msg" && p?.type === "item_completed" &&
+        p.thread_id === id && ["FileChange", "SubAgentActivity"].includes(p.item?.type);
+    });
+    const session = meta(rows, id);
+    requireEvidence(await realpath(session.cwd) === await realpath(cwd));
+    if (nativeMode) nativeMode = { ...nativeMode, workspaceRoots: session.runtime_workspace_roots };
+    return { rows, root: home, nativeMode, dispatches, firstOpaque };
+  }
+  const canonical = await realpath(cwd);
+  const projects = path.join(home, "projects");
+  const matches = new Set<string>();
+  for (const key of new Set([projectKey(cwd), projectKey(canonical)])) {
+    const candidate = path.join(projects, key, id + ".jsonl");
+    try { matches.add(await checkedFile(projects, candidate)); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+  }
+  const file = one([...matches], "session");
+  let seenIdentity = false;
+  const rows = await records(projects, file, row => {
+    if (row.sessionId !== id || row.isSidechain) return false;
+    if (row.permissionMode !== undefined) nativeMode = { type: row.permissionMode, cwd: row.cwd };
+    const sent = active(row);
+    if (sent && opaqueParentCall(provider, row)) firstOpaque = Math.min(firstOpaque, ordinal);
+    const identity = !seenIdentity && (row.cwd === cwd || row.cwd === canonical);
+    if (identity) seenIdentity = true;
+    if (identity || !sent) return identity;
+    return row.type === "assistant" && blocks(row).some(b => b.type === "tool_use" &&
+      (b.name === "Agent" && b.input?.prompt?.includes(deliveryId) || b.name === "Write" || b.name === "Edit")) ||
+      row.type === "user" && row.toolUseResult?.status === "completed" && row.toolUseResult.agentId;
+  });
+  requireEvidence(seenIdentity, "session");
+  return { rows, root: path.dirname(file), nativeMode, dispatches, firstOpaque };
+}
+
+async function realDirectory(input: unknown) {
+  if (typeof input !== "string" || !path.isAbsolute(input)) return null;
+  try { return await realpath(input); } catch { return null; }
+}
+
+function contains(root: string, target: string) {
+  const relative = path.relative(root, target);
+  return !relative.split(path.sep).includes("..") && !path.isAbsolute(relative);
+}
+
+/** Only resolve the native profile forms whose target and write grant we can establish. */
+async function managedWrite(mode: Row, destination: string) {
+  const fs = mode.permission_profile?.file_system;
+  if (fs?.type !== "restricted" || !Array.isArray(fs.entries)) return false;
+  let grant: string | undefined;
+  const restrictions: string[] = [];
+  for (const entry of fs.entries) {
+    if (!["read", "write", "deny"].includes(entry.access)) return false;
+    const spec = entry.path;
+    let paths: unknown[];
+    if (spec?.type === "path") paths = [spec.path];
+    else if (spec?.type === "special") {
+      const { kind, subpath } = spec.value ?? {};
+      if (kind === "root") paths = [path.parse(destination).root];
+      else if (kind === "slash_tmp") paths = ["/tmp"];
+      else if (kind === "tmpdir") paths = [tmpdir()];
+      else if (kind === "project_roots" && Array.isArray(mode.workspaceRoots)) {
+        if (subpath != null && (typeof subpath !== "string" || path.isAbsolute(subpath) ||
+            subpath.split(path.sep).includes(".."))) return false;
+        paths = mode.workspaceRoots.map((root: string) => path.join(root, subpath ?? ""));
+      } else return false;
+    } else return false;
+    for (const candidate of paths) {
+      const root = await realDirectory(candidate);
+      if (!root) {
+        // A missing restriction can become relevant through a symlink or a new directory.
+        if (entry.access !== "write" && typeof candidate === "string" && contains(candidate, destination)) return false;
+        continue;
+      }
+      if (!contains(root, destination)) continue;
+      if (entry.access === "deny") return false;
+      if (entry.access === "read") restrictions.push(root);
+      else if (grant === undefined || root.length > grant.length) grant = root;
+    }
+  }
+  return grant !== undefined && restrictions.every(root => root !== grant && contains(root, grant!));
+}
+
+export async function nativeWritable(provider: Provider, mode: Row | undefined, target: string) {
+  if (provider === "claude") {
+    if (mode?.type === "bypassPermissions") return true;
+    if (!["default", "acceptEdits", "auto"].includes(mode?.type)) return false;
+    const root = await realDirectory(mode?.cwd);
+    return root !== null && contains(root, await realpath(target));
+  }
+  if (!mode?.sandbox_policy || typeof mode.cwd !== "string") return false;
+  const policy = mode.sandbox_policy;
+  if (policy.type === "danger-full-access") return !mode.permission_profile || mode.permission_profile.type === "disabled";
+  if (policy.type !== "workspace-write" || !Array.isArray(policy.writable_roots ?? [])) return false;
+  const destination = await realpath(target);
+  const roots = await Promise.all([mode.cwd, ...(policy.writable_roots ?? [])].map(realDirectory));
+  if (!roots.some(root => root && contains(root, destination))) return false;
+  if (!mode.permission_profile) return true;
+  return mode.permission_profile.type === "managed" && managedWrite(mode, destination);
+}
+
+export async function parentOwnership(provider: Provider, rows: Row[], query: DelegatedChildQuery, parentCwd: string) {
+  const root = await realpath(query.cwd);
+  const writes: { file: string; cwd: string }[] = [];
+  for (const r of rows) {
+    if (provider === "codex") {
+      const item = r.payload?.item;
+      if (item?.type !== "FileChange" || item.status !== "completed") continue;
+      for (const [file, change] of Object.entries(item.changes)) {
+        writes.push({ file, cwd: parentCwd });
+        if ((change as Row).move_path) writes.push({ file: (change as Row).move_path, cwd: parentCwd });
+      }
+    } else if (r.type === "assistant") {
+      for (const b of blocks(r).filter(b => b.type === "tool_use" && ["Write", "Edit"].includes(b.name)))
+        writes.push({ file: b.input.file_path, cwd: r.cwd });
+    }
+  }
+  for (const { file, cwd } of writes) {
+    requireEvidence(typeof file === "string" && typeof cwd === "string" && path.isAbsolute(cwd));
+    const resolved = path.resolve(cwd, file);
+    const dir = await realpath(path.dirname(resolved));
+    const relative = path.relative(root, path.join(dir, path.basename(resolved)));
+    requireEvidence(!query.branches.some(b => b.files.some(owner => within(owner, relative))), "ownership");
+  }
+}
+
+function marker(prompt: unknown, delivery: string, branch: string) {
+  if (typeof prompt !== "string") return false;
+  const lines = prompt.split(/\r?\n/).filter(line => line.startsWith("paseo-assignment "));
+  if (!lines.includes(`paseo-assignment ${delivery} ${branch}`)) return false;
+  requireEvidence(lines.length === 1, "assignment");
+  return true;
+}
+
+function completed(rows: Row[], thread: string) {
+  return rows.filter(r => r.type === "event_msg" && r.payload?.type === "item_completed" &&
+    r.payload.thread_id === thread).map(r => ({ ...r.payload, logOrdinal: r.logOrdinal }) as Row);
+}
+
+export async function readCodexChild(root: string, parent: Row[], id: string,
+  q: DelegatedChildQuery, branch: Branch) {
+  const spawn = one(parent.filter(r => {
+    const p = r.payload;
+    return r.type === "response_item" && p?.type === "function_call" && p.name === "spawn_agent" &&
+      marker(JSON.parse(p.arguments).message, q.deliveryId, branch.id);
+  }), "assignment").payload;
+  requireEvidence(typeof spawn.call_id === "string" && spawn.call_id.length, "assignment");
+  const activities = completed(parent, id).filter(p => p.item?.type === "SubAgentActivity");
+  const start = one(activities.filter(p => p.item.kind === "started" && p.item.id === spawn.call_id), "assignment");
+  requireEvidence(start.item.model === branch.model && start.item.reasoning_effort === branch.thinking, "completion");
+  const childId: string = start.item.agent_thread_id;
+  const rows = await codexRecords(root, childId, r => r.type === "session_meta" && r.payload?.id === childId ||
+    r.type === "turn_context" || r.type === "event_msg" && (r.payload?.type === "task_complete" ||
+      r.payload?.item?.type === "FileChange"));
+  requireEvidence(meta(rows, childId).parent_thread_id === id && childId !== id, "session");
+  const writer = new DelegatedFiles(q.cwd, q.baseCommit, branch.files);
+  const writes = completed(rows, childId).filter(p => p.item?.type === "FileChange" && p.item.status === "completed");
+  requireEvidence(writes.length > 0);
+  let receivedAt = 0;
+  for (const turn of new Set(writes.map(w => w.turn_id))) {
+    requireEvidence(typeof turn === "string" && turn.length);
+    const contexts = rows.filter(r => r.type === "turn_context" && r.payload?.turn_id === turn);
+    requireEvidence(contexts.length && contexts.every(r => r.payload.model === branch.model && r.payload.effort === branch.thinking &&
+      r.payload.cwd === contexts[0].payload.cwd), "completion");
+    requireEvidence(rows.some(r => r.type === "event_msg" && r.payload?.type === "task_complete" && r.payload.turn_id === turn), "completion");
+    const receipt = one(activities.filter(p => p.item.kind === "completed" && p.item.agent_thread_id === childId &&
+      p.item.id === "subagent-completed-" + turn));
+    requireEvidence(receipt.logOrdinal > start.logOrdinal, "completion");
+    receivedAt = Math.max(receivedAt, receipt.logOrdinal);
+    for (const write of writes.filter(w => w.turn_id === turn)) {
+      for (const [file, detail] of Object.entries(write.item.changes)) {
+        const change = detail as Row;
+        const cwd = contexts[0].payload.cwd;
+        if (change.type === "add") await writer.apply(file, cwd, { kind: "write", text: change.content });
+        else if (change.type === "delete") await writer.apply(file, cwd, { kind: "delete" });
+        else {
+          requireEvidence(change.type === "update" && !change.move_path);
+          await writer.apply(file, cwd, { kind: "patch", diff: change.unified_diff });
+        }
+      }
+    }
+  }
+  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(), receivedAt };
+}
+
+function blocks(row: Row): Row[] {
+  return Array.isArray(row.message?.content) ? row.message.content : [];
+}
+export async function readClaudeChild(root: string, parent: Row[], id: string,
+  q: DelegatedChildQuery, branch: Branch) {
+  const spawn = one(parent.filter(r => r.sessionId === id && r.type === "assistant").flatMap(blocks)
+    .filter(b => b.type === "tool_use" && b.name === "Agent" && marker(b.input?.prompt, q.deliveryId, branch.id)), "assignment");
+  requireEvidence(typeof spawn.id === "string" && spawn.id.length, "assignment");
+  const receiptRow = one(parent.filter(r => r.sessionId === id && r.type === "user" &&
+    r.toolUseResult?.status === "completed" && blocks(r).some(b => b.type === "tool_result" &&
+      b.tool_use_id === spawn.id && !b.is_error)));
+  const receipt = receiptRow.toolUseResult;
+  const receivedAt = receiptRow.logOrdinal;
+  requireEvidence(receipt.resolvedModel === branch.model, "completion");
+  const childId: string = receipt.agentId;
+  requireEvidence(typeof childId === "string" && /^[a-z\d]{1,80}$/i.test(childId));
+  const dir = path.join(root, id, "subagents");
+  const base = path.join(dir, "agent-" + childId);
+  const info = JSON.parse(await readFile(await checkedFile(root, base + ".meta.json"), "utf8"));
+  requireEvidence(info.finished === true && info.spawnDepth === 1 && info.toolUseId === spawn.id &&
+    info.agentType === (spawn.input.subagent_type ?? "general-purpose") &&
+    (!receipt.agentType || info.agentType === receipt.agentType), "completion");
+  const rows = await records(root, base + ".jsonl", r => r.sessionId === id && r.agentId === childId && r.isSidechain === true &&
+    (r.type === "assistant" && (r.message?.stop_reason === "end_turn" || blocks(r).some(b => b.type === "tool_use" &&
+      (b.name === "Write" || b.name === "Edit"))) || r.type === "user" && blocks(r).some(b => b.type === "tool_result")));
+  requireEvidence(rows.some(r => r.type === "assistant" && r.message?.stop_reason === "end_turn"), "completion");
+  const writer = new DelegatedFiles(q.cwd, q.baseCommit, branch.files);
+  for (const [index, row] of rows.entries()) {
+    if (row.type !== "assistant") continue;
+    for (const b of blocks(row).filter(b => b.type === "tool_use" && (b.name === "Write" || b.name === "Edit"))) {
+      const result = one(rows.slice(index + 1).filter(r => r.type === "user").flatMap(blocks)
+        .filter(block => block.type === "tool_result" && block.tool_use_id === b.id));
+      if (result.is_error === true) continue;
+      requireEvidence(row.message.model === branch.model && row.effort === branch.thinking, "completion");
+      requireEvidence(typeof b.id === "string" && b.id && typeof result.content === "string" && b.input && typeof b.input.file_path === "string");
+      const file = b.input.file_path;
+      if (b.name === "Write") {
+        const ok = ["File created successfully at: " + file, "The file " + file + " has been updated successfully."];
+        requireEvidence(ok.some(prefix => result.content === prefix ||
+          result.content === prefix + " (file state is current in your context — no need to Read it back)"));
+        await writer.apply(file, row.cwd, { kind: "write", text: b.input.content });
+      } else {
+        const prefix = "The file " + file + " has been updated successfully.";
+        requireEvidence(result.content === prefix || result.content === prefix +
+          " (file state is current in your context — no need to Read it back)");
+        await writer.apply(file, row.cwd, { kind: "edit", before: b.input.old_string,
+          after: b.input.new_string, all: b.input.replace_all === true });
+      }
+    }
+  }
+  return { branch: branch.id, childId, model: branch.model, effort: branch.thinking, files: await writer.verify(), receivedAt };
+}
