@@ -11,7 +11,7 @@ import { createRepoProbe } from "../server/git.ts";
 import { DELIVERY_UNCONFIRMED_REFUSAL, STOPPED_MEMBER_RECHECK_MS } from "../server/delivery-exits.ts";
 import { ReviewerUnavailable } from "../server/reviewer-unavailable.ts";
 import { fixture } from "./brainstorm-fixture.mjs";
-import { answerMain, choice } from "./follow-up-fixture.mjs";
+import { answerMain, choice, document, submission } from "./follow-up-fixture.mjs";
 
 const ARCHIVED_REFUSAL = "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.";
 const ARCHIVED_REASON = "검증 대화가 보관되었거나 없습니다.";
@@ -274,21 +274,31 @@ test("R9 contract 12: a reviewer archived after its review (done) neither pauses
   assert.deepEqual(calls, []);
 });
 
-test("contract 12: while a follow-up review is in progress its reviewer stays required, as before (no silent wait)", async t => {
+test("contract 12: a reviewer archived during a follow-up review is not required; the follow-up review recovers it (C-5)", async t => {
   const f = await reviewing12(t, CROSS_REVIEW);
   let w = await reviewerSent(f);
   await answerMain(f, "reviewer", "result", { planReview: { planHash: w.heldApproval.decisionHash, verdict: "APPROVED", findings: [] } });
   await answerMain(f, "plan", "note");
+  await answerMain(f, "execute", "result", { summary: "구현 완료" });
   w = await row(f);
   assert.equal(w.planReview.stage, "done");
-  // The follow-up review's own state is the follow-up branch's; only its being in progress matters here.
-  f.engine.planReviewGate.followUpActive = () => true;
+  assert.equal(w.pending?.role, "plan", w.detail);
+  await answerMain(f, "plan", "plan", submission([await document(f, "b.md", "b-본문")], "B 지시"));
+  w = await row(f);
+  assert.equal(w.followUp?.stage, "reviewing", w.detail);
+  assert.equal(w.followUp.pending?.role, "reviewer");
+  const old = w.reviewer.id;
   const calls = interceptRecovery(f);
-  f.agents.get(w.reviewer.id).archived = true;
+  f.agents.get(old).archived = true;
+  assert.equal((await view(f)).resumeRefusal, undefined, "not a required member");
   await f.engine.tick();
-  assert.equal(w.status, "paused", w.detail);
-  assert.equal((await view(f)).resumeRefusal, ARCHIVED_REFUSAL);
-  assert.deepEqual(calls, []);
+  w = await row(f);
+  assert.equal(w.status, "active", w.detail);
+  assert.doesNotMatch(w.detail, /자동 진행을 멈췄습니다/);
+  assert.equal(f.engine.archivedMembers.has(f.id), false);
+  assert.ok(w.history.includes(old), "the follow-up review set the archived reviewer aside");
+  assert.deepEqual(w.followUpRenewed, { generation: w.followUp.generation, hash: w.followUp.version.hash });
+  assert.deepEqual(calls, [], "the first plan's recovery is not involved");
 });
 
 for (const [name, startChoice, role] of [["병렬개발 planner", PARALLEL_REVIEW, "plan"], ["교차개발 implementer", CROSS_REVIEW, "execute"]])

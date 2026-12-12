@@ -340,6 +340,74 @@ test("R8(c) a skip while the planner records the verdict starts after its note",
   await startedUnverified(f, "parallel", "사용자가 검증 건너뛰기를 골랐습니다.");
 });
 
+for (const [name, lose] of [
+  ["archived", (f, w) => { f.agents.get(w.reviewer.id).archived = true; }],
+  ["whose conversation cannot be created", (f, w) => {
+    // As after a replacement: a reviewer member not created yet, and its creation failing.
+    w.reviewer.workspaceId = null;
+    const create = f.port.create;
+    f.port.create = async (task, role, m, ...rest) => {
+      if (role === "reviewer") throw new Error("검증 대화를 만들지 못했습니다 (fixture).");
+      return create(task, role, m, ...rest);
+    };
+  }],
+]) test(`R8(c) after a skip, while the planner records, a reviewer ${name} is not needed: no recovery, no stop`, async t => {
+  const f = await reviewing(t);
+  let w = await f.live();
+  await answerMain(f, "reviewer", "result", blocked(w.heldApproval.decisionHash));
+  const reply = await f.engine.selectPlanReview(f.id, { enabled: true, skip: true, holdId: (await f.live()).heldApproval.id });
+  assert.equal(reply.ok, true, reply.detail);
+  w = await f.live();
+  assert.deepEqual([w.planReview.stage, w.planReview.skipped, w.pending?.role], ["revising", true, "plan"]);
+  const created = reviewers(f).length, member = w.reviewer.id;
+  lose(f, w);
+  for (let i = 0; i < 3; i++) await f.engine.tick();
+  w = await f.live();
+  assert.equal(w.status, "active", w.detail);
+  assert.equal(w.reviewer?.id, member, "the reviewer is not replaced");
+  assert.equal(w.planReview.regenerated, undefined, "no recovery");
+  assert.equal(reviewers(f).length, created, "no reviewer conversation is created");
+  assert.equal(w.pending?.role, "plan");
+  await answerMain(f, "plan", "note");
+  await startedUnverified(f, "parallel", "사용자가 검증 건너뛰기를 골랐습니다.");
+});
+
+test("R8 a skip on a paused task only records it; the resume starts the plan unverified", async t => {
+  const f = await reviewing(t);
+  let w = await f.live();
+  assert.equal((await f.engine.control(f.id, "pause")).ok, true);
+  const sent = f.sent.length;
+  const reply = await f.engine.selectPlanReview(f.id, { enabled: true, skip: true, holdId: w.heldApproval.id });
+  assert.equal(reply.ok, true, reply.detail);
+  assert.match(reply.detail, /일시정지 상태라 재개하면 이어집니다\.$/);
+  w = await f.live();
+  assert.equal(w.status, "paused", w.detail);
+  assert.equal(w.planReview.skipped, true);
+  assert.equal(w.phase, "plan");
+  assert.equal(w.pending, null, "the reviewer's request is dropped");
+  for (let i = 0; i < 2; i++) await f.engine.tick();
+  assert.equal((await f.live()).status, "paused");
+  assert.equal(f.sent.length, sent, "nothing starts while paused");
+  assert.equal((await f.engine.control(f.id, "resume")).ok, true);
+  await f.settle();
+  await startedUnverified(f, "parallel", "사용자가 검증 건너뛰기를 골랐습니다.");
+});
+
+test("R8 a skip on a paused task while the planner records keeps the pause; the note after the resume starts it", async t => {
+  const f = await reviewing(t);
+  let w = await f.live();
+  await answerMain(f, "reviewer", "result", blocked(w.heldApproval.decisionHash));
+  assert.equal((await f.engine.control(f.id, "pause")).ok, true);
+  const reply = await f.engine.selectPlanReview(f.id, { enabled: true, skip: true, holdId: (await f.live()).heldApproval.id });
+  assert.equal(reply.ok, true, reply.detail);
+  assert.match(reply.detail, /일시정지 상태라 재개하면 이어집니다\.$/);
+  w = await f.live();
+  assert.equal(w.status, "paused", w.detail);
+  assert.equal((await f.engine.control(f.id, "resume")).ok, true);
+  await answerMain(f, "plan", "note");
+  await startedUnverified(f, "parallel", "사용자가 검증 건너뛰기를 골랐습니다.");
+});
+
 test("R8 a skip at a stop starts at once", async t => {
   const f = await reviewing(t);
   await answerRaw(f, "reviewer", "블록 없음");

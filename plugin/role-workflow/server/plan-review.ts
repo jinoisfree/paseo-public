@@ -63,6 +63,7 @@ export class PlanReviewGate {
   followUpStep(w: Workflow, reviewRetry = false) { return capabilities(w).followUpReview ? this.followUps.step(w, reviewRetry) : Promise.resolve(); }
   followUpAct(...args: Parameters<FollowUpReview["act"]>) { return this.followUps.act(...args); }
   followUpActive(w: Workflow) { return capabilities(w).followUpReview && !!this.followUps.active(w); }
+  followUpReviewerLost(w: Workflow, reason: string) { return this.followUps.reviewerLost(w, reason); }
   /** Selects (or re-selects) the reviewer after the first plan, e.g. when the first plan skipped verification. */
   async chooseFollowUpReviewer(w: Workflow, choice: { provider: "codex" | "claude"; model: string; thinking?: string }) {
     const draft = structuredClone(w.reviewSelection);
@@ -188,9 +189,12 @@ export class PlanReviewGate {
     }
     await this.continueUnverified(w, `검증 담당을 쓸 수 없어 검증 없이 계속합니다: ${reason}`);
   }
-  /** Contract 12 병렬·교차 '검증 건너뛰기': continueUnverified with the user's reason. */
+  /**
+   * Contract 12 병렬·교차 '검증 건너뛰기': continueUnverified with the user's reason. A task the user paused only records
+   * the skip: the held plan is put back as unread, so the resume reads it again and the skipped review starts it.
+   */
   async skip(w: Workflow): Promise<void> {
-    await this.continueUnverified(w, "사용자가 검증 건너뛰기를 골랐습니다.");
+    await this.continueUnverified(w, "사용자가 검증 건너뛰기를 골랐습니다.", w.status !== "paused");
   }
   /** A review that could not be settled stops at `limit` with its reason, offering the three choices. */
   halt(w: Workflow, kind: PlanReviewHalt, text: string): void {
@@ -207,13 +211,23 @@ export class PlanReviewGate {
     this.restore(w);
     this.host.touch(w, `계획 검증을 확정하지 못했습니다: ${text} · '검증 없이 계속', '검증 1회 더', '새 검증 대화로 다시' 중에서 고르세요.`);
   }
-  /** Records why the plan goes on without a pass and starts it now, or as soon as the plan or its record arrives. */
-  async continueUnverified(w: Workflow, why: string): Promise<void> {
+  /**
+   * Records why the plan goes on without a pass and starts it now, or as soon as the plan or its record arrives. Without
+   * `start` (a paused task) a held plan is only put back as unread: the resume reads it again and `hold` starts it.
+   */
+  async continueUnverified(w: Workflow, why: string, start = true): Promise<void> {
     const review = w.planReview;
     review.unverifiedReason = why; review.skipped = true; review.error = why;
     delete review.halt;
     // A late reviewer answer finds no message of its own and is set aside (the turn-end hook and consume).
     this.dropReviewerWait(w);
+    if (w.heldApproval && w.reviewPlan && !w.pending && !start) {
+      const status = w.status;
+      this.restore(w);
+      w.status = status; w.asker = null;
+      this.host.touch(w, `${why} 보관한 계획을 검증 없이 시작합니다.`);
+      return;
+    }
     if (w.heldApproval && w.reviewPlan && !w.pending) return this.startUnverified(w);
     this.host.touch(w, w.heldApproval && w.reviewPlan ? `${why} 계획 담당의 기록 응답이 끝나면 시작합니다.` : `${why} 첫 계획이 나오면 검증 없이 시작합니다.`);
   }
@@ -226,10 +240,13 @@ export class PlanReviewGate {
     this.host.touch(w, review.unverifiedReason || "검증 없이 시작합니다.");
     await this.host.startReserved(w);
   }
-  /** Whether the held plan still waits for a review (a passed or unverified plan only for the plan it settled). */
+  /**
+   * Whether the held plan still waits for a review (a passed or unverified plan only for the plan it settled). A skipped
+   * review waits for none, even while the planner still records it.
+   */
   private reviewNeeded(w: Workflow) {
     const review = w.planReview;
-    if (w.reviewSelection.enabled !== true || ["done", "off"].includes(review.stage)) return false;
+    if (w.reviewSelection.enabled !== true || ["done", "off"].includes(review.stage) || review.skipped) return false;
     return !(["passed", "unverified_approved"].includes(review.stage) && review.hash === w.heldApproval?.decisionHash);
   }
   /** Drops the reviewer's message and its quota or transient retry, which could otherwise resend it after the review ended. */

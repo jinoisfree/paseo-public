@@ -59,8 +59,10 @@ function Started12({ choice, workflow, theme, onChanged }: { choice: SavedChoice
   const review = choice.method !== "solo" && !!choice.review ? workflow.planReview : undefined;
   const limit = workflow.planReview?.stage === "limit" && open;
   const halt = limit ? workflow.planReview?.halt : undefined;
-  const skippable = !!review && open && !UNSKIPPABLE.includes(review.stage ?? "waiting_choice");
   const hold = workflow.heldApproval;
+  // As the server refuses it: a plan already passed for the held plan (the stage alone when the view lacks either hash).
+  const passed = review?.stage === "passed" && (!review.hash || !hold?.decisionHash || review.hash === hold.decisionHash);
+  const skippable = !!review && open && !UNSKIPPABLE.includes(review.stage ?? "waiting_choice") && !passed;
   const { styles, option } = usePickerOptions(theme, busy, limit && hold ? "review-limit" : null);
   const muted = styles.muted;
   const decide = async (kind: ReviewDecision) => {

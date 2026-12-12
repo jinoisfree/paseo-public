@@ -136,7 +136,8 @@ export function followUpView(f: FollowUp | null | undefined, extra?: { status: s
   if (!extra) return view;
   if (extra.status === "needs_input" && FOLLOW_UP_ACTIVE.includes(f.stage) && !!f.reason) view.waiting = true;
   if (!!f.version && FOLLOW_UP_SKIPPABLE.includes(f.stage)) view.skippable = true;
-  if (extra.reviewEnabled && FOLLOW_UP_RENEWABLE.includes(f.stage)) view.renewable = true;
+  // The same condition as the server's renew: a submitted version, a chosen reviewer and a renewable stage.
+  if (!!f.version && extra.reviewEnabled && FOLLOW_UP_RENEWABLE.includes(f.stage)) view.renewable = true;
   if (f.verdict?.verdict === "BLOCKED") view.blockedVerdict = true;
   return view;
 }

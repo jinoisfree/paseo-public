@@ -384,6 +384,8 @@ const workflowSchema = z.object({
       failure: z.object({ turnId: z.string(), receiptId: z.string(), quotaRetryAt: z.number().optional() }).optional(),
       stopped: z.boolean().optional(), retryId: z.string().optional(), explicitChecked: z.boolean().optional(),
     }).optional(),
+    /** 교차개발: each bounded wait's count while the other wait holds the check (design-stage3 D-3); optional. */
+    waits: z.object({ result: z.number().int().nonnegative().optional(), unlinked: z.number().int().nonnegative().optional() }).optional(),
   }).nullable().optional(),
   recoveryDiagnostics: recoveryDiagnosticsSchema.optional(),
   baseline: baselineSchema.nullable().default(null),
@@ -471,12 +473,16 @@ const START_CHECKPOINT_REFUSAL = "개발 시작 복구 기록을 확인하지 �
 const MEMBER_ARCHIVED_REFUSAL = "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.";
 /** How confirmDelivery's stop of an unprotected delivery begins; resume repeats the same check, resend settles it (D-5 D1). */
 const DELIVERY_UNCONFIRMED_ERROR = "이전 메시지의 전달 여부를 확인할 수 없습니다.";
+/** Added to what a user's choice recorded on a paused task: nothing starts until the user resumes. */
+const PAUSED_RECORDED = "일시정지 상태라 재개하면 이어집니다.";
 /**
  * Contract 12 병렬·교차 (design-stage3 B-6): the plan reviewer is not a required member once its review is no longer
- * needed, so neither its archive nor its absence pauses, refuses or is shown for the task.
+ * needed, so neither its archive nor its absence pauses, refuses or is shown for the task. A skipped review (the user's
+ * skip, or a reviewer that could not be replaced) needs no reviewer either, even while the planner still records it.
  */
 function reviewSettled(w: Workflow) {
-  return !w.reviewSelection.enabled || ["done", "off", "unverified_approved", "passed"].includes(w.planReview.stage);
+  return !w.reviewSelection.enabled || ["done", "off", "unverified_approved", "passed"].includes(w.planReview.stage) ||
+    !!w.planReview.skipped;
 }
 /** The same failure as a reviewer that cannot be used, so contract 12 recovers it instead of stopping (B-4). */
 function reviewerUnavailable(error: unknown) {
@@ -2013,6 +2019,8 @@ export class WorkflowEngine {
           if (w.reviewSelection.enabled !== true || ["done", "off", "unverified_approved"].includes(review.stage) ||
               review.stage === "passed" && review.hash === w.heldApproval?.decisionHash) return { ok: false, detail: "건너뛸 검증이 없습니다." };
           await this.planReviewGate.skip(w);
+          // A paused task only records the skip; the user's resume goes on from it.
+          if (w.status === "paused") this.touch(w, `${w.detail} ${PAUSED_RECORDED}`);
         } else {
           if (review.stage !== "limit") return { ok: false, detail: "새 검증 대화는 계획 검증이 멈췄을 때만 고를 수 있습니다." };
           await this.planReviewGate.choose(w, { enabled: true, renew: true });
@@ -4871,11 +4879,11 @@ export class WorkflowEngine {
       !(member === w.reviewer && (member.workspaceId === null || this.optionalReviewer(w))));
   }
   /**
-   * Contract 12 병렬·교차's first-plan reviewer is not a required member (B-6). A follow-up review in progress keeps it
-   * required as before: its sent request has no other watcher for an archive, so passing over it could wait silently.
+   * Contract 12 병렬·교차's reviewer is never a required member (B-6), during a follow-up review too: observe hands an
+   * archived or missing follow-up reviewer to the follow-up review's own recovery (C-5), so nothing waits silently.
    */
   private optionalReviewer(w: Workflow) {
-    return reviewNeverStalls(w) && !this.planReviewGate.followUpActive(w);
+    return reviewNeverStalls(w);
   }
   /**
    * The periodic check's second look at members it remembered archived: one read each, as observe reads them. A member
@@ -5510,13 +5518,13 @@ export class WorkflowEngine {
     const check = w.recoveryCheck;
     if (check && check.nextCheckAt > this.now()) return;
     const detail = `${RESULT_WAIT} (${reason})`;
-    if (check && !check.reason.startsWith(RESULT_WAIT)) w.recoveryCheck = null;
+    if (check && !check.reason.startsWith(RESULT_WAIT)) this.switchWait(w, "result");
     if ((w.recoveryCheck?.attempts ?? 0) < RESULT_WAIT_DEFERRALS) {
       this.deferObservation(w, detail, reason === "continue"
         ? "구현 담당이 작업을 이어가고 있습니다. 미결 조정 항목의 반영과 구현 결과를 기다립니다. " : "");
       return;
     }
-    w.recoveryCheck = { ...check!, attempts: RESULT_WAIT_DEFERRALS + 1, lastCheckedAt: this.now(), reason: detail };
+    w.recoveryCheck = { ...w.recoveryCheck!, attempts: RESULT_WAIT_DEFERRALS + 1, lastCheckedAt: this.now(), reason: detail };
     // A flow the user already stopped keeps its state and gets no notice.
     if (w.status !== "active") return;
     w.status = "needs_input";
@@ -5525,7 +5533,9 @@ export class WorkflowEngine {
   }
   private deferObservation(w: Workflow, reason: string, detailPrefix = "") {
     const attempts = (w.recoveryCheck?.attempts ?? 0) + 1;
-    w.recoveryCheck = { attempts, reason, lastCheckedAt: this.now(), nextCheckAt: this.now() + transientDelay(attempts - 1) };
+    const waits = w.recoveryCheck?.waits;
+    w.recoveryCheck = { attempts, reason, lastCheckedAt: this.now(), nextCheckAt: this.now() + transientDelay(attempts - 1),
+      ...(waits ? { waits } : {}) };
     this.touch(w, `${detailPrefix}${reason} · 다음 이력 확인 ${new Date(w.recoveryCheck.nextCheckAt).toISOString()}`);
   }
   /**
@@ -5538,14 +5548,28 @@ export class WorkflowEngine {
     const check = w.recoveryCheck;
     const counted = !!check && (Object.values(UNLINKED_FAILURE) as string[]).includes(check.reason);
     if (counted && check!.nextCheckAt > this.now()) return;
-    if (check && !counted) w.recoveryCheck = null;
+    if (check && !counted) this.switchWait(w, "unlinked");
     if ((w.recoveryCheck?.attempts ?? 0) < FAILURE_LINK_DEFERRALS) { this.deferObservation(w, reason); return; }
-    w.recoveryCheck = { ...check!, attempts: FAILURE_LINK_DEFERRALS + 1, lastCheckedAt: this.now(), reason };
+    w.recoveryCheck = { ...w.recoveryCheck!, attempts: FAILURE_LINK_DEFERRALS + 1, lastCheckedAt: this.now(), reason };
     // A flow the user already stopped keeps its state, as the result wait does.
     if (w.status !== "active") return;
     w.status = "needs_input";
     w.asker = null;
     this.touch(w, `${reason} 이 확인을 ${FAILURE_LINK_DEFERRALS}회 미룬 뒤 자동 확인을 멈췄습니다. 대화의 오류·전달 내역을 확인하고 재개하거나 화면의 선택지를 고르세요.`);
+  }
+  /**
+   * A check held by another reason gives way to the `kind` wait. Other contracts start that wait from zero, as before.
+   * 교차개발 counts its two bounded waits apart (design-stage3 D-3): the count of the bounded wait it leaves is kept in
+   * `waits` and `kind` goes on from its own kept count, so neither wait can reset the other's bound.
+   */
+  private switchWait(w: Workflow, kind: "result" | "unlinked") {
+    const check = w.recoveryCheck!;
+    if (!crossLiveness(w)) { w.recoveryCheck = null; return; }
+    const waits = { ...check.waits };
+    if (check.reason.startsWith(RESULT_WAIT)) waits.result = check.attempts;
+    else if ((Object.values(UNLINKED_FAILURE) as string[]).includes(check.reason)) waits.unlinked = check.attempts;
+    w.recoveryCheck = { attempts: waits[kind] ?? 0, reason: check.reason, lastCheckedAt: check.lastCheckedAt,
+      nextCheckAt: check.nextCheckAt, waits };
   }
   private async stepWorkflow(w: Workflow) {
     if (w.recoveryCheck && this.now() < w.recoveryCheck.nextCheckAt) return;
@@ -5585,7 +5609,12 @@ export class WorkflowEngine {
       }
       // Contract 12 병렬·교차 (design-stage3 B-6): an archived or missing reviewer never pauses the task. Once its review is
       // not needed it is passed over; during the review it is recovered (recreated once, then unverified) and the step ends.
+      // A follow-up review waiting on it recovers it the same way (C-5); between its rounds it is passed over too.
       if (member === w.reviewer && this.optionalReviewer(w) && (!snapshot || snapshot.archived)) {
+        if (this.planReviewGate.followUpActive(w)) {
+          if (await this.planReviewGate.followUpReviewerLost(w, "검증 대화가 보관되었거나 없습니다.")) return false;
+          continue;
+        }
         if (reviewSettled(w)) continue;
         await this.planReviewGate.recoverReviewer(w, "검증 대화가 보관되었거나 없습니다.");
         return false;
@@ -6755,6 +6784,11 @@ export class WorkflowEngine {
     if (!snapshot || snapshot.archived) throw new Error("구현 대화를 사용할 수 없습니다.");
     if (!this.quiet(snapshot)) throw new Error("구현 담당이 아직 응답 중이거나 권한 응답을 기다리고 있습니다. 응답이 끝난 뒤 다시 고르세요.");
     const history = await this.port.history(w.execute.id, pending.id);
+    // Only a turn after this instruction (or its outstanding continuation) answers it: an earlier turn is never taken.
+    const continuation = delivery?.continuation;
+    if (!this.deliveryReceipt(pending, history) &&
+        !(continuation && this.deliveryReceipt({ id: continuation.id, deliveryHash: continuation.hash }, history)))
+      throw new Error("구현 대화에 이 지시 뒤의 응답이 없습니다. 구현 대화를 확인하거나 '다시 보내기'를 쓰세요.");
     if (!history.key || history.maintenance || history.failed !== null)
       throw new Error("구현 대화의 마지막 응답을 결과로 받을 수 없습니다. 응답이 없거나 실패한 턴입니다.");
     if (w.processed.includes(history.key)) throw new Error("구현 대화의 마지막 응답은 이미 처리했습니다. 결과로 받을 새 응답이 없습니다.");
@@ -6814,11 +6848,13 @@ export class WorkflowEngine {
     w.inbox = { ...issue.response, answers: true };
     w.planIssue = null;
     if (w.pending?.id === issue.pendingId) w.pending.stage = "sent";
-    w.status = "active";
+    // A task the user paused only records the choice; the resume handles the taken response.
+    const paused = w.status === "paused";
+    if (!paused) w.status = "active";
     w.asker = null;
-    this.touch(w, "사용자 확인으로 보존한 계획 응답을 받았습니다.");
+    this.touch(w, `사용자 확인으로 보존한 계획 응답을 받았습니다.${paused ? ` ${PAUSED_RECORDED}` : ""}`);
     await this.save();
-    await this.advance(w);
+    if (!paused) await this.advance(w);
   }
   /**
    * '계획 다시 요청': the kept planner response is dropped for good and, as releasePlanIssue would, the plan is asked for
@@ -6832,11 +6868,13 @@ export class WorkflowEngine {
     w.planIssue = null;
     const kept = !!w.inbox || (!!w.pending && w.pending.id !== issue.pendingId);
     if (!kept) this.queue(w, "plan", REPLAN, w.phase);
-    w.status = "active";
+    // A task the user paused only records the choice; the resume sends the request.
+    const paused = w.status === "paused";
+    if (!paused) w.status = "active";
     w.asker = null;
-    this.touch(w, kept ? PLAN_ISSUE_DROPPED : "보존한 계획 응답을 버리고 계획 담당에게 계획을 다시 요청합니다.");
+    this.touch(w, `${kept ? PLAN_ISSUE_DROPPED : "보존한 계획 응답을 버리고 계획 담당에게 계획을 다시 요청합니다."}${paused ? ` ${PAUSED_RECORDED}` : ""}`);
     await this.save();
-    await this.advance(w);
+    if (!paused) await this.advance(w);
   }
   private deliveryReceipt(pending: Pick<Pending, "id" | "deliveryHash">, history: History) {
     if (history.messageIds.includes(pending.id)) return pending.id;

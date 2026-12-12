@@ -68,6 +68,10 @@ if(q.get('scenario')==='halt')Object.assign(window.w,{mode:'federated',status:'n
 if(q.get('scenario')==='handed')Object.assign(window.w,{mode:'federated',status:'active',startChoice:started,
   planReview:{stage:q.get('stage')??'done',round:2,maxRounds:20,outcome:'unverified_approved',error:''},heldApproval:null,
   reviewGaps:q.has('gaps')?['첫 계획 검증 없음: 사용자가 검증 건너뛰기를 골랐습니다.','후속 계획 세대 2 검증 없이 전달: 사용자 선택']:undefined});
+// A plan review that passed: for the held plan (hash=h), for an earlier plan (hash=old), or with no hash in the view (hash=none).
+if(q.get('scenario')==='passed')Object.assign(window.w,{mode:'federated',status:'active',startChoice:started,
+  reviewSelection:{enabled:true,stage:'ready'},planReview:{stage:'passed',round:1,maxRounds:20,error:'',...(q.get('hash')==='none'?{}:{hash:q.get('hash')??'h'})},
+  heldApproval:{id:6,decisionHash:'h',summary:'요약',handoff:'인계'}});
 if(q.get('scenario')==='solo')Object.assign(window.w,{mode:'federated',status:'active',startChoice:{...started,method:'solo',model:null,review:null},
   planReview:{stage:'off',round:0,maxRounds:20,error:''}});
 const theme={colors:{surface0:'#111',surface1:'#181818',surface2:'#222',border:'#555',foreground:'#eee',foregroundMuted:'#aaa',accent:'#3366ff',accentForeground:'#ffffff',statusSuccess:'#22aa55',statusWarning:'#e0a020',statusDanger:'#d33'}};
@@ -553,6 +557,16 @@ test('U1-p unverified records are listed; once the plan is handed on there is no
   assert.equal(await page.getByTestId('start12-review-gaps').count(), 0, 'no records, no line');
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('U1-p2 a review passed for the held plan has nothing to skip, as the server refuses it; an earlier plan\'s pass still offers it', { timeout: 120000 }, async () => {
+  for (const [hash, shown] of [['h', 0], ['none', 0], ['old', 1]]) {
+    const { page, errors } = await open(`planner=claude&scenario=passed&hash=${hash}`);
+    await page.getByTestId('start12-review-progress').waitFor();
+    assert.equal(await page.getByTestId('start12-review-skip').count(), shown, hash);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
 });
 
 test('U1-q a task without plan review and a solo task have no review area', { timeout: 120000 }, async () => {

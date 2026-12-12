@@ -267,6 +267,75 @@ test("C5 an archived reviewer is recreated once and the new conversation reviews
   assert.equal(w.reviewGaps ?? undefined, undefined, "a reviewed version leaves no gap");
 });
 
+test("C5 a reviewer archived after it received the request never pauses: recreated once, then the version goes on unverified", async t => {
+  const x = await cross(t), { f, target } = x;
+  await x.submit([await document(f, "b.md", "b-본문")], "B 지시");
+  let w = await f.live();
+  assert.equal(w.followUp.stage, "reviewing", w.detail);
+  assert.deepEqual([w.followUp.pending?.role, w.followUp.pending?.stage], ["reviewer", "sent"]);
+  const old = w.reviewer.id, hash = w.followUp.version.hash;
+  // The request went to a conversation that is now archived: no answer will come.
+  f.agents.get(old).archived = true;
+  await f.engine.tick();
+  w = await f.live();
+  assert.equal(w.status, "active", w.detail);
+  assert.doesNotMatch(w.detail, /자동 진행을 멈췄습니다/);
+  assert.ok(w.history.includes(old), "the archived reviewer is set aside");
+  assert.deepEqual(w.followUpRenewed, { generation: w.followUp.generation, hash });
+  assert.equal(f.engine.archivedMembers.has(f.id), false);
+  assert.equal((await f.engine.list()).workflows.find(row => row.id === f.id).resumeRefusal, undefined);
+  await f.engine.tick();
+  w = await f.live();
+  const fresh = w.reviewer.id;
+  assert.notEqual(fresh, old);
+  assert.equal(w.followUp.stage, "reviewing", w.detail);
+  assert.equal(containing(f, fresh, hash).length, 1, "the same version goes to the new conversation");
+
+  // The new conversation is archived too: no second recreation, the version goes on unverified with its scope checked.
+  f.agents.get(fresh).archived = true;
+  await f.engine.tick();
+  w = await f.live();
+  assert.equal(w.status, "active", w.detail);
+  assert.equal(w.followUp.stage, "delivered", w.detail);
+  // The step that saw the archive ends there; the next one sends the executor's instruction.
+  await f.engine.tick();
+  w = await f.live();
+  assert.equal(containing(f, target, "B 지시").length, 1);
+  assert.ok(received(f, target).at(-1).prompt.includes(UNVERIFIED_COPY));
+  assert.match(w.reviewGaps.at(-1).text, /검증 담당을 쓸 수 없어 검증 없이 전달합니다: 검증 대화가 보관되었거나 없습니다/);
+  for (let i = 0; i < 3; i++) await f.engine.tick();
+  assert.equal(containing(f, target, "B 지시").length, 1, "delivered once");
+  assert.equal((await f.live()).status, "active");
+});
+
+test("C5 a follow-up reviewer archived while the task is paused does not refuse the resume; the next step recovers it", async t => {
+  const x = await cross(t), { f } = x;
+  await x.submit([await document(f, "b.md", "b-본문")], "B 지시");
+  let w = await f.live();
+  const old = w.reviewer.id;
+  assert.equal((await f.engine.control(f.id, "pause")).ok, true);
+  f.agents.get(old).archived = true;
+  assert.equal((await f.engine.list()).workflows.find(row => row.id === f.id).resumeRefusal, undefined);
+  assert.equal((await f.engine.control(f.id, "resume")).ok, true);
+  await f.engine.tick();
+  w = await f.live();
+  assert.equal(w.status, "active", w.detail);
+  assert.ok(w.history.includes(old));
+  assert.equal(w.followUp.stage === "saved" || w.followUp.stage === "reviewing", true, w.followUp.stage);
+});
+
+test("C5 contract 11 (same record): an archived follow-up reviewer still pauses and refuses the resume", async t => {
+  const x = await cross(t), { f } = x;
+  await x.submit([await document(f, "b.md", "b-본문")], "B 지시");
+  const w = await f.live();
+  w.contract = 11;
+  f.agents.get(w.reviewer.id).archived = true;
+  await f.engine.tick();
+  assert.equal(w.status, "paused", w.detail);
+  assert.equal(w.followUpRenewed, undefined);
+  await assert.rejects(f.engine.control(f.id, "resume"), /보관되어 재개할 수 없습니다/);
+});
+
 test("C2 skip at the limit and while blocked delivers once; renew at the limit reviews again in a new conversation", async t => {
   // Limit: one round, blocked, a changed version.
   const limit = await cross(t, { maxRounds: 1 });

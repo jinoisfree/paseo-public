@@ -8,6 +8,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { previousBuild } from "./previous-build.mjs";
 import { answerFollow, containing, document, received, world } from "./follow-up-fixture.mjs";
+import { FOLLOW_UP_RENEWABLE, followUpSchema, followUpView } from "../shared/follow-up.ts";
 
 const BASE_COMMIT = "4f9d217";
 const UNVERIFIED_COPY = "검증 없이 전달하는 후속 계획 고정 사본입니다.";
@@ -190,6 +191,13 @@ test("renew without a chosen reviewer is refused; skip remains", async t => {
   assert.match(refused.detail, /검증 없이 전달/);
   assert.equal((await act(f, "skip")).ok, true);
   assert.equal(containing(f, target, "B 지시").length, 1);
+});
+
+test("renewable is shown only under the server's renew condition: a submitted version is required", () => {
+  for (const stage of FOLLOW_UP_RENEWABLE) {
+    const bare = followUpSchema.parse({ generation: 1, stage, maxRounds: 3 });
+    assert.equal(followUpView(bare, { status: "needs_input", reviewEnabled: true }).renewable, undefined, `${stage} without a version`);
+  }
 });
 
 test("contract 10: a revision request answered without a plan is not asked again and shows the buttons only", async t => {

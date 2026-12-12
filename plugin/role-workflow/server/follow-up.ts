@@ -844,6 +844,18 @@ export class FollowUpReview {
     await this.skipReview(w, f, `검증 담당을 쓸 수 없어 검증 없이 전달합니다: ${reason}`, false);
   }
 
+  /**
+   * design-stage3 C-5 (contract 12): the reviewer conversation was seen archived or gone while this generation's message to
+   * it is outstanding (queued, or sent and never to be answered). It goes to the same recovery as a failed delivery:
+   * replaced once, then the version goes on unverified with its scope checked. False when nothing waits on the reviewer.
+   */
+  async reviewerLost(w: Workflow, reason: string): Promise<boolean> {
+    const f = this.active(w);
+    if (!f || !this.host.reviewNeverStalls(w) || f.pending?.role !== "reviewer") return false;
+    await this.renewOrSkip(w, f, reason);
+    return true;
+  }
+
   /** Tick: deliver what is due, collect answers that never arrived as events, and enact a held pass. */
   async step(w: Workflow, reviewRetry = false): Promise<void> {
     const f = this.active(w);

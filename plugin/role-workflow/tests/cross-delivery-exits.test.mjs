@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { WorkflowEngine } from "../server/engine.ts";
 import { CROSS_PLAN } from "../server/start-instructions.ts";
-import { FAILURE_LINK_DEFERRALS, RESEND_PREFIX } from "../server/delivery-exits.ts";
+import { FAILURE_LINK_DEFERRALS, RESEND_PREFIX, UNLINKED_FAILURE } from "../server/delivery-exits.ts";
 import { executorSelectionSchema } from "../shared/executor-selection.ts";
 import { reviewSelectionSchema } from "../shared/plan-review.ts";
 import { applySelectionBatch } from "../server/executor-selection.ts";
@@ -270,6 +270,77 @@ test("D3 accept_result takes the executor's last unhandled turn; refusals leave 
   assert.notEqual(f.engine.resultDeliveries.get(f.id)?.deliveryId, deliveryId, "the old protection is closed");
   assert.equal(x.toExecutor().length, 1, "nothing was sent to the executor");
   await assert.rejects(x.control("accept_result"), /자동으로 확인|결과로 받을 구현 지시가 없습니다/);
+});
+
+test("D3 accept_result never takes a turn from before the stopped instruction; the stop stays as it was", async t => {
+  const x = await start(t);
+  const { f, deliveryId } = x;
+  await stopResultWait(x);
+  const before = structuredClone(await f.live());
+  // The executor's latest turn does not follow this instruction (the instruction never arrived).
+  f.histories.set(x.executor, { text: RESULT, key: "earlier-turn", failed: null, messageIds: ["earlier-request"] });
+  await assert.rejects(x.control("accept_result"),
+    /^Error: 구현 대화에 이 지시 뒤의 응답이 없습니다\. 구현 대화를 확인하거나 '다시 보내기'를 쓰세요\.$/);
+  let w = await f.live();
+  assert.deepEqual([w.status, w.asker, w.pending.id, w.inbox, w.recoveryCheck], [before.status, before.asker, deliveryId, before.inbox, before.recoveryCheck]);
+  assert.ok(!w.processed.includes("earlier-turn"));
+  assert.equal(f.engine.resultDeliveries.get(f.id).deliveryId, deliveryId, "the protection stays");
+  assert.equal(x.reviews().length, 0);
+  // A turn after the instruction is taken.
+  f.histories.set(x.executor, { text: RESULT, key: "after-turn", failed: null, messageIds: ["earlier-request", deliveryId] });
+  await x.control("accept_result");
+  await f.settle();
+  w = await f.live();
+  assert.ok(w.processed.includes("after-turn"));
+  assert.equal(x.reviews().length, 1);
+});
+
+for (const cross of [true, false]) {
+  test(`D5 the result wait and an unlinked failure ${cross ? "count apart in 교차개발, so the bound still stops" : "keep resetting each other outside 교차개발, as before"}`, async t => {
+    const x = await start(t, { cross });
+    const { f } = x;
+    const w = await f.live();
+    const calls = [];
+    for (let i = 0; i < 12 && w.status === "active"; i++) {
+      if (w.recoveryCheck) x.at(Math.max(x.now(), w.recoveryCheck.nextCheckAt));
+      const kind = i % 2 ? "unlinked" : "result";
+      if (kind === "result") f.engine.deferResultWait(w, "history-incomplete");
+      else f.engine.deferUnlinkedFailure(w, UNLINKED_FAILURE.turn);
+      calls.push([kind, w.recoveryCheck.attempts]);
+    }
+    if (cross) {
+      assert.deepEqual(calls.filter(([kind]) => kind === "result").map(([, n]) => n), [1, 2, 3, 4, 5, 6]);
+      assert.deepEqual(calls.filter(([kind]) => kind === "unlinked").map(([, n]) => n), [1, 2, 3, 4, 5]);
+      assert.deepEqual([w.status, w.asker], ["needs_input", null]);
+      assert.ok(w.recoveryCheck.reason.startsWith("구현 결과 확인 대기"), w.recoveryCheck.reason);
+      assert.deepEqual((await x.view()).resultWait, { reason: "history-incomplete", duplicate: false });
+    } else {
+      // As before: the unlinked failure is not bounded here, and each switch starts the result wait from zero again.
+      assert.ok(calls.filter(([kind]) => kind === "result").every(([, n]) => n === 1), JSON.stringify(calls));
+      assert.equal(w.status, "active");
+      assert.equal(w.recoveryCheck.waits, undefined);
+    }
+  });
+}
+
+test("D6 on a paused task replan and accept_plan_response only record the choice; the resume goes on", async t => {
+  for (const action of ["replan", "accept_plan_response"]) {
+    const p = await planIssue(t);
+    assert.equal((await p.engine.control(p.id, "pause")).ok, true);
+    const before = p.sent.length;
+    const result = await p.engine.control(p.id, action);
+    assert.match(result.detail, /일시정지 상태라 재개하면 이어집니다\.$/, action);
+    let w = await p.state();
+    assert.equal(w.status, "paused", action);
+    assert.equal(w.planIssue, null);
+    assert.equal(p.sent.length, before, `${action}: nothing goes out while paused`);
+    assert.equal((await p.engine.control(p.id, "resume")).ok, true);
+    w = await p.state();
+    assert.notEqual(w.status, "paused");
+    if (action === "replan") assert.ok(p.sent.slice(before).some(row => row.id === "A" && /계획을 다시 내 주세요/.test(row.prompt)));
+    else assert.ok(p.sent.slice(before).some(row => row.id !== "A" && /보존된 계획의 구현 지시/.test(row.prompt)),
+      "the kept plan went on to the executor after the resume");
+  }
 });
 
 for (const cross of [true, false]) {
