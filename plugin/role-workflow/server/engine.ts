@@ -4412,6 +4412,9 @@ export class WorkflowEngine {
       w.transientPause = null;
       w.planFingerprint = "";
       w.repeatedPlans = 0;
+      // The user's resume also grants fresh report repairs; automatic recovery keeps what it has used.
+      w.completeRepairs = 0;
+      if (w.delegatedExecution) delete w.delegatedExecution.reviewRepairs;
     }
     const settings = await this.settings();
     // Only the user may grant a fresh budget; automatic retries stop at the limit instead.
