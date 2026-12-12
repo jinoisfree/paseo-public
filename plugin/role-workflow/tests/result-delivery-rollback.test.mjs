@@ -9,6 +9,7 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { WorkflowEngine } from "../server/engine.ts";
+import { followUpSchema } from "../shared/follow-up.ts";
 import { createRepoProbe, git } from "../server/git.ts";
 import { ManagedPushRunner } from "../server/managed-push.ts";
 import { block, choice, fixture } from "./brainstorm-fixture.mjs";
@@ -1050,4 +1051,178 @@ test("a reply's pending receipt can settle while another question continuation i
   assert.equal(resolved.receiptId, replyId);
   assert.deepEqual(steered, [replyId]);
   assert.equal(f.sent.length, 2);
+});
+
+async function reviewedCapturedDelivery(t) {
+  const { f, executor, deliveryId, observations } = await start(t, { contract: 10, withPushTarget: true });
+  const remote = path.join(f.dir, "fixture-origin.git");
+  await git(f.dir, ["clone", "--bare", "--quiet", ".", remote]);
+  await git(f.dir, ["remote", "set-url", "origin", remote]);
+  await git(f.dir, ["fetch", "--quiet", "origin"]);
+  const tree = path.join(f.dir, "implementation");
+  await git(f.dir, ["worktree", "add", "-q", "-b", "delegated", tree]);
+  const repository = await f.engine.probe.repository(tree);
+  const base = (await git(tree, ["rev-parse", "HEAD"])).trim();
+  const commit = async message => {
+    await git(tree, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-qm", message]);
+    return (await git(tree, ["rev-parse", "HEAD"])).trim();
+  };
+  const prior = await commit("Reviewed implementation");
+  const expectedTarget = { repository, remote: "origin", branch: "main", commit: prior };
+  const w = await f.live();
+  w.isolation = "worktree";
+  w.worktree = { path: repository, branch: "delegated", base, baseBranch: "main", workspaceId: "executor-space" };
+  w.execute.workspaceId = w.worktree.workspaceId;
+  w.repositories = [repository];
+  Object.assign(f.agents.get(executor), { cwd: repository, workspaceId: w.worktree.workspaceId, activeTurn: false });
+  f.agents.get("A").activeTurn = false;
+  f.port.showCoordinationCard = async () => {};
+  assert.equal((await f.engine.coordinationSubmit(executor, question)).ok, true);
+  await f.engine.coordinationCheckpoint(executor);
+  observations.set(deliveryId, matched(deliveryId, exactResult));
+  f.agents.get(executor).status = "idle";
+  await f.engine.deliveryEnded(executor, { turnId: "original-turn", outcome: "completed" });
+  assert.equal(f.engine.resultDeliveries.get(f.id).phase, "captured");
+
+  const verdict = { path: path.join(f.dir, "verdict.md"), judgement: "완료", condition: "교차 모델" };
+  await writeFile(verdict.path, "Independent review complete\n");
+  const check = async hash => {
+    const logPath = path.join(f.dir, hash + ".log");
+    await writeFile(logPath, await git(repository, ["rev-parse", "HEAD"]));
+    return { command: "git rev-parse HEAD", cwd: repository, commit: hash, exitCode: 0, logPath, criterion: "검토 변경본" };
+  };
+  const priorCheck = await check(prior);
+  await f.engine.captureArtifacts(w, "푸시 승인을 기다립니다.\n작업상태: 완료\n" + block("input", {
+    next: "푸시 대상 확인", pushTargets: [expectedTarget], verification: [priorCheck], verdict,
+  }), undefined, "A", "planner-final");
+  assert.equal(w.verification[0].state, "matched");
+  assert.equal(w.pushApprovalPending, true);
+  await f.engine.save();
+  const target = { ...expectedTarget, commit: await commit("Reviewed recovery") };
+  const { value } = await generation(f);
+  const input = { id: f.id, deliveryId, deliveryHash: value.deliveryHash, turnKey: value.turnKey,
+    expectedTarget, target, verification: [await check(target.commit)], verdict };
+  return { f, input, executor, base, remote, oldItem: value.coordination.items[0], priorCheck };
+}
+
+test("retiring a verified captured delivery preserves its question and readies only the new reviewed commit", async t => {
+  const { f, input, executor, oldItem, base, remote } = await reviewedCapturedDelivery(t);
+  const original = (await generation(f)).value;
+  await assert.rejects(f.engine.prepareManagedPush(f.id), /전달/);
+  const owner = path.join(f.dir, "owner");
+  await mkdir(owner, { recursive: true });
+  const authorize = candidate => writeFile(path.join(owner, "retire-implementation.json"),
+    JSON.stringify({ version: 1, ...candidate }), { mode: 0o600 });
+  await writeFile(input.verdict.path, `독립 검증 완료 ${input.target.commit}\n`);
+  await assert.rejects(f.engine.retireImplementation(input));
+  const calls = f.sent.length;
+  const beforeRemote = await git(f.dir, ["ls-remote", remote, "refs/heads/main"]);
+  assert.ok(beforeRemote.startsWith(base));
+  for (const changes of [
+    { turnKey: "0".repeat(64) },
+    { expectedTarget: { ...input.expectedTarget, commit: base } },
+    { deliveryHash: "0".repeat(64) },
+    { target: { ...input.target, branch: "another-branch" } },
+    { target: { ...input.target, commit: base } },
+    { verification: [{ ...input.verification[0], exitCode: 1 }] },
+    { verification: [{ ...input.verification[0], logPath: path.join(f.dir, "missing.log") }] },
+  ]) {
+    const invalid = { ...input, ...changes };
+    await authorize(invalid);
+    await assert.rejects(f.engine.retireImplementation(invalid));
+    const { value } = await generation(f);
+    assert.equal(value.phase, "captured");
+    assert.deepEqual(value.coordination.items[0], oldItem);
+    assert.deepEqual(value.workflow.pushTargets, [input.expectedTarget]);
+  }
+  await authorize(input);
+  Object.assign(f.agents.get(executor), { status: "running", activeTurn: true });
+  await assert.rejects(f.engine.retireImplementation(input));
+  Object.assign(f.agents.get(executor), { status: "idle", activeTurn: false });
+  const write = f.engine.store.write.bind(f.engine.store);
+  f.engine.store.write = async () => { throw new Error("interrupted fixture write"); };
+  await assert.rejects(f.engine.retireImplementation(input), /interrupted fixture write/);
+  f.engine.store.write = write;
+  await f.restart();
+  assert.deepEqual((await generation(f)).value.coordination, original.coordination);
+  const response = await f.engine.retireImplementation(input);
+  assert.equal(response.ok, true, response.detail);
+  await f.restart();
+  const view = (await f.engine.list()).workflows.find(row => row.id === f.id);
+  assert.deepEqual(view.pushTargets, [input.target]);
+  assert.deepEqual(view.coordination.map(item => [item.itemId, item.stage, item.answer]),
+    [[oldItem.itemId, "cancelled", null]]);
+  assert.deepEqual(view.coordination[0].payload, oldItem.payload);
+  assert.equal((await f.live()).pending, null);
+  assert.equal((await f.live()).inbox, null);
+  assert.equal(f.sent.length, calls);
+  const records = await f.engine.resultJournal.history(f.id);
+  assert.equal(records.length, 1);
+  const [ended] = records;
+  assert.equal(ended.deliveryId, input.deliveryId);
+  assert.equal(ended.receiptId, original.receiptId);
+  assert.equal(ended.turnKey, original.turnKey);
+  const archive = ended.workflow.retirement;
+  for (const key of ["Pending", "Inbox", "Verification", "Verdict"]) {
+    assert.deepEqual(archive["previous" + key], original.workflow[key[0].toLowerCase() + key.slice(1)]);
+  }
+  assert.deepEqual(archive.previousCoordination, original.coordination);
+  assert.deepEqual(archive.previousTarget, input.expectedTarget);
+  assert.deepEqual(await f.engine.retireImplementation(input), response);
+  assert.deepEqual(await f.engine.resultJournal.history(f.id), records);
+  Object.assign(f.agents.get("A"), { status: "running", activeTurn: true });
+  const prepared = await f.engine.prepareManagedPush(f.id);
+  assert.equal(prepared.state, "prepared");
+  assert.equal(prepared.approvedAt, null);
+  assert.equal(prepared.targets[0].commit, input.target.commit);
+  await assert.rejects(f.engine.executeManagedPush(f.id, prepared.id, true), /실행 중인 대화/);
+  Object.assign(f.agents.get("A"), { status: "idle", activeTurn: false });
+  await assert.rejects(f.engine.executeManagedPush(f.id, prepared.id, false), /명시적 푸시 승인/);
+  const w = await f.live();
+  w.pushTargets = [input.expectedTarget];
+  await assert.rejects(f.engine.executeManagedPush(f.id, prepared.id, true), /푸시 대상이 바뀌었습니다/);
+  assert.equal(w.managedPush.state, "prepared");
+  assert.equal(w.managedPush.approvedAt, null);
+  assert.equal(await git(f.dir, ["ls-remote", remote, "refs/heads/main"]), beforeRemote);
+});
+
+test("a passed but undelivered follow-up stays in history and requires its own exact recovery authorization", async t => {
+  const { f, input } = await reviewedCapturedDelivery(t);
+  const instruction = "Use the original start selection";
+  const hash = createHash("sha256").update(instruction).digest("hex");
+  const approval = { generation: 1, planHash: hash };
+  const w = await f.live();
+  w.followUp = followUpSchema.parse({
+    generation: 1, stage: "passed", step: 3, maxRounds: 20, round: 1, reviewed: [hash],
+    version: { hash, text: instruction, instruction, documents: [], folder: "g1-" + hash.slice(0, 12),
+      planScope: "within", decision: {}, inboxKey: "accepted-plan" },
+    verdict: { planHash: hash, verdict: "APPROVED", scope: "within", findings: [] },
+  });
+  await f.engine.save();
+  const original = structuredClone(w.followUp);
+  const owner = path.join(f.dir, "owner");
+  await mkdir(owner, { recursive: true });
+  await writeFile(input.verdict.path, `검토 완료 ${input.target.commit}\n`);
+  const retire = async (candidate) => {
+    await writeFile(path.join(owner, "retire-implementation.json"),
+      JSON.stringify({ version: 1, ...candidate }), { mode: 0o600 });
+    return f.engine.retireImplementation(candidate);
+  };
+  for (const binding of [null, { ...approval, generation: 2 }, { ...approval, planHash: "0".repeat(64) }]) {
+    await assert.rejects(retire(binding ? { ...input, followUp: binding } : input));
+    assert.deepEqual((await f.live()).followUp, original);
+  }
+  const bound = { ...input, followUp: approval };
+  w.followUp.queued = structuredClone(w.followUp.version);
+  await assert.rejects(retire(bound));
+  w.followUp.queued = null;
+  assert.equal((await retire(bound)).ok, true);
+  await f.restart();
+  const historical = (await f.engine.resultJournal.history(f.id))[0].workflow.retirement;
+  assert.deepEqual(historical.previousFollowUp, original);
+  const ended = (await f.live()).followUp;
+  assert.equal(ended.stage, "expired");
+  assert.deepEqual(ended.reviewed, original.reviewed);
+  assert.deepEqual(ended.verdict, original.verdict);
+  assert.equal((await f.engine.prepareManagedPush(f.id)).targets[0].commit, input.target.commit);
 });

@@ -50,7 +50,7 @@ import {
 } from "./shared/contracts";
 
 import { createNotifier } from "./server/notify";
-import { preparePush, executePush, recheckPush } from "./shared/managed-push";
+import { preparePush, executePush, recheckPush, retireImplementation } from "./shared/managed-push";
 import { folderList } from "./shared/folders";
 import { listFolders } from "./server/folders";
 
@@ -446,6 +446,10 @@ export default function contribute(server: PluginServerContext) {
         input.source,
       ),
     };
+  });
+  server.handle(retireImplementation, async (input, context) => {
+    attach(context.paseo);
+    return engine.retireImplementation(input);
   });
   server.handle(preparePush, async (input, context) => {
     attach(context.paseo);

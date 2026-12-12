@@ -209,7 +209,8 @@
       "slot": "policy",
       "children": {
         "vault.json": "vault",
-        "policy.json": "policy"
+        "policy.json": "policy",
+        "retire-implementation.json": "policy"
       },
       "note": "컨테이너만 공유하며 각 파일의 칸은 독립적"
     },

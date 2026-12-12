@@ -30,6 +30,7 @@ export interface ManagedPushHost {
   queuePushReview(w: Workflow): Promise<void>;
   cleanupWorktree(w: Workflow): Promise<void>;
   quiet(snapshot: Snapshot): boolean;
+  retiredPreview(w: Workflow): Promise<boolean>;
   busyWriter(w: Workflow): Promise<Workflow | null>;
 }
 
@@ -45,7 +46,7 @@ export class ManagedPushes {
     if (!w) throw new Error("작업을 찾을 수 없습니다.");
     return w;
   }
-  async pushReady(w: Workflow) {
+  async pushReady(w: Workflow, preview = false) {
     // A paused planner may already have published the exact approval request. Keep its
     // inbox for history; explicit prepare/approve must not restart implementation to read it.
     // compacted records an earlier completed compaction, not failure of the final response.
@@ -65,7 +66,9 @@ export class ManagedPushes {
     for (const member of [w.plan, w.execute, w.reviewer]) {
       if (!member) continue;
       const snapshot = await this.host.port().inspect(member.id);
-      if (!snapshot || snapshot.archived || member.compaction || !this.host.quiet(snapshot))
+      const reviewing = preview && member.id === w.plan?.id && snapshot?.status === "running" &&
+        !snapshot.permission && !snapshot.questions?.length && await this.host.retiredPreview(w);
+      if (!snapshot || snapshot.archived || member.compaction || (!reviewing && !this.host.quiet(snapshot)))
         throw new Error("실행 중인 대화가 끝난 뒤 푸시하세요.");
     }
     if (await this.host.busyWriter(w)) throw new Error("같은 저장소에서 다른 작업이 진행 중입니다.");
@@ -73,7 +76,7 @@ export class ManagedPushes {
   prepareManagedPush(id: string) {
     return this.host.serial(async () => {
       const w = await this.pushWorkflow(id);
-      await this.pushReady(w);
+      await this.pushReady(w, true);
       if (["plan", "active"].includes(w.progress) || w.invalidTargets || !w.pushTargets.length)
         throw new Error("구현·검증 후 푸시할 저장소·원격·브랜치·전체 커밋을 먼저 보고하세요.");
       if (w.managedPush && ["running", "checking", "unknown"].includes(w.managedPush.state))

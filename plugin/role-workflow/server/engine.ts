@@ -53,7 +53,8 @@ import { requestsWorkflowResume, requestsBrainstorm, normalizeModeLabel, modeLab
 import { JsonStore } from "./store";
 import { DevelopmentStartCheckpoints, startCheckpointMarker } from "./development-start-checkpoint";
 import { ManagedPushRunner } from "./managed-push";
-import { managedPushSchema, type ManagedPush } from "../shared/managed-push";
+import { authorizeRetirement, capturedImplementation, expireReviewedFollowUp, verifyRetirement } from "./implementation-retirement";
+import { managedPushSchema, retireImplementationInput, type RetirementInput, type ManagedPush } from "../shared/managed-push";
 import type { RepoProbe } from "./git";
 import { pushPending, type TurnEvidence } from "./push-evidence";
 import {
@@ -803,6 +804,8 @@ function outsideScope(w: Workflow, next: PushTarget[]) {
 
 export class WorkflowEngine {
   readonly store: JsonStore<Database>;
+  // Included only in the immutable ended generation staged by the current serialized transition.
+  private readonly retirementArchives = new Map<string, Record<string, unknown>>();
   private readonly resultJournal: ResultDeliveryJournal;
   private readonly resultDeliveries = new Map<string, ResultDelivery>();
   private readonly coordinationHistory = new Map<string, CoordinationItem[]>();
@@ -927,6 +930,7 @@ export class WorkflowEngine {
     renameWorkspaces: (w, marker) => this.renameWorkspaces(w, marker),
     cleanupWorktree: (w) => this.worktreeCleanup.run(w),
     queuePushReview: (w) => this.queuePushReview(w),
+    retiredPreview: (w) => this.retiredPreview(w),
     quiet: (snapshot) => this.quiet(snapshot),
     busyWriter: (w) => this.busyWriter(w),
   });
@@ -1418,7 +1422,7 @@ export class WorkflowEngine {
         // Old updaters inspect status and executor on the inner result generation. Old engines
         // reject its retired planner, leaving both the journal pointer and start checkpoint intact.
         const inner = startGuard ? { ...startGuard, execute: w.execute, status: w.status } : withoutEmptyOptionals(w);
-        const staged = await this.resultJournal.stage(delivery, delivery.ended ? { id: w.id } : inner);
+        const staged = await this.resultJournal.stage(delivery, delivery.ended ? this.retirementArchives.get(w.id) ?? { id: w.id } : inner);
         stagedDeliveries.push(staged);
         if (!delivery.ended) return this.resultDeliverySafeWait(startGuard ?? w, resultDeliveryMarker(staged.pointer));
       }
@@ -2289,6 +2293,89 @@ export class WorkflowEngine {
       this.setPushUnverified(w, unverified);
       w.artifactNotice = error instanceof Error ? error.message : String(error);
     }
+  }
+  private async retiredPreview(w: Workflow) {
+    if (!w.plan || w.pending || w.inbox || w.held || w.status !== "needs_input" || w.asker !== "plan" ||
+        w.progress !== "done" || w.phase !== "review" || !w.pushApprovalPending || w.pushTargets.length !== 1 ||
+        this.resultDeliveries.has(w.id) || this.compacting.has(w.plan.id) || this.planReviewGate.followUpActive(w)) return false;
+    const last = (await this.resultJournal.history(w.id)).at(-1)?.workflow.retirement;
+    return !!last && typeof last === "object" && unknownData(last, "planId") === w.plan.id && unknownData(last, "epoch") === w.pushEpoch &&
+      canonicalDecision(unknownData(last, "target")) === canonicalDecision(w.pushTargets[0]);
+  }
+
+  retireImplementation(value: RetirementInput) {
+    return this.serial(async () => {
+      const input = retireImplementationInput.parse(value);
+      await authorizeRetirement(this.policy.file, input);
+      const db = await this.db(), index = db.workflows.findIndex(w => w.id === input.id);
+      const original = db.workflows[index], originalDelivery = this.resultDeliveries.get(input.id);
+      if (!original || inertRecord(original)) throw new Error("복구할 구현 작업을 찾을 수 없습니다.");
+      const requestHash = createHash("sha256").update(canonicalDecision(input)).digest("hex");
+      const detail = "운영자 복구로 구현 인계를 종료했습니다. 미답 질문은 답변 없이 이력에 보존했습니다. 검증된 커밋의 푸시 대상 확인을 기다립니다.";
+      if (!originalDelivery) {
+        const last = (await this.resultJournal.history(input.id)).at(-1);
+        if (!original.pending && !original.inbox && last?.deliveryId === input.deliveryId && last.workflow.retirement &&
+            typeof last.workflow.retirement === "object" && unknownData(last.workflow.retirement, "requestHash") === requestHash &&
+            canonicalDecision(original.pushTargets) === canonicalDecision([input.target]))
+          return { ok: true as const, detail };
+        throw new Error("지정한 보호 인계가 현재 작업에 없습니다.");
+      }
+      const questions = capturedImplementation(original, originalDelivery, input);
+      const w = structuredClone(original), delivery = structuredClone(originalDelivery);
+      expireReviewedFollowUp(w, input.followUp);
+      if (db.childWriteDeliveries?.[input.id] || await this.busyWriter(original)) throw new Error("실행 또는 검토 중인 작업이 있습니다.");
+      const verification = await verifyRetirement(original, this.probe, input);
+      for (const member of [original.execute, original.reviewer, original.plan]) {
+        if (!member) continue;
+        const snap = await this.port.inspect(member.id);
+        const reviewing = member.id === original.plan?.id && snap?.status === "running";
+        const idle = snap && ["idle", "closed"].includes(snap.status) && snap.activeTurn === false;
+        if (!snap || member.compaction || this.compacting.has(member.id) || snap.archived || snap.permission ||
+            snap.questions?.length || (!idle && !reviewing))
+          throw new Error("담당자의 대화·권한·실행 상태가 복구 조건과 다릅니다.");
+      }
+      await authorizeRetirement(this.policy.file, input);
+      for (const q of questions) {
+        if (!this.coordinationEvent(w, delivery, { kind: "host" }, {
+          kind: "cancel", workflowId: q.workflowId, instructionId: q.instructionId, approvalId: q.approvalId,
+          itemId: q.itemId, eventId: `retire-${requestHash}-${questions.indexOf(q)}`,
+        })) throw new Error("미답 질문이 현재 구현 인계에 속하지 않습니다.");
+      }
+      if (hasPendingCoordination(delivery.coordination)) throw new Error("미결 조정 항목이 남아 있습니다.");
+      this.newPushPhase(w);
+      this.invalidatePush(w);
+      w.pushEpoch++;
+      w.pushTargets = [input.target];
+      w.verification = verification;
+      w.verdict = { ...input.verdict, recordedAt: new Date(this.now()).toISOString() };
+      w.pushApprovalPending = true;
+      w.phase = "review"; w.status = "needs_input"; w.asker = "plan";
+      w.pending = null; w.inbox = null; w.recoveryCheck = null;
+      w.execute!.lastTurnKey = input.turnKey;
+      if (!w.processed.includes(input.turnKey)) this.seen(w, input.turnKey);
+      this.touch(w, detail);
+      const retirement = { requestHash, target: input.target, planId: w.plan!.id, epoch: w.pushEpoch,
+        retiredAt: w.verdict.recordedAt, previousPending: original.pending, previousInbox: original.inbox,
+        previousTarget: input.expectedTarget, previousVerification: original.verification, previousVerdict: original.verdict,
+        previousResult: original.lastResult, previousFollowUp: original.followUp, previousCoordination: originalDelivery.coordination };
+      delete delivery.continuedQuestions;
+      delete delivery.coordinationRepairRequested;
+      delivery.ended = true;
+      // Stage history first. The atomic state write releases the old pointer and installs the new target together.
+      this.retirementArchives.set(w.id, { id: w.id, retirement });
+      db.workflows[index] = w;
+      this.resultDeliveries.set(w.id, delivery);
+      try {
+        await this.save();
+      } catch (error) {
+        if (this.resultDeliveries.get(w.id) === delivery) {
+          db.workflows[index] = original;
+          this.resultDeliveries.set(w.id, originalDelivery);
+        }
+        throw error;
+      } finally { this.retirementArchives.delete(w.id); }
+      return { ok: true as const, detail };
+    });
   }
   prepareManagedPush(id: string) {
     return this.managedPushes.prepareManagedPush(id);

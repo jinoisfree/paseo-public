@@ -1,6 +1,6 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { pushTargetSchema } from "./artifacts";
+import { pushTargetSchema, verificationSchema, verdictSchema } from "./artifacts";
 import { FULL_OID } from "./git-oid";
 
 export const managedPushStateSchema = z.enum([
@@ -52,4 +52,23 @@ export const recheckPush = defineRpc({
   name: "workflow.push-recheck",
   input: z.object({ id: z.string(), requestId: z.string().uuid() }),
   output: managedPushSchema,
+});
+
+const retirementTarget = pushTargetSchema.omit({ snapshot: true, publicIntegration: true }).strict();
+export const retireImplementationInput = z.strictObject({
+  id: z.string().min(1).max(240),
+  deliveryId: z.string().min(1).max(240),
+  deliveryHash: z.string().regex(/^[0-9a-f]{64}$/),
+  turnKey: z.string().min(1).max(240),
+  followUp: z.strictObject({ generation: z.number().int().positive(), planHash: z.string().regex(/^[0-9a-f]{64}$/) }).optional(),
+  expectedTarget: retirementTarget,
+  target: retirementTarget,
+  verification: z.array(verificationSchema.strict()).min(1).max(32),
+  verdict: verdictSchema.extend({ judgement: z.literal("완료"), condition: z.literal("교차 모델") }).strict(),
+});
+export type RetirementInput = z.infer<typeof retireImplementationInput>;
+export const retireImplementation = defineRpc({
+  name: "workflow.retire-implementation",
+  input: retireImplementationInput,
+  output: z.strictObject({ ok: z.literal(true), detail: z.string() }),
 });
