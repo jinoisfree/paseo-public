@@ -318,16 +318,16 @@ for (const provider of ["claude", "codex"]) {
     f.query.branches[0].childId = provider === "claude" ? "acaccab" : child;
     const original = [...f.parentRows];
     const cmd = 'git diff --check && npm test && git add -- a.txt && git commit -m "Review child changes"';
-    const rows = (requested, executed = requested) => provider === "claude" ? [
-      { type: "assistant", sessionId: parent, cwd: f.query.cwd,
+    const rows = (requested, executed = requested, directory = f.query.cwd) => provider === "claude" ? [
+      { type: "assistant", sessionId: parent, cwd: directory,
         message: { content: [{ type: "tool_use", name: "Bash", id: "review", input: { command: requested } }] } },
       { type: "user", sessionId: parent, message: { content: [result("review", "finished")] },
         toolUseResult: { stdout: "finished", stderr: "", interrupted: false } },
     ] : [
       { type: "response_item", payload: { type: "function_call", name: "exec_command", call_id: "review",
-        arguments: JSON.stringify({ cmd: requested }) } },
+        arguments: JSON.stringify({ cmd: requested, workdir: directory }) } },
       { type: "event_msg", payload: { type: "item_completed", thread_id: parent,
-        item: { type: "CommandExecution", cwd: f.query.cwd, command: ["/bin/zsh", "-lc", executed], status: "completed", exit_code: 0 } } },
+        item: { type: "CommandExecution", cwd: directory, command: ["/bin/zsh", "-lc", executed], status: "completed", exit_code: 0 } } },
       { type: "response_item", payload: { type: "function_call_output", call_id: "review", output: "Process exited with code 0" } },
     ];
     const check = async (calls, before = false) => {
@@ -340,7 +340,17 @@ for (const provider of ["claude", "codex"]) {
     assert.equal((await observeDelegatedChildren(f.api, f.query)).kind, "unavailable", "returning a folder confers no model credit");
     assert.equal(await check(rows(cmd), true), false, "command started before all children completed");
     assert.equal(await check(rows(cmd).slice(0, -1)), false, "missing receipt");
-    for (const unsafe of ["npm test &", "npm test && sh -c run", 'git commit -m "$(date)"', "git diff; npm test"])
+    const foregroundScript = [
+      'check() { sh -c "$1"; }', 'check "git diff --check" && npm test 2>&1 | tee test.log',
+      "python3 - <<'PY'", 'print("finished")', "PY",
+    ].join("\n");
+    assert.equal(await check(rows(foregroundScript)), true, "native foreground completion for the full script");
+    assert.equal(await check(rows(foregroundScript), true), false, "opaque script during child work");
+    const docs = path.join(f.query.cwd, "docs");
+    mkdirSync(docs);
+    assert.equal(await check(rows(foregroundScript, foregroundScript, docs)), true, "real check from the task document folder");
+    assert.equal(await check(rows(cmd, cmd, path.dirname(f.query.cwd))), false, "unrelated working directory");
+    for (const unsafe of ["npm test &", "nohup npm test", "npm test; disown", "setsid npm test", "cat <(npm test)"])
       assert.equal(await check(rows(unsafe)), false);
     if (provider === "codex") {
       assert.equal(await check(rows(cmd, "npm test")), false, "mismatched actual argv");
