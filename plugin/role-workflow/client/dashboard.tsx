@@ -11,7 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { ScrollView, TextInput } from "@getpaseo/plugin/client/react-native";
 import { useRpc, type PluginScreenProps } from "@getpaseo/plugin/client";
-import type { RpcOutput } from "@getpaseo/plugin";
+import type { RpcInput, RpcOutput } from "@getpaseo/plugin";
 import {
   status,
   configure,
@@ -52,6 +52,15 @@ const recoveryMetrics = [
   ["duplicate", "중복 실행"],
   ["manuallyRedelivered", "수동 재전달"],
 ] as const;
+
+const ABANDON_WARNING = "파일과 커밋은 그대로 남습니다. 이 작업 기록은 보관되고 되살릴 수 없습니다.";
+// TEMP(dev-structure-v2 AS): remove once shared/contracts.ts has the "abandon" action and `resumeRefusal` (use act / w.resumeRefusal directly).
+type ControlInput = RpcInput<typeof control>;
+type ControlCall = (input: Omit<ControlInput, "action"> & { action: ControlInput["action"] | "abandon" }) => Promise<RpcOutput<typeof control>>;
+const resumeRefusalOf = (w: object) => {
+  const value = (w as { resumeRefusal?: unknown }).resumeRefusal;
+  return typeof value === "string" && value ? value : undefined;
+};
 
 /** An empty or non-numeric entry stays invalid instead of silently becoming 0. */
 const typedNumber = (value: string) => (value.trim() === "" ? NaN : Number(value));
@@ -275,7 +284,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
     }, "작업을 재개했습니다.");
   }
   const button = useCallback(
-    (title: string, onPress: () => void, id?: string, unavailable = false) => {
+    (title: string, onPress: () => void, id?: string, unavailable = false, danger = false) => {
       return (
         <Pressable
           testID={id}
@@ -284,12 +293,51 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           onPress={onPress}
           style={s.button}
         >
-          <Text style={s.text}>{title}</Text>
+          <Text style={danger ? s.error : s.text}>{title}</Text>
         </Pressable>
       );
     },
-    [pending, s.button, s.text],
+    [pending, s.button, s.text, s.error],
   );
+  // A task row's own abandon step: "confirm" while asking, then the server's answer or the error.
+  const [abandoning, setAbandoning] = useState<Record<string, "confirm" | { text: string; failed: boolean }>>({});
+  async function abandon(id: string) {
+    setPending(true);
+    try {
+      const result = await (act as ControlCall)({ id, action: "abandon", message: "" });
+      setAbandoning((previous) => ({ ...previous, [id]: { text: result.detail, failed: false } }));
+      // The row leaves the active list once the server archives it, so the answer is kept as the notice too.
+      if (result.detail) setNotice(result.detail);
+      await load();
+    } catch (e) {
+      setAbandoning((previous) => ({ ...previous, [id]: { text: e instanceof Error ? e.message : String(e), failed: true } }));
+      await load();
+    } finally {
+      setPending(false);
+    }
+  }
+  function abandonControls(id: string) {
+    const step = abandoning[id];
+    const close = () => setAbandoning(({ [id]: _closed, ...rest }) => rest);
+    return (
+      <>
+        {step === "confirm" ? (
+          <>
+            <Text style={s.error}>{ABANDON_WARNING}</Text>
+            <View style={s.row}>
+              {button("그만두기 확인", () => void abandon(id), "workflow-abandon-confirm", false, true)}
+              {button("취소", close, "workflow-abandon-cancel")}
+            </View>
+          </>
+        ) : (
+          button("작업 그만두기", () => setAbandoning((previous) => ({ ...previous, [id]: "confirm" })), "workflow-abandon", false, true)
+        )}
+        {step && step !== "confirm" && (
+          <Text testID="workflow-abandon-result" style={step.failed ? s.error : s.muted}>{step.text}</Text>
+        )}
+      </>
+    );
+  }
   function startModeChoice(settings: Settings) {
     if (settings.askMode) return null;
     return (
@@ -807,7 +855,10 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           )}
         </View>
       )}
-      {visibleWorkflows.map((w) => (
+      {visibleWorkflows.map((w) => {
+        // The server says when a resume is certain to be refused; then the row explains why instead of offering it.
+        const refusal = resumeRefusalOf(w);
+        return (
         <View key={w.id} testID={`workflow-${w.id}`} style={s.card}>
           <Text style={s.title}>
             {w.cwd.split("/").findLast(Boolean)} #{String(w.number).padStart(2, "0")} {w.title} ·
@@ -878,11 +929,16 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           {(w.automatic || w.mode === "federated") && w.status === "completed" && (
             <Text style={s.muted}>이 계획 대화에 새 지시를 보내면 다시 시작합니다</Text>
           )}
+          {!!refusal && w.status !== "completed" && <Text style={s.muted} testID="workflow-resume-refusal">{refusal}</Text>}
           {(w.automatic || w.mode === "federated") && !w.retired && !w.generalTransition && w.status !== "completed" && (
             <>
-              <Text style={s.muted}>사용자 답변·추가 지시 (필요한 경우)</Text>
-              {field(`${w.title} 추가 지시`, messages[w.id] ?? "", (value) =>
-                setMessage(w.id, value),
+              {!refusal && (
+                <>
+                  <Text style={s.muted}>사용자 답변·추가 지시 (필요한 경우)</Text>
+                  {field(`${w.title} 추가 지시`, messages[w.id] ?? "", (value) =>
+                    setMessage(w.id, value),
+                  )}
+                </>
               )}
               {w.status === "active"
                 ? button(
@@ -893,18 +949,18 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
                         "다음 자동 작업을 일시정지했습니다.",
                       ),
                   )
-                : button("재개", () => resume(w.id))}
+                : !refusal && button("재개", () => resume(w.id))}
             </>
           )}
           {capabilities(w).standalone && w.status !== "completed" && !["done", "pushed", "no_push"].includes(w.progress ?? "active") && <>
             {w.status === "active" && button("압축 유지보수 일시정지", () => void run(() => act({id:w.id,action:"pause",message:""}), "압축 유지보수를 일시정지했습니다."))}
             {w.quotaWaiting && button("한도 자동 재개 취소", () => void run(() => act({id:w.id,action:"pause",message:""}), "자동 재개를 취소했습니다. 대화에서 직접 이어갈 수 있습니다."))}
-            {w.status === "paused" && !w.quotaWaiting && button("압축 유지보수 재개", () => void run(async () => {
+            {w.status === "paused" && !w.quotaWaiting && !refusal && button("압축 유지보수 재개", () => void run(async () => {
               // The server answers with the state it reached; a resume that did not happen is not reported as one.
               const result = await act({id:w.id,action:"resume",message:""});
               if (result.status !== "active") throw new Error(result.detail || "압축 유지보수를 재개하지 못했습니다.");
             }, "압축 유지보수를 재개했습니다."))}
-            {w.status === "error" && !w.quotaWaiting && !w.compactionRecovery && button("압축 유지보수 다시 확인", () => void run(() => act({id:w.id,action:"resume",message:""}), "압축 유지보수 상태를 확인했습니다."))}
+            {w.status === "error" && !w.quotaWaiting && !w.compactionRecovery && !refusal && button("압축 유지보수 다시 확인", () => void run(() => act({id:w.id,action:"resume",message:""}), "압축 유지보수 상태를 확인했습니다."))}
             {w.status === "error" && w.compactionRecovery && <>
               {button("압축 복구·재시도", () => void run(() => act({id:w.id,action:"retry_compaction",message:""}), "압축 복구 상태를 확인했습니다."))}
               <Text style={s.muted}>완료 이력을 먼저 확인합니다. 정확한 요청의 실패가 확인될 때만 새 요청으로 재시도합니다. 확인이 어려우면 대화에서 직접 /compact를 실행한 뒤 복구하세요.</Text>
@@ -912,8 +968,11 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           </>}
           {recoveryControls(w)}
           {w.mode === "federated" && !capabilities(w).current && !w.generalTransition && generalButton(w.id)}
+          {/* Last and apart from the rest: the server takes it from every unfinished task, retired ones included. */}
+          {w.status !== "completed" && abandonControls(w.id)}
         </View>
-      ))}
+        );
+      })}
       {button(
         settingsOpen ? "설정 접기" : "시작 설정·알림·반복 한도",
         () => setSettingsOpen(!settingsOpen),
