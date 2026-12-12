@@ -58,6 +58,27 @@ const recoveryMetrics = [
 const ABANDON_WARNING =
   "파일과 커밋은 그대로 남습니다. 이 작업 기록은 보관되고 되살릴 수 없습니다. 이 작업의 대화나 하위 에이전트가 아직 실행 중이면 먼저 멈춘 뒤 그만두세요.";
 
+/** design-stage3 D-2·E-3: the user's exits from a stopped delivery, each confirmed in place except the answer. */
+type StopExit = "resend_anyway" | "accept_result" | "answer_executor" | "accept_plan_response" | "replan";
+const STOP_EXITS: Record<StopExit, { label: string; testID: string; warning: string; done: string }> = {
+  resend_anyway: { label: "다시 보내기(중복될 수 있음)", testID: "workflow-resend-anyway", done: "구현 지시를 다시 보냈습니다.",
+    warning: "구현 대화가 그 지시를 이미 받아 실행했다면 같은 작업이 두 번 실행될 수 있습니다. 구현 대화의 마지막 응답을 먼저 확인하세요." },
+  accept_result: { label: "받은 것으로 보고 계속", testID: "workflow-accept-result", done: "구현 대화의 마지막 응답을 결과로 받았습니다.",
+    warning: "구현 대화의 마지막 응답을 이 지시의 결과로 계획 담당에게 넘깁니다. 다른 지시에 대한 응답이면 잘못된 결과가 검토됩니다." },
+  answer_executor: { label: "구현 담당에게 답 보내기", testID: "workflow-executor-answer", warning: "", done: "구현 담당에게 답을 보냈습니다." },
+  accept_plan_response: { label: "보존한 계획 응답으로 계속", testID: "workflow-accept-plan-response", done: "보존한 계획 응답을 받았습니다.",
+    warning: "보존한 응답이 마지막 지시에 대한 계획 담당의 답이 맞을 때만 고르세요." },
+  replan: { label: "계획 다시 요청", testID: "workflow-replan", done: "계획을 다시 요청했습니다.",
+    warning: "보존한 계획 응답을 버리고 계획 담당에게 계획을 다시 요청합니다." },
+};
+const RESULT_WAIT_REASONS: Record<string, string> = {
+  "receipt-missing": "대화 기록에 지시가 없음",
+  "read-failed": "기록 조회 실패",
+  "history-incomplete": "기록을 끝까지 읽지 못함",
+  "turn-ambiguous": "같은 지시의 응답이 여럿",
+  "completion-unproven": "완료를 증명하지 못함",
+};
+
 /** An empty or non-numeric entry stays invalid instead of silently becoming 0. */
 const typedNumber = (value: string) => (value.trim() === "" ? NaN : Number(value));
 
@@ -647,12 +668,113 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
       </View>
     );
   }
+  // design-stage3 E-3: a task row's own exit step: the exit asking for confirmation, then the server's answer or the error.
+  const [exitSteps, setExitSteps] = useState<Record<string, { confirm?: StopExit; result?: { text: string; failed: boolean } }>>({});
+  const [executorAnswers, setExecutorAnswers] = useState<Record<string, string>>({});
+  // A second press before the disabled state renders must not send the same exit twice.
+  const exitRunning = useRef(false);
+  async function exit(id: string, action: StopExit, message = "") {
+    if (exitRunning.current) return;
+    exitRunning.current = true;
+    setPending(true);
+    try {
+      const result: { ok: boolean; detail: string } = await act({ id, action, message });
+      setExitSteps((previous) => ({ ...previous, [id]: { result: { text: result.detail || STOP_EXITS[action].done, failed: !result.ok } } }));
+      if (result.ok && action === "answer_executor") setExecutorAnswers((previous) => ({ ...previous, [id]: "" }));
+      await load();
+    } catch (e) {
+      setExitSteps((previous) => ({ ...previous, [id]: { result: { text: e instanceof Error ? e.message : String(e), failed: true } } }));
+      await load();
+    } finally {
+      exitRunning.current = false;
+      setPending(false);
+    }
+  }
+  /** One exit's button, or in its place the warning with 확인/취소 while it is being confirmed. */
+  function exitButton(id: string, action: StopExit, unavailable = false) {
+    const { label, testID, warning } = STOP_EXITS[action];
+    if (exitSteps[id]?.confirm !== action)
+      return button(label, () => setExitSteps((previous) => ({ ...previous, [id]: { confirm: action } })), testID, unavailable);
+    return (
+      <View key={action} style={s.spacing}>
+        <Text style={s.error}>{warning}</Text>
+        <View style={s.row}>
+          {button("확인", () => void exit(id, action), `${testID}-confirm`)}
+          {button("취소", () => setExitSteps(({ [id]: _closed, ...rest }) => rest), `${testID}-cancel`)}
+        </View>
+      </View>
+    );
+  }
+  /** design-stage3 E-3: the stopped deliveries' exits; each shows only while its view field holds. */
+  function stopExits(w: Parameters<typeof workflowLabel>[0]) {
+    // The server refuses these while a general transition waits or after completion.
+    if (w.generalTransition || w.status === "completed") return null;
+    const answer = executorAnswers[w.id] ?? "";
+    const result = exitSteps[w.id]?.result;
+    const reason = !w.resultWait ? "" : Object.hasOwn(RESULT_WAIT_REASONS, w.resultWait.reason) ? RESULT_WAIT_REASONS[w.resultWait.reason] : w.resultWait.reason;
+    return (
+      <>
+        {w.resultWait && (
+          <Text style={s.muted} testID="workflow-result-wait">
+            구현 결과를 확인하지 못했습니다{reason ? ` (${reason})` : ""}. 재개하면 한 번 더 확인합니다.
+            {w.resultWait.duplicate ? "" : " 다시 보내려면 '다시 보내기(중복될 수 있음)'를 누르세요."}
+          </Text>
+        )}
+        {w.executorQuestion && (
+          <>
+            <Text style={s.muted} testID="workflow-executor-question">
+              구현 담당이 사용자 결정 질문을 구조화하지 못하고 답을 기다립니다. 구현 대화의 질문을 읽고 아래에 답을 적어 보내세요.
+            </Text>
+            <TextInput
+              accessibilityLabel={`${w.title} 구현 담당에게 보낼 답`}
+              multiline
+              maxLength={30000}
+              testID="workflow-executor-answer-input"
+              style={s.input}
+              value={answer}
+              onChangeText={(value: string) => setExecutorAnswers((previous) => ({ ...previous, [w.id]: value }))}
+            />
+            {button("구현 담당에게 답 보내기", () => void exit(w.id, "answer_executor", answer.trim()), "workflow-executor-answer", !answer.trim())}
+          </>
+        )}
+        {(w.resultWait || w.executorQuestion) && (
+          <View style={s.row}>
+            {w.resultWait && exitButton(w.id, "resend_anyway", w.resultWait.duplicate)}
+            {exitButton(w.id, "accept_result")}
+          </View>
+        )}
+        {w.resultWait?.duplicate && (
+          <Text style={s.muted} testID="workflow-resend-anyway-reason">
+            같은 지시가 이미 두 번 실행된 것이 확인되어 다시 보낼 수 없습니다. 받은 것으로 보고 계속하거나 작업을 그만두세요.
+          </Text>
+        )}
+        {w.planIssue && (
+          <>
+            <Text style={s.muted} testID="workflow-plan-issue">
+              계획 응답 확인 필요: 보존한 계획 담당의 응답이 마지막 지시에 대한 답인지 확인하지 못했습니다. 계획 대화를 확인한 뒤 고르세요.
+            </Text>
+            <View style={s.row}>
+              {exitButton(w.id, "accept_plan_response")}
+              {exitButton(w.id, "replan")}
+            </View>
+          </>
+        )}
+        {w.delegatedBlocked && (
+          <Text style={s.muted} testID="workflow-delegated-blocked">
+            하위 에이전트 대조로 멈췄습니다. 재개하면 사유를 지휘 대화에 한 번 더 보냅니다. 결과가 맞다면 계획 대화에 푸시 대상을 보고하게 하면 승인 카드가 뜹니다. 그만두기도 가능합니다.
+          </Text>
+        )}
+        {result && <Text testID="workflow-exit-result" style={result.failed ? s.error : s.muted}>{result.text}</Text>}
+      </>
+    );
+  }
   /** Escapes from a stop that only the user can settle; each says what it skips. */
   function recoveryControls(w: Parameters<typeof workflowLabel>[0]) {
     // The server refuses every control of a retired (read-only) task.
     if (w.retired || (!w.automatic && w.mode !== "federated")) return null;
     return (
       <>
+        {stopExits(w)}
         {w.deliveryUnconfirmed && !w.generalTransition && (
           <>
             <Text style={s.muted}>
