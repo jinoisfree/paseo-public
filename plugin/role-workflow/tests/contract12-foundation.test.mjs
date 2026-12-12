@@ -217,7 +217,7 @@ test("C12-07 the begin-development RPC is registered and answers that it is not 
   assert.ok(rpcs.has("workflow.begin-development"));
   assert.ok(rpcs.has("workflow.start-development"), "the contract 11 start stays");
   const reply = await rpcs.get("workflow.begin-development")({ id: "missing", choice: choice() }, { paseo: {} });
-  assert.deepEqual(reply, { ok: false, detail: "준비 중" });
+  assert.deepEqual(reply, { ok: false, detail: "이 작업에서는 새 개발 시작을 사용할 수 없습니다." });
 });
 
 test("C12-08 the host enrolls contract 12 only when asked, and its new conversations begin undecided", async t => {

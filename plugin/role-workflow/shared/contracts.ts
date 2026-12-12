@@ -365,7 +365,7 @@ export const reviewOptions = defineRpc({
 });
 export const selectPlanReview = defineRpc({
   name: "workflow.select-plan-review",
-  input: z.object({ id: z.string(), holdId: z.number().int().positive().optional(), ...reviewChoiceSchema.shape, extra: z.boolean().optional() }),
+  input: z.object({ id: z.string(), holdId: z.number().int().positive().optional(), ...reviewChoiceSchema.shape, extra: z.boolean().optional(), unverified: z.boolean().optional() }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 export const cancelImplementationReservation = defineRpc({

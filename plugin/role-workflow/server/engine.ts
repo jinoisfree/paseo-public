@@ -52,6 +52,7 @@ import { executorDefaults, oppositeProvider } from "../shared/assignment";
 import { requestsWorkflowResume, requestsBrainstorm, normalizeModeLabel, modeLabels, workflowRequestedMode, workflowRequestedLabel } from "../shared/mode-request";
 import { JsonStore } from "./store";
 import { DevelopmentStartCheckpoints, startCheckpointMarker } from "./development-start-checkpoint";
+import { CROSS_PLAN, PARALLEL_PLAN, SOLO_START } from "./start-instructions";
 import { ManagedPushRunner } from "./managed-push";
 import { authorizeRetirement, capturedImplementation, expireReviewedFollowUp, verifyRetirement } from "./implementation-retirement";
 import { managedPushSchema, retireImplementationInput, type RetirementInput, type ManagedPush } from "../shared/managed-push";
@@ -1883,10 +1884,17 @@ export class WorkflowEngine {
       return { providers: await this.planReviewGate.options(w) };
     });
   }
-  selectPlanReview(id: string, choice: { holdId?: number; enabled: boolean; provider?: "codex" | "claude"; model?: string; thinking?: string; extra?: boolean }) {
+  selectPlanReview(id: string, choice: { holdId?: number; enabled: boolean; provider?: "codex" | "claude"; model?: string; thinking?: string; extra?: boolean; unverified?: boolean }) {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(w => w.id === id);
       if (!w || !capabilities(w).planReview || !this.firstPlan(w)) throw new Error("첫 계획에서만 검증을 선택할 수 있습니다.");
+      // Contract 12 at the review limit: '검증 없이 계속' starts the reserved implementation without a pass (U7).
+      if (w.contract === 12 && choice.unverified && !choice.extra) {
+        if (inertRecord(w)) return { ok: false, detail: w.detail };
+        if (!choice.holdId || w.heldApproval?.id !== choice.holdId) return { ok: false, detail: "계획이 바뀌었습니다. 현재 계획을 다시 확인하세요." };
+        if (w.planReview.stage !== "limit") return { ok: false, detail: "검증 없이 계속은 검증 한도에 닿았을 때만 고를 수 있습니다." };
+        return this.approveExecutor(w, choice.holdId, true, true);
+      }
       if (screenStart(w) && !choice.extra) return { ok: false, detail: "최초 시작에서 선택한 검증 담당이 적용됩니다." };
       const draft = this.earlyReviewPicker(w) && !w.heldApproval && choice.holdId === undefined && !choice.extra;
       if (!draft && (!choice.holdId || w.heldApproval?.id !== choice.holdId)) return { ok: false, detail: "계획이 바뀌었습니다. 현재 계획을 다시 확인하세요." };
@@ -4367,10 +4375,78 @@ export class WorkflowEngine {
     });
   }
   /** Contract 12: the start screen's 단독개발·병렬개발·교차개발 submission. */
-  async beginDevelopment(id: string, input: StartChoice): Promise<{ ok: boolean; detail: string }> {
-    void id;
-    void input;
-    return { ok: false, detail: "준비 중" };
+  beginDevelopment(id: string, input: StartChoice): Promise<{ ok: boolean; detail: string }> {
+    return this.serial(async () => {
+      const w = (await this.db()).workflows.find(workflow => workflow.id === id);
+      if (!w?.plan || w.contract !== 12 || inertRecord(w)) return { ok: false, detail: "이 작업에서는 새 개발 시작을 사용할 수 없습니다." };
+      const parsed = startChoiceSchema.safeParse(input);
+      if (!parsed.success) return { ok: false, detail: parsed.error.issues.map(issue => issue.message).join(" · ") };
+      const choice = parsed.data;
+      if (w.startChoice) {
+        const same = canonicalDecision(w.startChoice) === canonicalDecision(choice);
+        if (same) await this.save();
+        return { ok: same, detail: same ? "같은 시작 요청을 이미 접수했습니다." : "다른 시작 요청을 이미 접수했습니다." };
+      }
+      if (w.mode !== "undecided" || w.execute || w.pending || w.inbox || w.lastInstruction ||
+          w.status !== "active" && w.status !== "needs_input")
+        return { ok: false, detail: "현재 작업 단계에서 개발을 시작할 수 없습니다." };
+      // No current-conversation delegation check, child observation or write guard: contract 12 does not track sub-agents.
+      if (choice.method === "parallel" && choice.model!.provider !== w.plan.config.provider.split("/")[0])
+        return { ok: false, detail: "현재 대화와 같은 제품의 하위 에이전트 모델을 선택하세요." };
+      const draft = executorSelectionSchema.parse({});
+      const review = reviewSelectionSchema.parse({ enabled: !!choice.review });
+      if (choice.method !== "solo") {
+        if (choice.method === "cross") {
+          const availability = await this.federationStatus(w.cwd);
+          if (!availability.available) return { ok: false, detail: availability.reason ?? "실행 가능한 제품이 없습니다." };
+        }
+        const apply = (state: ExecutorSelection, pick: NonNullable<StartChoice["model"]>) =>
+          applySelectionBatch(state, { ...pick, thinking: pick.thinking || "추론 없음" }, provider => this.executorChoice.catalog(w, provider));
+        try {
+          await apply(draft, choice.model!);
+          if (choice.review) {
+            await apply(review, choice.review);
+            await this.planReviewGate.validate(w, review);
+          }
+        } catch (error) {
+          return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+        }
+      }
+      const before = structuredClone(w);
+      // An older candidate may have interpreted the first prompt as a push request.
+      this.newPushPhase(w);
+      w.pushTargets = [];
+      w.startChoice = choice;
+      w.goal = choice.scope;
+      w.brainstorm = false;
+      w.singlePlan = null;
+      w.wantsFederation = false;
+      w.status = "active";
+      w.asker = null;
+      if (choice.method === "solo") this.generalMode.generalize(w);
+      else {
+        w.mode = "federated";
+        w.selectionDraft = draft;
+        w.reviewSelection = review;
+        w.implementationReserved = true;
+        // 단독·병렬 run in this conversation's folder: they start once an earlier writer there finishes (U1).
+        w.reservedPlacement = choice.placement;
+        if (choice.method === "parallel" || choice.build === "parallel") w.subagents = subagentStateSchema.parse({ enabled: true });
+      }
+      const instruction = choice.method === "solo" ? SOLO_START(choice.scope)
+        : choice.method === "parallel" ? PARALLEL_PLAN(choice.scope) : CROSS_PLAN(choice.build!, choice.scope);
+      this.queue(w, "plan", instruction, "plan");
+      this.touch(w, "개발 시작을 접수했습니다.");
+      try {
+        await this.save();
+      } catch (error) {
+        for (const key of Object.keys(w)) if (!Object.hasOwn(before, key)) delete (w as Record<string, unknown>)[key];
+        Object.assign(w, before);
+        return { ok: false, detail: `개발 시작을 저장하지 못했습니다. 다시 시도하세요. ${error instanceof Error ? error.message : String(error)}` };
+      }
+      await this.advance(w);
+      return { ok: true, detail: w.detail };
+    });
   }
   /** The mode card: chooses the mode, then tells the planner so the request continues. */
   selectMode(id: string, mode: "parallel" | "brainstorm" | "general" | "federated") {
