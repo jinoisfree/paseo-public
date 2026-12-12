@@ -26,8 +26,31 @@ export const planReviewSchema = z.object({
   path: z.string().default(""),
   outcome: z.enum(["passed", "unverified_approved", "off"]).nullable().default(null),
   error: z.string().default(""),
+  // design-stage3 B-2: optional keys only, so an earlier build drops them and a record without them is stored unchanged.
+  /** Why a `limit` stage stopped on a review it could not settle rather than on the round count. */
+  halt: z.enum(["violation", "hash", "format", "note", "reviewer"]).optional(),
+  /** Continue unverified at the next hold or recording answer (the user's skip, or a failed reviewer replacement). */
+  skipped: z.boolean().optional(),
+  /** The reviewer conversation was already recreated once for this held plan. */
+  regenerated: z.boolean().optional(),
+  /** The planner was asked once for a plan after a BLOCKED verdict answered by a note. */
+  noteAsked: z.boolean().optional(),
+  /** Why the plan went on without a pass, in words the user reads. */
+  unverifiedReason: z.string().optional(),
 });
 export type PlanReview = z.infer<typeof planReviewSchema>;
+export type PlanReviewHalt = NonNullable<PlanReview["halt"]>;
+
+/** design-stage3 B-5: the one correction asked of a reviewer whose planHash names another plan. */
+export const PLAN_HASH_REPAIR = (hash: string) =>
+  `planHash가 현재 보관 계획과 다릅니다. 현재 보관 계획의 planHash는 ${hash}입니다. 작업을 다시 하지 말고 이 계획에 대한 판정을 같은 형식의 상태 블록으로만 다시 출력하세요.`;
+/** design-stage3 B-5: the one request after a BLOCKED verdict was answered by a note. */
+export const BLOCKED_NOTE_REASK = "계획 검증에 차단 지적이 있어 note로는 진행할 수 없습니다. 지적을 반영한 plan을 내거나, 계획을 유지한다면 반박 근거를 summary에 적고 같은 plan을 다시 내세요. 다시 낸 plan은 검증을 한 번 더 받습니다.";
+/** design-stage3 B-5: the stop sentences of `halt` that are not a problem text of their own. */
+export const HALT_TEXT = {
+  violation: "검증 턴에서 파일 변경 또는 푸시가 관측됐습니다.",
+  note: "계획 담당이 차단 판정 뒤 새 계획 없이 두 번 응답했습니다.",
+} as const;
 export type ReviewSelection = z.infer<typeof reviewSelectionSchema>;
 
 export function reviewerEligibility(planner: string, provider: string, model: string,

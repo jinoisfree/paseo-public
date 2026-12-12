@@ -210,6 +210,15 @@ export const workflowViewSchema = recoveryViewSchema.extend({
   quotaWaiting: z.boolean().default(false),
   /** Why a resume is certain to be refused now (protected safe wait, archived member conversation, retired task); omitted otherwise. */
   resumeRefusal: z.string().optional(),
+  // design-stage3 E-6: computed from the stored state only, each omitted when it does not hold.
+  /** What went on without a review, in the order it happened. */
+  reviewGaps: z.array(z.string()).optional(),
+  /** The executor's result wait stopped at its limit: the reason in its parentheses and whether a duplicate run was proven. */
+  resultWait: z.object({ reason: z.string(), duplicate: z.boolean() }).optional(),
+  /** The executor asked an unstructured question twice and waits for the user's answer. */
+  executorQuestion: z.boolean().optional(),
+  /** Contract 11: the current-conversation delegation stopped on its child comparison. */
+  delegatedBlocked: z.boolean().optional(),
 });
 const runtimeCopyStatusSchema = z.object({
   state: z.enum(["ok", "drift", "unknown"]),
@@ -288,7 +297,7 @@ export const followUpAction = defineRpc({
   name: "workflow.follow-up-action",
   input: z.object({
     id: z.string(),
-    action: z.enum(["approve", "reject", "retry", "extra", "cancel", "reviewer"]),
+    action: z.enum(["approve", "reject", "retry", "extra", "cancel", "reviewer", "skip", "renew"]),
     provider: z.enum(["codex", "claude"]).optional(), model: z.string().optional(), thinking: z.string().optional(),
     // The wait the caller saw. When present the action applies only if the current follow-up review still matches.
     expect: z.object({ generation: z.number(), stage: z.string(), hash: z.string() }).optional(),
@@ -319,7 +328,9 @@ export const control = defineRpc({
   input: z.object({
     id: z.string(),
     /** "abandon" ends any unfinished task: its records and protections are released, files and conversations stay. */
-    action: z.enum(["pause", "resume", "general", "resend", "retry_compaction", "abandon"]),
+    action: z.enum(["pause", "resume", "general", "resend", "retry_compaction", "abandon",
+      // design-stage3 D-2: the user's exits from a stopped delivery; answer_executor carries its answer in message.
+      "resend_anyway", "accept_result", "answer_executor", "accept_plan_response", "replan"]),
     message: z.string().max(30000).default(""),
   }),
   output: z.object({
@@ -367,7 +378,9 @@ export const reviewOptions = defineRpc({
 });
 export const selectPlanReview = defineRpc({
   name: "workflow.select-plan-review",
-  input: z.object({ id: z.string(), holdId: z.number().int().positive().optional(), ...reviewChoiceSchema.shape, extra: z.boolean().optional(), unverified: z.boolean().optional() }),
+  input: z.object({ id: z.string(), holdId: z.number().int().positive().optional(), ...reviewChoiceSchema.shape, extra: z.boolean().optional(), unverified: z.boolean().optional(),
+    // design-stage3 B-7: contract 12 병렬·교차 '검증 건너뛰기' and '새 검증 대화로 다시'.
+    skip: z.boolean().optional(), renew: z.boolean().optional() }),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 export const cancelImplementationReservation = defineRpc({

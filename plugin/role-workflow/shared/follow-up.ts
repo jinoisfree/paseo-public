@@ -105,17 +105,38 @@ export interface FollowUpView {
   action: string;
   step: number;
   steps: string[];
+  // design-stage3 C-6: present (true) only when they hold.
+  /** The task waits for the user on this generation's own reason (retry is offered). */
+  waiting?: boolean;
+  /** '검증 없이 전달' may be chosen. */
+  skippable?: boolean;
+  /** '새 검증 대화로 다시' may be chosen. */
+  renewable?: boolean;
+  /** The last verdict was BLOCKED; the skip warning names it. */
+  blockedVerdict?: boolean;
 }
 
 export const followUpViewSchema = z.object({
   generation: z.number(), stage: followUpStageSchema, round: z.number(), maxRounds: z.number(), hash: z.string(),
   path: z.string(), reason: z.string(), action: z.string(), step: z.number(), steps: z.array(z.string()),
+  waiting: z.boolean().optional(), skippable: z.boolean().optional(), renewable: z.boolean().optional(), blockedVerdict: z.boolean().optional(),
 });
-export function followUpView(f: FollowUp | null | undefined): FollowUpView | null {
+/** Stages in which the user may hand the submitted version on without its review (design-stage3 C-2; `replace` is refused). */
+export const FOLLOW_UP_SKIPPABLE: readonly FollowUpStage[] = ["limit", "blocked", "revising", "saved", "reviewing"];
+/** Stages in which the user may restart the review in a new reviewer conversation (design-stage3 C-3). */
+export const FOLLOW_UP_RENEWABLE: readonly FollowUpStage[] = ["blocked", "revising", "saved", "reviewing", "limit"];
+/** `extra` is the task's own state the follow-up record does not hold; without it the view is the earlier one. */
+export function followUpView(f: FollowUp | null | undefined, extra?: { status: string; reviewEnabled: boolean }): FollowUpView | null {
   if (!f) return null;
-  return {
+  const view: FollowUpView = {
     generation: f.generation, stage: f.stage, round: f.round, maxRounds: f.maxRounds,
     hash: f.version?.hash ?? "", path: f.path, reason: f.reason || f.notice, action: f.action,
     step: f.step, steps: [...FOLLOW_UP_STEPS],
   };
+  if (!extra) return view;
+  if (extra.status === "needs_input" && FOLLOW_UP_ACTIVE.includes(f.stage) && !!f.reason) view.waiting = true;
+  if (!!f.version && FOLLOW_UP_SKIPPABLE.includes(f.stage)) view.skippable = true;
+  if (extra.reviewEnabled && FOLLOW_UP_RENEWABLE.includes(f.stage)) view.renewable = true;
+  if (f.verdict?.verdict === "BLOCKED") view.blockedVerdict = true;
+  return view;
 }

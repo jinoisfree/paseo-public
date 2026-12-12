@@ -15,7 +15,8 @@ import { compressionDecision, type ContextUsage } from "../shared/compression";
 import { executorSelectionSchema, selectionStageLabel, type ExecutorSelection } from "../shared/executor-selection";
 import { applySelectionBatch, selectionAnswers, pendingFields, timelineSelections, explicitSelection } from "./executor-selection";
 import type { ExecutorModel } from "./protocol";
-import { capabilities, contract11, screenStart } from "../shared/capabilities";
+import { capabilities, contract11, reviewNeverStalls, screenStart } from "../shared/capabilities";
+import { REVIEW_GAP_LIMIT, reviewGapSchema } from "./review-gaps";
 import { startWait } from "../shared/executor-picker";
 import { planConflictSchema } from "../shared/plan-disposition";
 import { generalStateSchema, type GeneralAgent } from "../shared/general-agent";
@@ -235,6 +236,13 @@ const workflowSchema = z.object({
   planReview: planReviewSchema.default(() => planReviewSchema.parse({})),
   /** The newest follow-up plan review (contract 9); its runtime lives beside the main file while it is active. */
   followUp: storedFollowUpSchema.nullable().optional(),
+  // design-stage3 B-8·C-2·C-5: optional records on the task, never in the strict follow-up authority file (H-3).
+  /** What went on without a review; kept to the end of the task and shown at the push approval. */
+  reviewGaps: z.array(reviewGapSchema).max(REVIEW_GAP_LIMIT).optional(),
+  /** The follow-up version the user handed on without its review; matched by generation and hash. */
+  followUpSkip: z.object({ generation: z.number(), hash: z.string() }).optional(),
+  /** The follow-up version whose reviewer conversation was already recreated once. */
+  followUpRenewed: z.object({ generation: z.number(), hash: z.string() }).optional(),
   /** A contract 9 brainstorm's stored plans, kept verbatim; the screen that used them is gone. */
   designPlans: z.unknown().optional(),
   implementationReserved: z.boolean().default(false),
@@ -1051,6 +1059,7 @@ export class WorkflowEngine {
     ready: (w) => this.followUpReady(w),
     mainFlowPending: (w) => this.mainFlowPending(w),
     enact: (w, d, inbox, instruction) => this.followUpEnact(w, d, inbox, instruction),
+    reviewNeverStalls: (w) => reviewNeverStalls(w),
   });
   private readonly archives = new Archives({
     lifecycle: () => this.lifecycle,
@@ -1494,7 +1503,7 @@ export class WorkflowEngine {
     if (this.deliveryReceipt(pending, history)) pending.stage = "sent";
     else { pending.budgetCharged = pendingCharged(pending as unknown as Pending); pending.stage = "queued"; }
   }
-  followUpAction(input: { id: string; action: "approve" | "reject" | "retry" | "extra" | "cancel" | "reviewer";
+  followUpAction(input: { id: string; action: "approve" | "reject" | "retry" | "extra" | "cancel" | "reviewer" | "skip" | "renew";
     provider?: "codex" | "claude"; model?: string; thinking?: string; expect?: { generation: number; stage: string; hash: string } }) {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(row => row.id === input.id);
@@ -1968,10 +1977,12 @@ export class WorkflowEngine {
       return { providers: await this.planReviewGate.options(w) };
     });
   }
-  selectPlanReview(id: string, choice: { holdId?: number; enabled: boolean; provider?: "codex" | "claude"; model?: string; thinking?: string; extra?: boolean; unverified?: boolean }) {
+  selectPlanReview(id: string, choice: { holdId?: number; enabled: boolean; provider?: "codex" | "claude"; model?: string; thinking?: string; extra?: boolean; unverified?: boolean; skip?: boolean; renew?: boolean }) {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find(w => w.id === id);
       if (!w || !capabilities(w).planReview || !this.firstPlan(w)) throw new Error("첫 계획에서만 검증을 선택할 수 있습니다.");
+      // design-stage3 B-7 '검증 건너뛰기' and B-5 '새 검증 대화로 다시'; the plan review branch (PR) replaces this line.
+      if (choice.skip || choice.renew) return { ok: false, detail: "준비 중" };
       // Contract 12 at the review limit: '검증 없이 계속' starts the reserved implementation without a pass (U7).
       if (w.contract === 12 && choice.unverified && !choice.extra) {
         if (inertRecord(w)) return { ok: false, detail: w.detail };
@@ -2734,7 +2745,7 @@ export class WorkflowEngine {
         implementationReserved: w.implementationReserved,
         reservedPlacement: w.reservedPlacement,
         reviewSelection: w.reviewSelection, planReview: w.planReview, reviewerAgentId: w.reviewer?.id ?? null,
-        ...(w.contract >= 9 ? { followUp: followUpView(w.followUp) } : {}),
+        ...(w.contract >= 9 ? { followUp: followUpView(w.followUp, { status: w.status, reviewEnabled: w.reviewSelection.enabled === true }) } : {}),
         ...(w.recoveryDiagnostics ? { recoveryDiagnostics: structuredClone(w.recoveryDiagnostics) } : {}),
         heldPlan: !!w.selectionPlan && w.inbox?.key === w.selectionPlan,
         planConflict: w.planConflict,
@@ -2761,9 +2772,11 @@ export class WorkflowEngine {
         automatic: automates(w),
         verdict: verdictView(w),
         generalTransition: w.generalTransition,
-        deliveryUnconfirmed: w.pending?.stage === "sending" && (w.status !== "active" || this.resultDeliveries.has(w.id)),
+        // A protected delivery is never resent by '전달 확인 후 다시 보내기'; its stop shows the result wait exits instead.
+        deliveryUnconfirmed: w.pending?.stage === "sending" && w.status !== "active" && !this.resultDeliveries.has(w.id) && !this.pendingResultDelivery(w),
         quotaWaiting: !!w.quotaPause && (w.status === "paused" || w.status === "error"),
         ...(refusals.get(w.id) ? { resumeRefusal: refusals.get(w.id) } : {}),
+        ...this.stage3View(w),
         updatedAt: w.updatedAt,
         progress: w.progress,
         ...(w.pushApprovalPending ? { pushApprovalPending: true } : {}),
@@ -2779,6 +2792,19 @@ export class WorkflowEngine {
         planUsage: w.plan?.usage ?? null,
         executeUsage: w.execute?.usage ?? null,
       })),
+    };
+  }
+  /** design-stage3 E-6: the stopped flows' exits, from the stored state and this process's records only (no conversation is read). */
+  private stage3View(w: Workflow) {
+    const gaps = w.reviewGaps?.map(g => g.text) ?? [];
+    const resultWait = resultWaitStopped(w.recoveryCheck)
+      ? { reason: new RegExp(`^${RESULT_WAIT} \\((.*)\\)$`, "s").exec(w.recoveryCheck!.reason)?.[1] ?? "", duplicate: this.recovery.pendingDuplicate(w) }
+      : null;
+    return {
+      ...(gaps.length ? { reviewGaps: gaps } : {}),
+      ...(resultWait ? { resultWait } : {}),
+      ...(this.resultDeliveries.get(w.id)?.coordinationRepairRequested ? { executorQuestion: true } : {}),
+      ...(contract11(w) && w.delegatedExecution?.phase === "blocked" ? { delegatedBlocked: true } : {}),
     };
   }
   enroll(
@@ -4619,7 +4645,8 @@ export class WorkflowEngine {
   generalTimeline(...args: Parameters<GeneralMode["generalTimeline"]>) {
     return this.generalMode.generalTimeline(...args);
   }
-  control(id: string, action: "pause" | "resume" | "general" | "resend" | "retry_compaction" | "abandon", message = "") {
+  control(id: string, action: "pause" | "resume" | "general" | "resend" | "retry_compaction" | "abandon" |
+    "resend_anyway" | "accept_result" | "answer_executor" | "accept_plan_response" | "replan", message = "") {
     return this.serial(async () => {
       const w = (await this.db()).workflows.find((candidate) => candidate.id === id);
       if (!w) throw new Error("자동 작업을 찾을 수 없습니다.");
@@ -4668,6 +4695,11 @@ export class WorkflowEngine {
       if (w.status === "completed")
         throw new Error("완료된 작업입니다. 계획 대화에 새 지시를 보내면 다시 시작합니다.");
       if (action === "resend") await this.resend(w);
+      else if (action === "resend_anyway") await this.resendAnyway(w);
+      else if (action === "accept_result") await this.acceptResult(w);
+      else if (action === "answer_executor") await this.answerExecutor(w, message);
+      else if (action === "accept_plan_response") await this.acceptPlanResponse(w);
+      else if (action === "replan") await this.replan(w);
       else if (action === "pause") await this.pause(w);
       else await this.resume(w, message.trim());
       return { ok: true as const, status: w.status, detail: w.detail };
@@ -6475,6 +6507,27 @@ export class WorkflowEngine {
       pending.stage = "queued";
     }
     await this.resume(w, "");
+  }
+  // design-stage3 D-2: the user's exits from a stopped delivery, called from control; bodies belong to the cross delivery branch (CD).
+  /** '다시 보내기(중복될 수 있음)': ends the protected record and sends the instruction again under a new delivery ID. */
+  private async resendAnyway(_w: Workflow): Promise<void> {
+    throw new Error("준비 중");
+  }
+  /** '받은 것으로 보고 계속': the executor's last turn becomes the result of the stopped instruction. */
+  private async acceptResult(_w: Workflow): Promise<void> {
+    throw new Error("준비 중");
+  }
+  /** '구현 담당에게 답 보내기': the user's answer to the executor's unstructured question, as a continuation. */
+  private async answerExecutor(_w: Workflow, _message: string): Promise<void> {
+    throw new Error("준비 중");
+  }
+  /** '보존한 계획 응답으로 계속': the planner response kept by planIssue is taken as the answer. */
+  private async acceptPlanResponse(_w: Workflow): Promise<void> {
+    throw new Error("준비 중");
+  }
+  /** '계획 다시 요청': the kept planner response is dropped and the plan is asked for again in one step. */
+  private async replan(_w: Workflow): Promise<void> {
+    throw new Error("준비 중");
   }
   private deliveryReceipt(pending: Pick<Pending, "id" | "deliveryHash">, history: History) {
     if (history.messageIds.includes(pending.id)) return pending.id;

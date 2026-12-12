@@ -2,7 +2,7 @@ import { resolveModelFromCatalog } from "./model-resolution";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { capabilities } from "../shared/capabilities";
-import { reviewerEligibility, type ReviewSelection } from "../shared/plan-review";
+import { reviewerEligibility, type PlanReviewHalt, type ReviewSelection } from "../shared/plan-review";
 import type { Decision } from "../shared/decision";
 import type { Settings } from "../shared/contracts";
 import type { Workflow, WorkflowPort, Member } from "./engine";
@@ -140,6 +140,23 @@ export class PlanReviewGate {
     await this.validate(w, draft);
     w.reviewSelection = draft;
     if (w.heldApproval && w.reviewPlan) await this.start(w);
+  }
+  // design-stage3 B-4·B-5·B-7 entry points; their bodies belong to the plan review branch (PR).
+  /** Contract 12 병렬·교차: recreate an unusable reviewer once for the same round, then continue unverified. */
+  async recoverReviewer(_w: Workflow, _reason: string): Promise<void> {
+    throw new Error("준비 중");
+  }
+  /** Contract 12 병렬·교차 '검증 건너뛰기': continueUnverified with the user's reason. */
+  async skip(_w: Workflow): Promise<void> {
+    throw new Error("준비 중");
+  }
+  /** A review that could not be settled stops at `limit` with its reason, offering the three choices. */
+  halt(_w: Workflow, _kind: PlanReviewHalt, _text: string): void {
+    throw new Error("준비 중");
+  }
+  /** Records why the plan goes on without a pass and starts it now, or as soon as the plan or its record arrives. */
+  async continueUnverified(_w: Workflow, _why: string): Promise<void> {
+    throw new Error("준비 중");
   }
   restore(w: Workflow) {
     if (w.reviewPlan) {

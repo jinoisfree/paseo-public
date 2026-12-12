@@ -76,6 +76,8 @@ export interface FollowUpHost {
   mainFlowPending(w: Workflow): boolean;
   /** Hands the reviewed plan to the common path of its flow; true only when the executor's instruction is queued. */
   enact(w: Workflow, d: Decision, inbox: Inbox, instruction: string): Promise<boolean>;
+  /** design-stage3 C-4·C-5: contract 12 병렬·교차, where a follow-up review never stops development by itself. */
+  reviewNeverStalls(w: Workflow): boolean;
 }
 
 const sha = (value: string | Buffer) => createHash("sha256").update(value).digest("hex");
@@ -832,7 +834,9 @@ export class FollowUpReview {
   }
 
   /** User decisions that the generation waits for; each returns whether it changed anything. */
-  async act(w: Workflow, action: "approve" | "reject" | "retry" | "extra" | "cancel"): Promise<{ ok: boolean; detail: string }> {
+  async act(w: Workflow, action: "approve" | "reject" | "retry" | "extra" | "cancel" | "skip" | "renew"): Promise<{ ok: boolean; detail: string }> {
+    // design-stage3 C-2·C-3 '검증 없이 전달' and '새 검증 대화로 다시'; their bodies belong to the follow-up branch (FU).
+    if (action === "skip" || action === "renew") return { ok: false, detail: "준비 중" };
     const f = w.followUp;
     if (!f || !FOLLOW_UP_ACTIVE.includes(f.stage) && f.stage !== "stopped") return { ok: false, detail: "진행 중인 후속 검토가 없습니다." };
     if (action === "cancel") {

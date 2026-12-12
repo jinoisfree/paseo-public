@@ -9,6 +9,18 @@ export function contract11(w: { contract?: number }) {
   return w.contract === 11;
 }
 
+/**
+ * Contract 12 병렬개발·교차개발 (design-stage3 G-2): plan review and its follow-ups never stop development by themselves;
+ * an unusable reviewer is replaced once, then the plan continues unverified with a visible record.
+ */
+export function reviewNeverStalls(w: { contract?: number; startChoice?: { method?: string } | null }): boolean {
+  return w.contract === 12 && w.startChoice?.method !== "solo";
+}
+/** Contract 12 교차개발 only (design-stage3 G-2): the cross delivery's bounded quiet waits and visible stops. */
+export function crossLiveness(w: { contract?: number; startChoice?: { method?: string } | null }): boolean {
+  return w.contract === 12 && w.startChoice?.method === "cross";
+}
+
 /** Persisted contracts are capabilities, never a reason to migrate an existing conversation. */
 export function capabilities(w: { contract?: number; mode: string; startChoice?: { method?: string } | null }) {
   const current = (w.contract ?? 1) >= 4;
