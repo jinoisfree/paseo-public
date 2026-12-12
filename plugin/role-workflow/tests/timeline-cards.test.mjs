@@ -38,8 +38,9 @@ test("AC-204: the actual placement port rejects an oversized blocker before time
 test("REQ-69E0-16: wait cards carry only the pinned wait and reject anything else", () => {
   const wait = { workflowId: "w", generation: 2, stage: "scope", hash: "a".repeat(64) };
   assert.deepEqual(timelineCardSchemas["follow-up-wait"].parse(wait), wait);
-  for (const stage of ["limit", "blocked"]) assert.equal(timelineCardSchemas["follow-up-wait"].parse({ ...wait, stage }).stage, stage);
-  assert.throws(() => timelineCardSchemas["follow-up-wait"].parse({ ...wait, stage: "reviewing" }));
+  // design-stage3 C-4: contract 12 cross development also posts visible waits of the other active stages.
+  for (const stage of ["limit", "blocked", "saved", "reviewing", "revising", "passed", "replace"]) assert.equal(timelineCardSchemas["follow-up-wait"].parse({ ...wait, stage }).stage, stage);
+  for (const stage of ["delivered", "canceled", "expired", "stopped"]) assert.throws(() => timelineCardSchemas["follow-up-wait"].parse({ ...wait, stage }));
   assert.throws(() => timelineCardSchemas["follow-up-wait"].parse({ ...wait, title: "extra" }));
   const push = { workflowId: "w", key: "k" };
   assert.deepEqual(timelineCardSchemas["push-approval"].parse(push), push);
