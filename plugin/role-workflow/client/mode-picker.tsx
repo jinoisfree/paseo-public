@@ -5,6 +5,7 @@ import { z } from "zod";
 import { selectMode, status, workflowViewSchema } from "../shared/contracts";
 
 import { DevelopmentStart } from "./development-start";
+import { screenStart } from "../shared/capabilities";
 import { modePickerCardSchema } from "../shared/timeline-cards";
 export { modePickerCardSchema };
 
@@ -57,7 +58,7 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
   );
   if (!loaded) return <View style={styles.box}><Text style={styles.muted}>진행 방식을 불러오는 중…</Text></View>;
   if (!workflow) return <Text style={styles.muted}>작업을 찾을 수 없습니다.</Text>;
-  if (contract >= 11) return <DevelopmentStart workflow={workflow} theme={theme}
+  if (screenStart({ contract })) return <DevelopmentStart workflow={workflow} theme={theme}
     onChanged={() => { void load().then(setWorkflow).catch(() => {}); }} />;
   return (
     <View style={styles.box}>

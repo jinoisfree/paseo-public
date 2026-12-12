@@ -2,7 +2,7 @@ import { timelinePlanningChoice } from "./executor-selection";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import type { AgentPermissionResponse, AgentTimelineItem } from "@getpaseo/protocol/agent-types";
-import { capabilities } from "../shared/capabilities";
+import { capabilities, screenStart } from "../shared/capabilities";
 import type { ProjectDefaults, Settings } from "../shared/contracts";
 import { generalAgentLabel, type GeneralAgent } from "../shared/general-agent";
 import { workflowRequestedMode } from "../shared/mode-request";
@@ -67,7 +67,7 @@ export class GeneralMode {
     failed: string | null,
     key: string,
   ) {
-    if (w.contract < 11 && w.mode === "undecided" && workflowRequestedMode(w, userText(request)) === "general")
+    if (!screenStart(w) && w.mode === "undecided" && workflowRequestedMode(w, userText(request)) === "general")
       this.generalize(w);
     if (w.mode !== "general" || w.plan?.id !== agentId || capabilities(w).current) return false;
     if (!w.goal) w.goal = goal || request;
@@ -171,7 +171,7 @@ export class GeneralMode {
       const w = (await this.host.db()).workflows.find(
         (row) => row.plan?.id === agentId && (row.mode === "general" || capabilities(row).current),
       );
-      if (w?.contract === 11) {
+      if (w && screenStart(w)) {
         if (w.brainstorm && timelinePlanningChoice(items)?.label === "개발 안 함")
           await this.host.choosePlanningMode(w, "개발 안 함");
         return;

@@ -1,5 +1,5 @@
-import { startSelectionSchema } from "./development-start";
-import { subagentChoiceSchema, subagentPlanSchema, subagentRunSchema } from "./subagent-plan";
+import { startChoiceSchema, startSelectionSchema } from "./development-start";
+import { storedSubagentPlanSchema, subagentChoiceSchema, subagentRunSchema } from "./subagent-plan";
 import { planReviewSchema, reviewSelectionSchema } from "./plan-review";
 import { followUpViewSchema } from "./follow-up";
 import { executorSelectionSchema } from "./executor-selection";
@@ -141,7 +141,7 @@ export const workflowViewSchema = recoveryViewSchema.extend({
   retired: z.boolean().default(false),
   /** Contract 10 parallel development: the branches, the user's model per branch and the host's last comparison. */
   subagents: z.object({
-    plan: subagentPlanSchema.nullable(),
+    plan: storedSubagentPlanSchema.nullable(),
     choices: z.record(z.string(), subagentChoiceSchema),
     runs: z.array(subagentRunSchema),
     issue: z.string(),
@@ -152,6 +152,10 @@ export const workflowViewSchema = recoveryViewSchema.extend({
   selection: executorSelectionSchema.nullable().default(null),
   startScope: z.string().optional(),
   startSelection: startSelectionSchema.nullable().optional(),
+  /** Contract 12 rows only: the start screen's choice. */
+  startChoice: startChoiceSchema.nullable().optional(),
+  /** Contract 12 병렬개발: changed files outside the plan, a warning that never blocks. */
+  scopeWarning: z.string().optional(),
   heldPlan: z.boolean().default(false),
   reviewSelection: reviewSelectionSchema.optional(),
   planReview: planReviewSchema.optional(),
@@ -254,6 +258,12 @@ export const currentDelegationSupport = defineRpc({
 export const startDevelopment = defineRpc({
   name: "workflow.start-development",
   input: z.object({ id: z.string().min(1), selection: startSelectionSchema }).strict(),
+  output: z.object({ ok: z.boolean(), detail: z.string() }),
+});
+/** Contract 12: the start screen's 단독개발·병렬개발·교차개발 submission. */
+export const beginDevelopment = defineRpc({
+  name: "workflow.begin-development",
+  input: z.object({ id: z.string().min(1), choice: startChoiceSchema }).strict(),
   output: z.object({ ok: z.boolean(), detail: z.string() }),
 });
 export const selectMode = defineRpc({

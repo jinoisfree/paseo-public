@@ -40,8 +40,11 @@ export function within(owned: string, file: string) {
 }
 const overlaps = (a: string, b: string) => within(a, b) || within(b, a);
 
-export const subagentPlanSchema = z.object({
-  branches: z.array(branchSchema).min(MIN_BRANCHES).max(MAX_BRANCHES),
+/** Contract 12 checks no branch count; this bounds only what the state file stores. */
+export const MAX_STORED_BRANCHES = 60;
+
+const planSchema = (max: number) => z.object({
+  branches: z.array(branchSchema).min(MIN_BRANCHES).max(max),
   /** Files only the executor itself edits while it integrates the branches (an index file, a lock file). */
   sharedFiles: z.array(fileSchema).max(30).default([]),
 }).superRefine(({ branches, sharedFiles }, ctx) => {
@@ -65,12 +68,20 @@ export const subagentPlanSchema = z.object({
     }
   }
 });
+/** The plan a new contract ≤11 plan is checked against: at most MAX_BRANCHES branches. */
+export const subagentPlanSchema = planSchema(MAX_BRANCHES);
+/** The same plan as stored and shown: wide enough for a contract 12 plan, which has no branch limit. */
+export const storedSubagentPlanSchema = planSchema(MAX_STORED_BRANCHES);
 export type SubagentPlan = z.infer<typeof subagentPlanSchema>;
 
-/** Why a plan block cannot start a contract 10 parallel task, or null when its branches are usable. */
-export function subagentPlanProblem(block: { branches?: unknown; sharedFiles?: unknown }): { plan: SubagentPlan } | { problem: string } {
+/**
+ * Why a plan block cannot start a parallel task, or null when its branches are usable. `max` is the branch limit;
+ * null checks only the stored bound (contract 12).
+ */
+export function subagentPlanProblem(block: { branches?: unknown; sharedFiles?: unknown }, max: number | null = MAX_BRANCHES): { plan: SubagentPlan } | { problem: string } {
   if (block.branches === undefined) return { problem: "병렬개발 계획에 branches가 없습니다" };
-  const parsed = subagentPlanSchema.safeParse({ branches: block.branches, sharedFiles: block.sharedFiles });
+  const schema = max === null ? storedSubagentPlanSchema : max === MAX_BRANCHES ? subagentPlanSchema : planSchema(max);
+  const parsed = schema.safeParse({ branches: block.branches, sharedFiles: block.sharedFiles });
   if (parsed.success) return { plan: parsed.data };
   return { problem: parsed.error.issues.slice(0, 4).map(issue => `${issue.path.join(".") || "branches"}: ${issue.message}`).join("; ") };
 }
@@ -100,7 +111,7 @@ export const subagentRunReportSchema = z.array(subagentRunSchema).max(MAX_REPORT
 export const subagentStateSchema = z.object({
   enabled: z.literal(true),
   /** The branches of the plan the user approved, with the hash of the plan they came from. */
-  plan: subagentPlanSchema.nullable().default(null),
+  plan: storedSubagentPlanSchema.nullable().default(null),
   planHash: z.string().default(""),
   /** The user's model and reasoning per branch, picked on the approval card; empty until then. */
   choices: z.record(branchIdSchema, subagentChoiceSchema).default({}),
@@ -195,10 +206,15 @@ export function subagentRunProblems(input: {
         problems.push(`갈래 ${branch.id}의 실제 변경 파일 ${pathLabel(file)}이 보고에서 빠졌습니다.`);
     }
   }
-  const permitted = [...input.plan.branches.flatMap(branch => branch.files), ...parentFiles];
-  for (const file of changed ?? []) if (!permitted.some(owned => within(owned, file)))
-    problems.push(`실제 변경 파일 ${pathLabel(file)}이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다. 변경 원인과 소유 범위를 확인하세요.`);
+  problems.push(...scopeWarnings(input.plan, input.changed ?? [], input.allowed));
   return [...new Set(problems)].slice(0, 12);
+}
+
+/** Each changed file no branch and no shared file owns; `allowed` adds folders the parent may write (the task documents). */
+export function scopeWarnings(plan: SubagentPlan, changed: readonly string[], allowed?: readonly string[]): string[] {
+  const permitted = [...plan.branches.flatMap(branch => branch.files), ...plan.sharedFiles, ...(allowed ?? [])];
+  return changed.filter(file => !permitted.some(owned => within(owned, file))).map(file =>
+    `실제 변경 파일 ${pathLabel(file)}이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다. 변경 원인과 소유 범위를 확인하세요.`);
 }
 
 /** The message that returns a mismatching result to the executor, with every reason. */
@@ -210,8 +226,13 @@ export function subagentReturn(problems: readonly string[]) {
   ].join("\n");
 }
 
-/** The assignment the executor receives with the plan; the same text goes into the task's handoff record. */
-export function subagentAssignment(plan: SubagentPlan, choices: Record<string, SubagentChoice>, provider: "codex" | "claude") {
+/**
+ * The assignment the executor receives with the plan; the same text goes into the task's handoff record.
+ * `advisory` (contract 12 교차개발 · 병렬모델구현) is a placeholder for now and reads the same as `strict`.
+ */
+export function subagentAssignment(plan: SubagentPlan, choices: Record<string, SubagentChoice>, provider: "codex" | "claude",
+  tone: "strict" | "advisory" = "strict") {
+  void tone;
   const tool = provider === "claude" ? "Agent 도구(model은 별칭, effort)" : "spawn_agent(model, reasoning_effort)";
   const lines = plan.branches.map(branch => {
     const choice = choices[branch.id];

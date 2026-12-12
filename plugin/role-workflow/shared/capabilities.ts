@@ -1,5 +1,14 @@
 export const CURRENT_CONTRACT = 10;
 
+/** Contracts 11 and 12: the host's development start screen decides the method, workers, review and placement. */
+export function screenStart(w: { contract?: number }) {
+  return (w.contract ?? 1) >= 11;
+}
+/** Contract 11 only devices: current-conversation delegation, the final development review gate, child comparison. */
+export function contract11(w: { contract?: number }) {
+  return w.contract === 11;
+}
+
 /** Persisted contracts are capabilities, never a reason to migrate an existing conversation. */
 export function capabilities(w: { contract?: number; mode: string }) {
   const current = (w.contract ?? 1) >= 4;

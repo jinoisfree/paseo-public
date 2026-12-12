@@ -10,6 +10,7 @@ import {
 import { useRpc } from "@getpaseo/plugin/client";
 import type { RpcOutput } from "@getpaseo/plugin";
 import { status } from "../shared/contracts";
+import { contract11 } from "../shared/capabilities";
 import { executePush, preparePush, recheckPush, type ManagedPush } from "../shared/managed-push";
 
 let focus = { id: "", revision: 0 };
@@ -163,7 +164,7 @@ const UNVERIFIED_TARGET_MARK = "최종 검증 기록 없음";
  */
 export function unverifiedTargets(w: Workflow) {
   if ((w.artifactNotice ?? "").startsWith(UNVERIFIED_TARGET_MARK)) return true;
-  if (w.contract !== 11 || w.mode !== "federated" || w.managedPush?.state === "pushed") return false;
+  if (!contract11(w) || w.mode !== "federated" || w.managedPush?.state === "pushed") return false;
   const targets = w.managedPush?.targets ?? w.pushTargets ?? [];
   return targets.length > 0 && !targets.every((target) => {
     const commit = target.snapshot?.developmentCommit ?? target.publicIntegration?.developmentCommit ?? target.commit;

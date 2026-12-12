@@ -9,6 +9,7 @@ import { DEFAULT_REVIEW_ROUNDS, reviewProgress, type PlanReview, type ReviewSele
 import { type executorPickerCardSchema, REVIEW_LOCKED, firstPlanGated, picksExecutor, pickerBlockers, pickerFocus, startChooses, type FocusTarget, pickerDefaultThinking, pickerThinking, BLINK_MS } from "../shared/executor-picker";
 import type { SubagentChoice, subagentPlanSchema } from "../shared/subagent-plan";
 import type { WorkflowProvider } from "../shared/assignment";
+import { screenStart } from "../shared/capabilities";
 
 export type ReviewChoice = { enabled: boolean | null; provider: WorkflowProvider | null; model: string; thinking: string | null };
 
@@ -118,7 +119,7 @@ export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean,
 /** Picks the federated executor from the live catalog, with every thinking option shown. */
 type PickerProps = {workflow: Workflow; theme: PluginHostProps["theme"]; onChanged?: () => void; placementDefault?: "ask" | "worktree" | "wait"};
 export function ExecutorPicker(props: PickerProps) {
-  if (props.workflow.retired || (props.workflow.contract ?? 1) >= 11) return null;
+  if (props.workflow.retired || screenStart(props.workflow)) return null;
   return <SinglePicker {...props} />;
 }
 /**

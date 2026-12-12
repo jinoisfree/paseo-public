@@ -22,6 +22,7 @@ import { focusManagedPush } from "./client/managed-push-panel";
 import { preparePush } from "./shared/managed-push";
 import { registerFolderOpen } from "./client/folder-open";
 import { ModePickerCard, modePickerCardSchema } from "./client/mode-picker";
+import { screenStart } from "./shared/capabilities";
 
 function WorkflowSidebarItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   return (
@@ -131,7 +132,7 @@ export default function contribute(client: PluginClientContext) {
         try {
           const { workflows } = await rpc(status, {});
           const workflow = findWorkflowByAgent(workflows, agent.id);
-          if (workflow && (workflow.contract ?? 1) >= 11 && workflow.mode === "undecided") {
+          if (workflow && screenStart(workflow) && workflow.mode === "undecided") {
             reportControl("개발 시작 화면에서 요청 범위와 담당을 선택하세요.");
             client.openScreen({ screenId: "workflow", params: { workflowId: workflow.id } });
             return;
