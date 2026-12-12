@@ -155,6 +155,22 @@ function VerdictRecord({ workflow: w, styles: s }: Pick<Props, "workflow" | "sty
   );
 }
 
+/** The phrase the server puts first in its notice for targets kept before the final review (server/engine.ts). */
+const UNVERIFIED_TARGET_MARK = "최종 검증 기록 없음";
+/**
+ * Contract 11 development targets are verified when every commit has a matched final check. Targets kept before that
+ * review, or after it was invalidated, are shown with a warning; the server's notice says the same while it lasts.
+ */
+export function unverifiedTargets(w: Workflow) {
+  if ((w.artifactNotice ?? "").startsWith(UNVERIFIED_TARGET_MARK)) return true;
+  if (w.contract !== 11 || w.mode !== "federated" || w.managedPush?.state === "pushed") return false;
+  const targets = w.managedPush?.targets ?? w.pushTargets ?? [];
+  return targets.length > 0 && !targets.every((target) => {
+    const commit = target.snapshot?.developmentCommit ?? target.publicIntegration?.developmentCommit ?? target.commit;
+    return (w.verification ?? []).some((check) => check.state === "matched" && check.commit === commit);
+  });
+}
+
 function requestState(push: Workflow["managedPush"], uncertain: string) {
   return {
     waiting: !!push && ["running", "checking", "unknown"].includes(push.state),
@@ -248,6 +264,11 @@ export function ManagedPushPanel({ workflow: w, refresh, styles: s }: Props) {
     <View style={s.spacing} testID={`managed-push-${w.id}`}>
       <Text style={s.title}>{push ? labels[push.state] : "푸시"}</Text>
       <VerdictRecord workflow={w} styles={s} />
+      {unverifiedTargets(w) && (
+        <Text accessibilityRole="alert" style={s.error} testID={`managed-push-unverified-${w.id}`}>
+          {UNVERIFIED_TARGET_MARK}: 최초 계획 담당의 최종 검증을 거치지 않은 푸시 대상입니다. 변경본과 시험 결과를 직접 확인한 뒤 승인하세요.
+        </Text>
+      )}
       {!!notice && (
         <Text accessibilityRole="alert" style={s.muted}>
           {notice}

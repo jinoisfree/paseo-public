@@ -262,6 +262,11 @@ const workflowSchema = z.object({
   pushCheck: pushCheckSchema.nullable().default(null),
   pushUnverified: z.boolean().default(false),
   pushApprovalPending: z.boolean().default(false),
+  // Why reported push targets were not taken: reasons already returned to the reporter, and one reply still waiting for it to be idle.
+  pushReplies: z.object({
+    sent: z.array(z.string()).default([]),
+    queued: z.object({ agentId: z.string(), reasons: z.array(z.string()) }).nullable().default(null),
+  }).optional(),
   pushReceipt: z
     .object({
       key: z.string(),
@@ -661,6 +666,12 @@ export interface NotificationEvent {
 }
 
 const UNVERIFIED_PUSH_NOTICE = "최초 계획 담당이 구현 결과, 변경본, 시험 로그, 판정 보고서를 검증한 뒤 푸시를 요청하세요.";
+/** The approval panel (client/managed-push-panel.tsx) shows its warning while the notice starts with this phrase. */
+const UNVERIFIED_TARGET_MARK = "최종 검증 기록 없음";
+const UNVERIFIED_TARGET_NOTICE = `${UNVERIFIED_TARGET_MARK}: 최초 계획 담당의 최종 검증을 거치지 않은 푸시 대상입니다. 변경본과 시험 결과를 직접 확인한 뒤 승인하세요.`;
+const UNVERIFIED_AFTER_REVIEW = "최종 검증한 커밋·저장소와 다른 푸시 대상이 보고되어 최종 검증 기록을 무효로 했습니다. 대상은 최종 검증 기록 없음 경고와 함께 승인 화면에 표시합니다.";
+const HIGH_RISK_TARGETS = "고위험 구현은 독립 최종 검증 전까지 푸시 대상을 받지 않습니다.";
+const UNDECIDED_TARGETS = "개발 방식이 정해지기 전에는 푸시 대상을 받지 않습니다. 개발 시작 화면에서 방식을 정한 뒤 다시 보고하세요.";
 const REVIEW =
   "구현 결과를 검토하세요. 규칙 30-verification 3.2–7절에 따라 handoff·impl-report와 실제 변경 파일·시험을 직접 확인하고, 설계 적합성(4.2)을 따로 판정한 뒤 작업 문서 폴더에 verdict.md를 쓰세요. 완료 조건 충족 시 complete, 부분 완료·미완료면 원인을 분류해 구체적 수정 계획과 함께 plan을 반환하세요.";
 const REPAIR = "작업을 다시 하지 말고, 직전 응답의 결과를 그대로 반영한 상태 블록만 출력하세요.";
@@ -2050,6 +2061,66 @@ export class WorkflowEngine {
     return w.contract === 11 && (w.mode === "undecided" || w.mode === "federated" &&
       (w.delegatedExecution?.phase !== "verifying" || !w.delegatedExecution.evidenceRefs.length));
   }
+  /** Why targets reported before the final review cannot be kept; empty when they are kept with a warning. */
+  private earlyTargetRefusal(w: Workflow, finalReview: boolean) {
+    if (finalReview && w.delegatedExecution?.reviewIssue) return w.delegatedExecution.reviewIssue;
+    if (w.mode === "undecided") return UNDECIDED_TARGETS;
+    if (w.delegatedExecution?.riskLevel === "high") return HIGH_RISK_TARGETS;
+    return "";
+  }
+  /** A structured request may open the approval wait unless the push already ran, runs or is unconfirmed. */
+  private approvalOpen(w: Workflow) {
+    if (w.progress === "pushed" || w.pushReceipt?.key === pushReviewKey(w.pushTargets)) return false;
+    return !w.managedPush || w.managedPush.state === "prepared" || w.managedPush.state === "failed";
+  }
+  /** Keeps reasons for the reporting conversation; a reason already returned in this task is not kept again. */
+  private queuePushReply(w: Workflow, agentId: string, reasons: string[]) {
+    const sent = w.pushReplies?.sent ?? [];
+    const fresh = [...new Set(reasons.map(reason => reason.trim()))].filter(reason => reason && !sent.includes(reason));
+    if (!fresh.length) return;
+    const queued = w.pushReplies?.queued;
+    const kept = queued?.agentId === agentId ? queued.reasons.filter(reason => !fresh.includes(reason)) : [];
+    w.pushReplies = { sent, queued: { agentId, reasons: [...kept, ...fresh].slice(-8) } };
+  }
+  /**
+   * Returns the kept reasons to the idle reporter once, as a plain message that is not a delivery: no pending, no status change.
+   * A busy conversation, a delivery in flight or a result being protected defers it to a later turn end or tick.
+   */
+  private async flushPushReply(w: Workflow) {
+    const replies = w.pushReplies, queued = replies?.queued;
+    if (!replies || !queued || this.stopped || inertRecord(w)) return;
+    const settle = (reasons: string[]) => {
+      replies.sent = [...replies.sent.filter(reason => !reasons.includes(reason)), ...reasons].slice(-30);
+      replies.queued = null;
+    };
+    const role = memberRole(w, queued.agentId);
+    if (!role) {
+      replies.queued = null;
+      await this.save();
+      return;
+    }
+    if (w.pending || w.inbox || this.resultDeliveries.has(w.id) || this.compacting.has(queued.agentId) || w[role]?.compaction) return;
+    const snapshot = await this.port.inspect(queued.agentId).catch(() => null);
+    if (!snapshot || snapshot.archived || !this.quiet(snapshot) || snapshot.questions?.length) return;
+    const reasons = [...queued.reasons];
+    const id = `role-workflow-push-reply:${w.id}:${createHash("sha256").update(reasons.join("\n")).digest("hex").slice(0, 16)}`;
+    const prompt = [
+      `작업 ID: ${w.id}`,
+      "호스트가 이 대화에서 보고한 푸시 대상을 받지 않았거나 처리 방식을 바꿨습니다.",
+      ...reasons.map(reason => `- ${reason}`),
+      "작업 상태는 바뀌지 않았습니다. 고칠 수 있으면 대상을 고쳐 상태 블록 pushTargets로 다시 보고하고, 고칠 수 없으면 사용자에게 이 사유를 알리세요. 셸에서 직접 push하지 마세요.",
+    ].join("\n");
+    // Recorded before sending: a failure after this point loses one reply instead of repeating it.
+    settle(reasons);
+    await this.save();
+    try {
+      await this.port.send(queued.agentId, prompt, id);
+    } catch {
+      replies.sent = replies.sent.filter(reason => !reasons.includes(reason));
+      replies.queued = { agentId: queued.agentId, reasons };
+      await this.save().catch(() => {});
+    }
+  }
 
   private async verifiedDevelopmentTargets(w: Workflow, targets: PushTarget[]) {
     if (directsChildren(w)) {
@@ -2162,6 +2233,7 @@ export class WorkflowEngine {
     const prose = proseArtifacts(text);
     const readOnlyReview = isReadOnlyReview(w, agentId, decision, evidence);
     const development = w.contract === 11 && w.mode === "federated";
+    const replies: string[] = [];
     const finalReview = development && w.phase === "review" && w.delegatedExecution?.phase === "verifying" &&
       w.plan?.id === agentId && !!w.lastResult && !!decision && (decision.status === "complete" ||
         decision.status === "input" && (!!decision.verification?.length || this.finalPushRequest(decision, text)));
@@ -2188,15 +2260,25 @@ export class WorkflowEngine {
         w.delegatedExecution.evidenceRefs = [];
         w.pushTargets = [];
         this.invalidatePush(w, "active");
+        replies.push(UNVERIFIED_AFTER_REVIEW);
       }
     }
+    const reported = !!(decision?.pushTargets ?? prose.pushTargets);
     const needsReview = this.needsFinalDevelopmentReview(w);
-    if (!needsReview) {
-      await this.captureTargets(w, prose, decision, evidence, readOnlyReview);
+    // Valid targets are kept at any stage; only a failed final review, high risk and an undecided mode still refuse them.
+    const refusal = needsReview ? this.earlyTargetRefusal(w, finalReview) : "";
+    if (!refusal) {
+      await this.captureTargets(w, prose, decision, evidence, readOnlyReview, replies);
+      const accepted = reported && !w.invalidTargets && w.pushTargets.length > 0;
+      // A structured report waiting for the user is an approval request whatever its wording.
+      const requested = accepted && !!decision?.pushTargets?.length &&
+        (decision.status === "input" || decision.status === "complete") && this.approvalOpen(w);
       await this.capturePushEvidence(
         w, evidence ?? { report: text, changed: false, pushes: [] },
-        !!(decision?.pushTargets ?? prose.pushTargets), agentId, turnKey, progress,
+        reported, agentId, turnKey, progress, requested,
       );
+      if (needsReview && accepted)
+        w.artifactNotice = UNVERIFIED_TARGET_NOTICE + (w.pushApprovalPending ? " 푸시 승인 또는 실행을 기다립니다." : "");
     } else {
       // Repository scopes still pass through the ordinary path validation during implementation.
       await this.captureTargets(w, { ...prose, pushTargets: undefined }, decision && { ...decision, pushTargets: undefined }, evidence);
@@ -2204,7 +2286,13 @@ export class WorkflowEngine {
         w.artifactNotice = w.delegatedExecution.reviewIssue;
       else if (pushPending(evidence?.report ?? text) || decision?.pushTargets?.length)
         w.artifactNotice = UNVERIFIED_PUSH_NOTICE;
+      // A final review correction and the high-risk review instruction already carry the reason to the planner. A separate
+      // message would also start a turn that the final wait's writer release (releaseSettledWriters) does not expect.
+      const carried = finalReview && !!w.delegatedExecution?.reviewIssue ||
+        refusal === HIGH_RISK_TARGETS && w.delegatedExecution?.phase === "verifying";
+      if (!carried && reported && (decision?.pushTargets ?? prose.pushTargets)?.length) replies.push(refusal);
     }
+    this.queuePushReply(w, agentId, replies);
     if (!development && decision?.verification)
       w.verification = await Promise.all(decision.verification.map(item => inspectVerification(this.probe, w.cwd, item)));
     for (const item of decision?.constraints ?? []) {
@@ -2276,8 +2364,10 @@ export class WorkflowEngine {
     agentId: string,
     turnKey: string,
     progress: Workflow["progress"] | null,
+    requested = false,
   ) {
-    if (pushPending(evidence.report)) {
+    // A structured request opens the wait too, unless this turn ran its own push or reported it as done.
+    if (pushPending(evidence.report) || requested && !evidence.pushes.length && progress !== "pushed") {
       this.awaitPushApproval(w, agentId, progress);
       return;
     }
@@ -2308,6 +2398,7 @@ export class WorkflowEngine {
     decision?: Decision,
     evidence?: TurnEvidence,
     readOnlyReview = false,
+    replies?: string[],
   ) {
     const unverified = w.pushUnverified;
     try {
@@ -2320,7 +2411,9 @@ export class WorkflowEngine {
         // Reviewers may include an extra checkout they inspected. That read-only scope
         // expansion must not discard the executor's receipt for the exact same targets.
         const preservePush = readOnlyReview && preservesReviewedPush(w, roots, next);
+        const held = w.pushTargets.length;
         this.assignRepositories(w, roots, preservePush);
+        if (held && !w.pushTargets.length && !next?.length) replies?.push(w.artifactNotice);
       }
       if (next) {
         if (outsideScope(w, next)) {
@@ -2347,6 +2440,7 @@ export class WorkflowEngine {
       this.invalidatePush(w);
       this.setPushUnverified(w, unverified);
       w.artifactNotice = error instanceof Error ? error.message : String(error);
+      if (prose.invalidTargets || (decision?.pushTargets ?? prose.pushTargets)) replies?.push(w.artifactNotice);
     }
   }
   private async retiredPreview(w: Workflow) {
@@ -2912,6 +3006,7 @@ export class WorkflowEngine {
         await this.compaction.maintainStandalone(w);
         await this.save();
       }
+      await this.flushPushReply(w);
     });
   }
   /** A /compact turn is maintenance, never a new product response or a role handoff. */
@@ -4792,6 +4887,7 @@ export class WorkflowEngine {
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
     if (await this.syncPushReview(w))
       await this.renameWorkspaces(w, (await this.settings()).titleMarker);
+    await this.flushPushReply(w);
   }
   /** Retries and mode transitions; true when the federated flow may take its next step. */
   private async tidyWorkflow(w: Workflow, reconcile?: "tick" | "restart") {

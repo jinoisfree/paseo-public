@@ -8,6 +8,15 @@ import { pushReviewKey } from "./push-review";
 import { parseDecision } from "./protocol";
 import { checkWorktreeBase, integrateWorktree } from "./worktree";
 
+/** An unread turn without a readable block is not an approval request; it must not fail the readiness check itself. */
+function readDecision(text: string) {
+  try {
+    return parseDecision(text);
+  } catch {
+    return null;
+  }
+}
+
 /** What the approved (managed) push needs from the engine. State maps stay owned by the engine. */
 export interface ManagedPushHost {
   runner(): ManagedPushRunner;
@@ -55,13 +64,20 @@ export class ManagedPushes {
     if (w.parentId || w.parallel) throw new Error("지원이 끝난 예전 병렬개발 작업은 푸시할 수 없습니다.");
     const inbox = w.inbox;
     const decision = inbox && inbox.agentId === w.plan?.id && inbox.failed === null &&
-      !inbox.canceled && !inbox.answers ? parseDecision(inbox.text) : null;
-    const approvalRequest = w.progress === "done" && decision?.status === "input" &&
+      !inbox.canceled && !inbox.answers ? readDecision(inbox.text) : null;
+    const approvalRequest = w.progress === "done" && (decision?.status === "input" || decision?.status === "complete") &&
       !!decision.pushTargets?.length && pushReviewKey(decision.pushTargets) === pushReviewKey(w.pushTargets);
+    // A stopped task already showing an approval wait can keep what its last repair left: a message the host queued but
+    // never sent, or an unread side turn. Neither reached a running conversation, so neither guards the shown targets.
+    // A sent or retried delivery, and an unread answer to one, still refuse (its conversation may still be producing work).
+    const stopped = w.status !== "active" && w.pushApprovalPending === true;
+    const leftover = stopped && w.pending?.stage === "queued" && !w.pending.retry;
+    const unread = stopped && !!inbox && inbox.failed === null && !inbox.canceled && !inbox.answers &&
+      inbox.failureTurnId === undefined;
     // A stopped flow whose executor result was never received cannot finish its delivery by itself; the user resumes it.
-    if (w.pending?.role === "execute" && (w.status === "needs_input" || w.status === "paused"))
+    if (!leftover && w.pending?.role === "execute" && (w.status === "needs_input" || w.status === "paused"))
       throw new Error("구현 결과를 아직 받지 못한 전달이 남아 있습니다. 작업을 재개해 결과를 받은 뒤 푸시 대상을 확인하세요.");
-    if (w.mode === "undecided" || w.generalTransition || w.pending || (inbox && !approvalRequest))
+    if (w.mode === "undecided" || w.generalTransition || (w.pending && !leftover) || (inbox && !approvalRequest && !unread))
       throw new Error("현재 작업 전달이 끝난 뒤 푸시 대상을 확인하세요.");
     for (const member of [w.plan, w.execute, w.reviewer]) {
       if (!member) continue;
