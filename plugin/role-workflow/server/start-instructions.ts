@@ -1,5 +1,8 @@
 import { claudeAlias, type SubagentChoice, type SubagentPlan } from "../shared/subagent-plan";
-import { BRANCH_GUIDE, WRITE_EDIT_RULE } from "./protocol";
+import { BRANCH_GUIDE, PUSH_TARGETS_SPEC, WRITE_EDIT_RULE } from "./protocol";
+
+/** 병렬개발's push request: push targets in an input block and the self check in the body, no final review record. */
+const SELF_PUSH_REQUEST = `구현·통합·자체 점검·커밋을 마치면 status input 상태 블록에 ${PUSH_TARGETS_SPEC}를 넣어 보고하세요. 본문에 자체 점검으로 확인한 내용을 적으세요. 호스트가 푸시 승인 카드를 띄우고, 푸시가 끝난 뒤에는 추가 보고가 필요 없습니다.`;
 
 /**
  * Contract 12 host messages for 단독개발·병렬개발·교차개발 (design-stage2 D-3). Each names its method on a
@@ -50,9 +53,9 @@ export function parallelRun(plan: SubagentPlan, choice: SubagentChoice, provider
     plan.sharedFiles.length ? `이 대화만 고치는 공유 파일: ${plan.sharedFiles.join(", ")}` : "",
     `각 하위 에이전트 지시에 다음 규칙을 그대로 넣으세요: ${WRITE_EDIT_RULE}(perl·python·sed·cp·mv·리다이렉션·git checkout/restore 포함). 커밋·푸시하지 않는다.`,
     `갈래 나누기: ${BRANCH_GUIDE}. 이 기준으로 계획을 고쳐야 하면 하위 에이전트를 띄우기 전에 새 plan을 내세요.`,
-    "하위 에이전트가 끝나면 이 대화가 직접 전체 diff 확인·통합·전체 검사·커밋을 합니다. 끝나면 status input 상태 블록에 pushTargets(전체 커밋 해시)와 verdict(condition: 자체 점검)를 넣어 푸시 승인을 요청하세요. 호스트는 계획 범위 밖 변경 파일을 경고로만 기록합니다.",
+    `하위 에이전트가 끝나면 이 대화가 직접 전체 diff 확인·통합·전체 검사·커밋을 합니다. ${SELF_PUSH_REQUEST} 호스트는 계획 범위 밖 변경 파일을 경고로만 기록합니다.`,
     "상태 블록 next는 이 대화 자신의 다음 행동입니다(받을 다른 담당이 없습니다). 계획을 바꿔야 하면 새 plan을 내고, 사용자 답 없이 이어갈 일이 남으면 continue의 next에 자기 다음 행동을 쓰세요.",
   ].filter(Boolean).join("\n") + "\n\n계획의 다음 행동:";
 }
 
-export const SELF_RESULT_NUDGE = "구현 결과를 받았습니다. 남은 통합·전체 점검·커밋을 마치고 status input 상태 블록에 pushTargets와 verdict(condition: 자체 점검)를 넣어 푸시 승인을 요청하세요. 푸시할 변경이 없으면 complete로 끝내세요.";
+export const SELF_RESULT_NUDGE = `구현 결과를 받았습니다. ${SELF_PUSH_REQUEST} 푸시할 변경이 없으면 complete로 끝내세요.`;

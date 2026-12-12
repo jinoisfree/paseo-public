@@ -1,6 +1,6 @@
 import type { WorkflowProvider } from "../shared/assignment";
 import { stripFences } from "../shared/fences";
-import { MAX_BRANCHES, MAX_BRANCH_ID_LENGTH, MIN_BRANCHES } from "../shared/subagent-plan";
+import { MAX_BRANCHES, MAX_BRANCH_ID_LENGTH, MAX_STORED_BRANCHES, MIN_BRANCHES } from "../shared/subagent-plan";
 export { decisionSchema, parseDecision, DecisionError, type Decision } from "../shared/decision";
 
 export { contextRatio } from "../shared/compression";
@@ -65,7 +65,10 @@ export const SOLO_EXCLUDED =
 /** What contract 12 tells every sub-agent to obey, and how a plan is split (no branch count limit). */
 export const WRITE_EDIT_RULE = "담당 파일은 Write/Edit로만 수정한다. 셸로 파일을 고치지 않는다";
 export const BRANCH_GUIDE =
-  "갈래 수에 한도가 없다. 속도와 안전을 고려해 최대한 많이 나누되 담당 파일이 겹치지 않게 하고, 갈래 사이에 맞춰야 할 것은 계획에 먼저 고정하고, 나눈 탓에 통합·검토가 늘면 묶는다";
+  `갈래 수에 한도가 없다(한 계획에 최대 ${MAX_STORED_BRANCHES}갈래). 속도와 안전을 고려해 최대한 많이 나누되 담당 파일이 겹치지 않게 하고, 갈래 사이에 맞춰야 할 것은 계획에 먼저 고정하고, 나눈 탓에 통합·검토가 늘면 묶는다`;
+/** How 병렬개발 reports its finished work: push targets in an input block, no final review record. */
+export const PUSH_TARGETS_SPEC = "pushTargets([{repository, remote, branch, commit}] — commit은 전체 해시)";
+const SELF_PUSH_REPORT = `구현·통합·자체 점검·커밋을 마치면 status input 상태 블록에 ${PUSH_TARGETS_SPEC}를 넣어 보고한다. 본문에 자체 점검으로 확인한 내용을 적는다. 호스트가 푸시 승인 카드를 띄우고, 푸시가 끝난 뒤에는 추가 보고가 필요 없다.`;
 
 /**
  * Contract 12 (단독개발·병렬개발·교차개발): written per method, so no sentence addresses a counterpart that the
@@ -78,13 +81,17 @@ function automation12(gated: boolean): string {
     .replace('"next":"다음 담당자가 그대로 실행할 구체적인 지시"', '"next":"다음 행동(교차개발은 상대 담당이 그대로 실행할 지시, 병렬개발은 이 대화 자신의 다음 행동)"')
     .replace("계획 담당이 구현을 대신하려고 continue를 쓰지 않는다.", "교차개발의 계획 담당은 구현을 대신하려고 continue를 쓰지 않는다. 병렬개발에서는 continue의 next에 이 대화 자신의 다음 행동을 쓴다.")
     .replace(INPUT_GUIDE, QUESTION_FIRST_INPUT_GUIDE)
+    // Only 교차개발's planner judges the implementer's work in a final review; 병렬개발 reports its own check without one.
+    .replace("계획 담당이 complete를 낼 때 verdict {path, judgement, condition}을 함께 적는다. path는 작업 문서 폴더의 verdict.md이고, judgement는 완료·부분 완료·미완료, condition은 교차 모델·단일 모델·자체 점검 중 하나다.",
+      "교차개발의 계획 담당이 complete를 낼 때 verdict {path, judgement, condition}을 함께 적는다. path는 작업 문서 폴더의 verdict.md이고, judgement는 완료·부분 완료·미완료, condition은 교차 모델·단일 모델 중 하나다.")
     .replace("</paseo-automation-v1>", [
-      FOLLOW_UP_REVIEW_GUIDE,
+      // 병렬개발 replans by a new plan and has no follow-up review (its section below says so).
+      `교차개발에서만 ${FOLLOW_UP_REVIEW_GUIDE}`,
       // Coordination items travel between two conversations; 병렬개발 asks through the question tool instead.
       `교차개발에서 ${COORDINATION_GUIDE}`,
-      "계약12 진행 방식별 상태 블록:",
-      `- 병렬개발: 이 대화 하나가 계획 담당이자 구현·통합 담당이다. 계획을 확정하면 plan에 branches([{id,title,files,dependsOn,difficulty}])와 필요하면 sharedFiles(이 대화만 고칠 공유 파일)를 넣는다. ${BRANCH_GUIDE}(10-planning STEP 6). ID는 대문자로 시작하는 대문자·숫자 1~${MAX_BRANCH_ID_LENGTH}자, files는 저장소 기준 상대 경로(파일 또는 디렉터리)이며 갈래끼리 겹치지 않고 dependsOn(선행 갈래)은 최대 하나다. 모델 이름은 적지 않는다(사용자가 시작 화면에서 하나를 골랐다). 호스트의 시작 지시를 받으면 같은 턴에서 하위 에이전트 구현·통합·전체 점검·커밋을 마친다. 각 하위 에이전트 지시에 '${WRITE_EDIT_RULE}'를 넣는다. 푸시 승인은 status input에 pushTargets와 verdict(condition: 자체 점검)를 넣어 요청한다. subagentRuns와 result는 쓰지 않아도 된다. 상태 블록 next는 이 대화 자신의 다음 행동이다. 사용자 답 없이 이어갈 일이 남으면 continue의 next에 자기 다음 행동을 쓰고, 계획을 바꿔야 하면 새 plan을 낸다.`,
-      `- 교차개발 · 병렬모델구현: 계획 담당은 plan에 위 형식의 branches를 넣는다(갈래 수 한도 없음, 나누는 기준은 위와 같다). 구현 담당은 갈래마다 자기와 같은 모델·추론의 하위 에이전트를 만들고 각 지시에 '${WRITE_EDIT_RULE}'를 넣으며, result에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. 호스트는 실제 변경 파일과의 대조 결과를 계획 담당 검토에 경고로만 싣고 되돌려 보내지 않는다.`,
+      "진행 방식별 상태 블록:",
+      `- 병렬개발: 이 대화 하나가 계획 담당이자 구현·통합 담당이다. 계획을 확정하면 plan에 branches([{id,title,files,dependsOn,difficulty}])와 필요하면 sharedFiles(이 대화만 고칠 공유 파일)를 넣는다. ${BRANCH_GUIDE}(10-planning STEP 6). ID는 대문자로 시작하는 대문자·숫자 1~${MAX_BRANCH_ID_LENGTH}자, files는 저장소 기준 상대 경로(파일 또는 디렉터리)이며 갈래끼리 겹치지 않고 dependsOn(선행 갈래)은 최대 하나다. 모델 이름은 적지 않는다(사용자가 시작 화면에서 하나를 골랐다). 호스트의 시작 지시를 받으면 같은 턴에서 하위 에이전트 구현·통합·전체 점검·커밋을 마친다. 각 하위 에이전트 지시에 '${WRITE_EDIT_RULE}'를 넣는다. ${SELF_PUSH_REPORT} subagentRuns와 result는 쓰지 않아도 된다. 상태 블록 next는 이 대화 자신의 다음 행동이다. 사용자 답 없이 이어갈 일이 남으면 continue의 next에 자기 다음 행동을 쓴다. 재계획은 plan을 다시 내면 호스트가 새 시작 지시를 보낸다. followUpReview는 쓰지 않는다.`,
+      `- 교차개발 · 병렬모델구현: 계획 담당은 plan에 위 형식의 branches를 넣는다(갈래 수 한도 없음, 한 계획에 최대 ${MAX_STORED_BRANCHES}갈래, 나누는 기준은 위와 같다). 구현 담당은 갈래마다 자기와 같은 모델·추론의 하위 에이전트를 만들고 각 지시에 '${WRITE_EDIT_RULE}'를 넣으며, result에 subagentRuns([{branch,provider,model,effort,files}])를 넣는다. 호스트는 실제 변경 파일과의 대조 결과를 계획 담당 검토에 경고로만 싣고 되돌려 보내지 않는다.`,
       "- 교차개발 · 단일모델구현: 구현 담당이 직접 구현하고 result로 보고한다.",
       "</paseo-automation-v1>",
     ].join("\n"));

@@ -218,6 +218,42 @@ export function scopeWarnings(plan: SubagentPlan, changed: readonly string[], al
     `실제 변경 파일 ${pathLabel(file)}이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다. 변경 원인과 소유 범위를 확인하세요.`);
 }
 
+/**
+ * Contract 12 교차개발 · 병렬모델구현: restates one comparison issue (a line of subagentRunProblems or of the engine's
+ * Git reading failures, which address the implementer) as a fact for the planner's final review. Variable values go
+ * in parentheses so no particle depends on them. A line it does not know is returned unchanged.
+ */
+export function crossReviewWarning(line: string): string {
+  const facts: [RegExp, (...groups: string[]) => string][] = [
+    [/^결과 상태 블록에 subagentRuns가 없습니다\. /u, () => "구현 담당의 result에 subagentRuns(갈래별 하위 에이전트 실행 기록)가 없습니다."],
+    [/^subagentRuns 형식 오류: (.*)$/u, detail => `구현 담당이 보고한 subagentRuns의 형식이 맞지 않습니다(${detail}).`],
+    [/^계획에 없는 갈래 (\S+)의 실행 기록이 있습니다\.$/u, id => `갈래 ${id}: 계획에 없는 갈래의 실행 기록이 보고됐습니다.`],
+    [/^갈래 (\S+)를 하위 에이전트로 실행한 기록이 없습니다\.$/u, id => `갈래 ${id}: 하위 에이전트로 실행한 기록이 보고되지 않았습니다.`],
+    [/^갈래 (\S+)의 하위 에이전트 제품\((.*)\)이 구현 담당 제품\((.*)\)과 다릅니다\.$/u,
+      (id, ran, own) => `갈래 ${id}: 보고된 하위 에이전트 제품이 구현 담당 제품과 다릅니다(보고 ${ran}, 구현 담당 ${own}).`],
+    [/^갈래 (\S+)의 모델\((.*)\)이 사용자가 고른 (.*)과 다릅니다\.$/u,
+      (id, ran, chosen) => `갈래 ${id}: 보고된 모델이 시작 화면에서 고른 모델과 다릅니다(보고 ${ran}, 선택 ${chosen}).`],
+    [/^갈래 (\S+)의 추론\((.*)\)이 사용자가 고른 (.*)과 다릅니다\.$/u,
+      (id, ran, chosen) => `갈래 ${id}: 보고된 추론이 시작 화면에서 고른 추론과 다릅니다(보고 ${ran}, 선택 ${chosen}).`],
+    [/^갈래 (\S+)의 하위 에이전트가 담당 밖 파일 (.*)을 고쳤다고 보고했습니다\.$/u,
+      (id, file) => `갈래 ${id}: 담당 밖 파일을 고쳤다고 보고됐습니다(${file}).`],
+    [/^갈래 (\S+)가 보고한 (.*)의 최종 변경이 없습니다\. files를 정정하세요\.$/u,
+      (id, file) => `갈래 ${id}: 보고된 변경 파일과 실제 Git 변경이 다릅니다(최종 변경이 없는 보고 파일: ${file}).`],
+    [/^갈래 (\S+)의 실제 변경 파일 (.*)이 보고에서 빠졌습니다\.$/u,
+      (id, file) => `갈래 ${id}: 보고된 변경 파일과 실제 Git 변경이 다릅니다(보고에 없는 실제 변경: ${file}).`],
+    [/^실제 변경 파일 (.*)이 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다\. /u,
+      file => `어느 갈래 담당 파일이나 sharedFiles에도 속하지 않는 실제 변경이 있습니다(${file}).`],
+    [/^Git 변경 확인 불가: 현재 작업 폴더의 변경 근거를 읽지 못했습니다\. /u, () => "Git 변경 확인 불가: 호스트가 현재 작업 폴더의 변경 근거를 읽지 못했습니다."],
+    [/^Git 변경 확인 불가: 승인 당시 기준이 없습니다\. /u, () => "Git 변경 확인 불가: 승인 당시 Git 기준이 없습니다."],
+    [/^기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다\. /u, () => "호스트가 기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다."],
+  ];
+  for (const [pattern, fact] of facts) {
+    const match = pattern.exec(line);
+    if (match) return fact(...match.slice(1));
+  }
+  return line;
+}
+
 /** The message that returns a mismatching result to the executor, with every reason. */
 export function subagentReturn(problems: readonly string[]) {
   return [
@@ -244,11 +280,12 @@ export function subagentAssignment(plan: SubagentPlan, choices: Record<string, S
     return `- ${branch.id} ${branch.title}: 모델 ${model}, 추론 ${choice?.thinking || "기본"}${after}\n  담당 파일: ${branch.files.join(", ")}`;
   });
   return [
-    "[병렬개발 · 하위 에이전트 배정]",
+    // In contract 12 '병렬개발' names the one-conversation method; this assignment goes to 교차개발's implementer.
+    advisory ? "[병렬모델구현 · 하위 에이전트 배정]" : "[병렬개발 · 하위 에이전트 배정]",
     `갈래마다 ${tool}로 하위 에이전트를 반드시 하나 이상 만들어 아래 모델·추론을 그대로 지정한다. 직접 구현으로 대신하지 않는다. 지정할 수 없으면 구현하지 말고 result로 차단을 보고한다.`,
     advisory ? "모든 갈래는 구현 담당 자신과 같은 모델·추론을 쓴다." : "",
     "이 하위 에이전트 생성은 자동화 규칙의 '호스트가 관리하는 다른 담당 대화를 직접 실행하지 않는다'는 금지에 해당하지 않는다. 그 금지는 계획·검증 담당 같은 다른 담당 대화에 대한 것이며, 갈래용 하위 에이전트는 이 대화 안에서 만드는 구현 수단이자 의무다.",
-    "선행 갈래가 없는 갈래들은 하위 에이전트를 한꺼번에 띄워 동시에 진행한다. 하나씩 차례로 실행하지 않는다. 선행 갈래가 있는 갈래는 그 선행이 끝나는 즉시 띄운다. 병렬개발의 목적은 동시에 진행해 전체 시간을 줄이는 것이다.",
+    `선행 갈래가 없는 갈래들은 하위 에이전트를 한꺼번에 띄워 동시에 진행한다. 하나씩 차례로 실행하지 않는다. 선행 갈래가 있는 갈래는 그 선행이 끝나는 즉시 띄운다. ${advisory ? "병렬모델구현" : "병렬개발"}의 목적은 동시에 진행해 전체 시간을 줄이는 것이다.`,
     "하위 에이전트는 같은 작업 폴더에서 담당 파일만 고치며 커밋·푸시·수락 기준 수정을 하지 않는다. 전체 diff 확인·전체 검사·커밋은 구현 담당이 한다.",
     advisory ? "각 하위 에이전트 지시에 '담당 파일은 Write/Edit로만 수정한다. 셸로 파일을 고치지 않는다'를 그대로 넣는다." : "",
     ...lines,

@@ -4,8 +4,9 @@ import { readFile } from "node:fs/promises";
 import { automationBlock, SOLO_EXCLUDED } from "../server/protocol.ts";
 import { composeCurrentPrompt, executorInstructions, reviewerInstructions } from "../server/roles.ts";
 import { CROSS_PLAN, PARALLEL_PLAN, SELF_RESULT_NUDGE, SOLO_START, parallelRun } from "../server/start-instructions.ts";
-import { subagentAssignment } from "../shared/subagent-plan.ts";
-import { SCOPE, mask, systemPrompts12, undecidedContext12, unpack, waiting } from "./prompt-contract-12-capture.mjs";
+import { crossReviewWarning, subagentAssignment, subagentRunProblems } from "../shared/subagent-plan.ts";
+import { MESSAGE_CASES, SCOPE, mask, systemPrompts12, undecidedContext12, unpack, waiting } from "./prompt-contract-12-capture.mjs";
+import { answerMain } from "./follow-up-fixture.mjs";
 
 // Contract 12 (단독개발·병렬개발·교차개발) prompts. The capture format, keys and capture command are described in
 // tests/prompt-contract-12-capture.mjs. This file pins what the instructions branch alone decides: the system
@@ -38,6 +39,8 @@ const methodsOf = (text, pattern) => clauses(text).filter(({ clause }) => patter
 const block = (text, tag) => text.match(new RegExp(`<${tag}>[^]*?</${tag}>`, "u"))?.[0] ?? "";
 
 const PRODUCT_CODE_BAN = /제품 코드(?:는|를) 고치지 않/u;
+// 병렬개발 reports its finished work with push targets in an input block; no verdict.
+const PUSH_REPORT = /status input 상태 블록에 pushTargets\(\[\{repository, remote, branch, commit\}\] — commit은 전체 해시\)를 넣어 보고/u;
 const HANDOVER = /그대로 실행할|구현 대화/u;
 const OWN_NEXT = /next는 이 대화 자신의 다음 행동/u;
 const PLAN = { branches: [
@@ -140,7 +143,7 @@ test("REQ-DS2-D2-T4 each host message names its method; one-conversation message
   assert.match(claude, /^- A 기반\n {2}담당 파일: shared\/a\.ts$/mu);
   assert.match(claude, /^- B 화면 · 선행 A 완료 뒤\n {2}담당 파일: client\/b\.tsx, client\/b2\.tsx$/mu);
   assert.match(claude, /^이 대화만 고치는 공유 파일: package\.json$/mu);
-  for (const pattern of [/담당 파일은 Write\/Edit로만 수정한다\. 셸로 파일을 고치지 않는다/u, /갈래 수에 한도가 없다/u, OWN_NEXT, /verdict\(condition: 자체 점검\)/u])
+  for (const pattern of [/담당 파일은 Write\/Edit로만 수정한다\. 셸로 파일을 고치지 않는다/u, /갈래 수에 한도가 없다/u, OWN_NEXT, PUSH_REPORT])
     assert.match(claude, pattern);
   assert.doesNotMatch(parallelRun({ ...PLAN, sharedFiles: [] }, { model: "x", thinking: "" }, "codex"), /공유 파일/u);
 
@@ -166,6 +169,10 @@ test("REQ-DS2-D2-T5 the advisory assignment keeps the duty but only warns about 
   const strict = subagentAssignment(PLAN, choices, "codex");
   const advisory = subagentAssignment(PLAN, choices, "codex", "advisory");
   assert.equal(subagentAssignment(PLAN, choices, "codex", "strict"), strict);
+  // In contract 12 '병렬개발' is the one-conversation method, so 교차개발's assignment names its own build.
+  assert.equal(advisory.split("\n")[0], "[병렬모델구현 · 하위 에이전트 배정]");
+  assert.equal(strict.split("\n")[0], "[병렬개발 · 하위 에이전트 배정]");
+  assert.doesNotMatch(advisory, /병렬개발/u);
   for (const line of ["모든 갈래는 구현 담당 자신과 같은 모델·추론을 쓴다.", "각 하위 에이전트 지시에 '담당 파일은 Write/Edit로만 수정한다. 셸로 파일을 고치지 않는다'를 그대로 넣는다."]) {
     assert.ok(advisory.split("\n").includes(line), line);
     assert.ok(!strict.includes(line), line);
@@ -207,4 +214,103 @@ test("REQ-DS2-D2-T6 the contract 12 header names the method and tells 병렬개�
   assert.equal(await progress(w.plan), "진행 방식: 단독개발 · 이 대화의 역할: 조사·구현·자체 점검 담당");
   // Every method a header names has its section in the first conversation's prompt.
   for (const method of METHODS) assert.match(BASE["system/12/planner/claude"], new RegExp(`^${method}: `, "mu"));
+});
+
+const automation12 = automationBlock(false, 12);
+const lineOf = (text, start) => text.split("\n").find((line) => line.startsWith(start)) ?? "";
+const PARALLEL_ITEM = lineOf(automation12, "- 병렬개발: ");
+const CROSS_PARALLEL_ITEM = lineOf(automation12, "- 교차개발 · 병렬모델구현: ");
+
+test("REQ-DS2-S2-T1 병렬개발·단독개발 guidance asks for no verdict and reports push targets in an input block", () => {
+  const run = parallelRun(PLAN, { model: "claude-opus-5", thinking: "high" }, "claude");
+  for (const [name, text] of Object.entries({ solo: SOLO_START(SCOPE), plan: PARALLEL_PLAN(SCOPE), run, nudge: SELF_RESULT_NUDGE, item: PARALLEL_ITEM }))
+    assert.doesNotMatch(text, /verdict/u, name);
+  for (const [name, text] of Object.entries({ run, nudge: SELF_RESULT_NUDGE, item: PARALLEL_ITEM })) {
+    assert.match(text, PUSH_REPORT, name);
+    assert.match(text, /본문에 자체 점검으로 확인한 내용을 적/u, name);
+    assert.match(text, /호스트가 푸시 승인 카드를 띄우고, 푸시가 끝난 뒤에는 추가 보고가 필요 없/u, name);
+  }
+  // Only 교차개발's planner writes a verdict for its final review; the shared sentence names it.
+  assert.match(automation12, /^교차개발의 계획 담당이 complete를 낼 때 verdict \{path, judgement, condition\}을 함께 적는다\./mu);
+  assert.doesNotMatch(automation12, /^계획 담당이 complete를 낼 때/mu);
+  assert.match(automationBlock(false, 11), /^계획 담당이 complete를 낼 때 verdict/mu, "contract 11 keeps its sentence");
+  for (const provider of ["claude", "codex"]) {
+    const prompt = BASE[`system/12/planner/${provider}`];
+    const methods = methodsOf(prompt, /verdict/u);
+    assert.ok(methods.includes("교차개발"), provider);
+    for (const method of ["병렬개발", "단독개발"]) assert.ok(!methods.includes(method), `${provider}: verdict for ${method}`);
+    assert.doesNotMatch(block(prompt, "paseo-work-mode-v7"), /verdict/u, provider);
+  }
+});
+
+test("REQ-DS2-S2-T2 병렬개발 replans by a new plan; the follow-up review guide is for 교차개발 only", () => {
+  assert.match(PARALLEL_ITEM, /재계획은 plan을 다시 내면 호스트가 새 시작 지시를 보낸다\. followUpReview는 쓰지 않는다\./u);
+  const guide = lineOf(automation12, "교차개발에서만 구현 전달 뒤 수정 계획을 독립 검토받으려면");
+  assert.match(guide, /followUpReview\(\{documents/u);
+  assert.deepEqual([...new Set(methodsOf(automation12, /followUpReview\(/u))], ["교차개발"]);
+  // The guide no longer stands unconditioned in contract 12 and keeps its wording in contract 11.
+  assert.equal(automation12.split("\n").filter((line) => line.startsWith("구현 전달 뒤 수정 계획을")).length, 0);
+  assert.equal(automationBlock(false, 11).split("\n").filter((line) => line.startsWith("구현 전달 뒤 수정 계획을")).length, 1);
+  // The title the model reads names no contract number; the mode block maps the shared blocks' older names.
+  assert.ok(automation12.split("\n").includes("진행 방식별 상태 블록:"));
+  assert.doesNotMatch(automation12, /계약12/u);
+  for (const provider of ["claude", "codex"])
+    assert.ok(block(BASE[`system/12/planner/${provider}`], "paseo-work-mode-v7").split("\n")
+      .includes("아래 블록들에서 '일반개발'은 단독개발, '연합개발'은 병렬개발·교차개발에 해당한다."), provider);
+});
+
+test("REQ-DS2-S2-T3 every branch guide of 병렬개발 and 병렬모델구현 caps a plan at 60 branches", () => {
+  const mode = block(BASE["system/12/planner/claude"], "paseo-work-mode-v7");
+  const texts = {
+    mode: lineOf(mode, "병렬개발: "), item: PARALLEL_ITEM, cross: CROSS_PARALLEL_ITEM, plan: PARALLEL_PLAN(SCOPE),
+    crossPlan: CROSS_PLAN("parallel", SCOPE), run: parallelRun(PLAN, { model: "x", thinking: "" }, "codex"),
+  };
+  for (const [name, text] of Object.entries(texts)) assert.match(text, /한 계획에 최대 60갈래/u, name);
+  assert.doesNotMatch(CROSS_PLAN("single", SCOPE), /60갈래/u);
+});
+
+test("REQ-DS2-S2-T4 교차개발's comparison warnings tell the planner facts, not the implementer's corrections", () => {
+  const plan = { branches: [{ id: "A", title: "a", files: ["src/a"], dependsOn: [], difficulty: "보통" },
+    { id: "B", title: "b", files: ["src/b"], dependsOn: [], difficulty: "보통" }], sharedFiles: [] };
+  const choices = { A: { model: "builder", thinking: "high" }, B: { model: "builder", thinking: "high" } };
+  const run = (branch, files, extra = {}) => ({ branch, provider: "codex", model: "builder", effort: "high", files, ...extra });
+  const problems = [
+    ...subagentRunProblems({ plan, choices, provider: "codex", exact: true, changed: ["src/a/y.ts", "README.md"],
+      runs: [run("A", ["src/a/x.ts", "src/b/z.ts"], { model: "other", effort: "low" }), run("C", []), run("B", [], { provider: "claude" })] }),
+    ...subagentRunProblems({ plan, choices, provider: "codex", exact: true, changed: [], runs: undefined }),
+    ...subagentRunProblems({ plan, choices, provider: "codex", exact: true, changed: [], runs: [{ branch: "A" }] }),
+    "Git 변경 확인 불가: 현재 작업 폴더의 변경 근거를 읽지 못했습니다. 파일을 보존한 상태에서 Git 상태를 확인하세요.",
+    "Git 변경 확인 불가: 승인 당시 기준이 없습니다. 파일을 보존하고 계획 담당에게 기준을 새로 기록할 실행 계획을 요청하세요.",
+    "기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다. 작업 폴더의 Git 상태를 확인하세요.",
+  ];
+  assert.ok(problems.length >= 12, problems.join("\n"));
+  const facts = problems.map(crossReviewWarning);
+  for (const [n, fact] of facts.entries()) {
+    assert.notEqual(fact, problems[n], `unconverted: ${problems[n]}`);
+    assert.doesNotMatch(fact, /세요\.?$|정정|넣으세요|요청하세요|builder과|high과/u, fact);
+  }
+  assert.ok(facts.includes("갈래 A: 보고된 모델이 시작 화면에서 고른 모델과 다릅니다(보고 other, 선택 builder)."), facts.join("\n"));
+  assert.ok(facts.includes("갈래 A: 보고된 변경 파일과 실제 Git 변경이 다릅니다(최종 변경이 없는 보고 파일: src/a/x.ts)."), facts.join("\n"));
+  assert.ok(facts.includes("갈래 A: 보고된 변경 파일과 실제 Git 변경이 다릅니다(보고에 없는 실제 변경: src/a/y.ts)."), facts.join("\n"));
+  assert.ok(facts.includes("어느 갈래 담당 파일이나 sharedFiles에도 속하지 않는 실제 변경이 있습니다(README.md)."), facts.join("\n"));
+  // Unknown lines pass through.
+  assert.equal(crossReviewWarning("다른 경고"), "다른 경고");
+});
+
+test("REQ-DS2-S2-T5 the planner's final review of 교차개발 · 병렬모델구현 carries the warnings as facts", async (t) => {
+  const f = await waiting(t);
+  const { choice, plan, report } = MESSAGE_CASES["cross-parallel"];
+  const reply = await f.engine.beginDevelopment(f.id, { version: 12, placement: "wait", scope: SCOPE, requestId: "start-1", ...choice });
+  assert.equal(reply.ok, true, reply.detail);
+  await answerMain(f, "plan", "plan", plan);
+  await answerMain(f, ...report);
+  const w = await f.live();
+  assert.equal(w.pending?.role, "plan", w.detail);
+  const review = w.pending.prompt;
+  assert.ok(review.includes("병렬모델구현 대조 경고"), review);
+  const warnings = review.split("\n").filter((line) => line.startsWith("- 갈래 "));
+  assert.ok(warnings.length >= 2, review);
+  for (const line of warnings) assert.doesNotMatch(line, /세요\.$|정정|builder과/u, line);
+  assert.ok(warnings.includes("- 갈래 A: 보고된 모델이 시작 화면에서 고른 모델과 다릅니다(보고 other, 선택 builder)."), review);
+  assert.ok(warnings.includes("- 갈래 B: 하위 에이전트로 실행한 기록이 보고되지 않았습니다."), review);
 });

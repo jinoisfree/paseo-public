@@ -119,7 +119,8 @@ export function startFocus12(input: StartFocus12Input): FocusTarget | null {
   if (input.method === "cross") {
     if (input.build === null) return "start-build";
     if (!input.provider) return "model-provider";
-  } else if (!input.provider) return null;
+  // 병렬개발 without the conversation's product cannot go on: point back at the method so another one is picked.
+  } else if (!input.provider) return "start-method";
   if (input.catalog === "idle" || input.catalog === "loading") return null;
   if (input.catalog === "error") return "start-catalog-retry";
   const model = pickGap(input.model);
@@ -130,6 +131,8 @@ export function startFocus12(input: StartFocus12Input): FocusTarget | null {
   return "primary";
 }
 
+/** What remains when 병렬개발 is picked but the conversation's product is unknown: another method. */
+export const PARALLEL_UNAVAILABLE = "다른 진행 방식(병렬개발은 이 대화의 제품을 확인하지 못해 고를 수 없음)";
 /**
  * The boxes still to fill before '개발 시작', named by their titles in box order; independent of busy. The scope is
  * named apart from the method in the first box, and the placement row of the last box by its own name.
@@ -139,6 +142,8 @@ export function startMissing12(input: StartFocus12Input): string[] {
   if (input.method === null) missing.push("진행 방식");
   if (!input.scopeOk) missing.push("요청 범위");
   if (input.method === null || input.method === "solo") return missing;
+  // 병렬개발 needs the conversation's product for its sub-agents; without it nothing below can be filled.
+  if (input.method === "parallel" && !input.provider) return [...missing, PARALLEL_UNAVAILABLE];
   if (input.method === "cross" && input.build === null) missing.push("구현 방식");
   // Without a product or a ready catalog no pick is valid on the screen, so the model box is what remains.
   if (!input.provider || input.catalog !== "ready" || pickGap(input.model)) missing.push("구현 모델");

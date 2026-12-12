@@ -2,7 +2,7 @@ import { isFullOid } from "../shared/git-oid";
 import type { DelegatedChildQuery, DelegatedChildObservation } from "./delegated-children";
 import { delegatedExecutionSchema, startChoiceSchema, startSelectionSchema, type StartChoice, type StartSelection } from "../shared/development-start";
 import { planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { MAX_BRANCHES, MAX_RUN_REPAIRS, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, within, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
+import { MAX_BRANCHES, MAX_RUN_REPAIRS, crossReviewWarning, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, within, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { observeSubagentTiming } from "./subagent-timing";
@@ -7618,7 +7618,8 @@ export class WorkflowEngine {
       parallel = `\n\n${label} 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
       if (crossIssue)
         parallel += "\n병렬모델구현 대조 경고(호스트는 되돌리지 않았습니다. 구현 담당의 subagentRuns와 실제 Git 변경을 직접 확인해 판정하세요):\n" +
-          crossIssue.split("\n").map(line => "- " + line).join("\n");
+          // The stored issue addresses the implementer; the planner reads each one as a fact to judge.
+          crossIssue.split("\n").map(line => "- " + crossReviewWarning(line)).join("\n");
       const scope = directsChildren(w) ? this.scopeAttestations.get(w.id) ?? [] : [];
       if (scope.length)
         parallel += "\n자식 기록으로 바이트를 재현하지 못해 Git 변경 범위로만 받은 갈래:\n" + scope.map(scopeAttested).join("\n") +

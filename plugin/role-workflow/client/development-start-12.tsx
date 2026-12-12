@@ -6,6 +6,7 @@ import type { z } from "zod";
 import { beginDevelopment, models, selectMode, selectPlanReview, type ExecutorModel, type workflowViewSchema } from "../shared/contracts";
 import { BUILD_NAMES, METHOD_NAMES, startChoiceLabel, type StartChoice } from "../shared/development-start";
 import { generalAgentLabel } from "../shared/general-agent";
+import { reviewProgress } from "../shared/plan-review";
 import { pickerThinking } from "../shared/executor-picker";
 import { startFocus12, startMissing12, type StartFocus12Input, type StartPick } from "../shared/development-start-focus";
 import { PlanReviewPicker, usePickerOptions, type ReviewChoice } from "./executor-picker";
@@ -67,8 +68,13 @@ function Started12({ choice, workflow, theme, onChanged }: { choice: SavedChoice
     {choice.model && <Text style={muted}>{choice.method === "parallel" ? "하위 에이전트" : choice.build === "parallel" ? "구현 담당·하위 에이전트" : "구현 담당"} · {generalAgentLabel(choice.model)}</Text>}
     {choice.method !== "solo" && <Text style={muted}>계획 검증 · {choice.review ? generalAgentLabel(choice.review) : "검증 안 함"}</Text>}
     {choice.method === "cross" && <Text style={muted}>다른 작업과 겹칠 때 · {placementNames[choice.placement]}</Text>}
+    {choice.method !== "solo" && choice.review && workflow.planReview && <Text selectable style={muted} testID="start12-review-progress">
+      {reviewProgress(workflow.planReview, { selection: workflow.reviewSelection, hasPlan: !!hold })}</Text>}
+    {choice.method !== "solo" && choice.review && !!workflow.planReview?.error &&
+      <Text selectable style={{ color: theme.colors.statusDanger ?? theme.colors.foreground }} testID="start12-review-error">{workflow.planReview.error}</Text>}
     {limit && <View style={{ gap: 6 }} testID="start12-review-limit">
       <Text style={styles.todo}>계획 검증 횟수를 모두 썼습니다. 검증을 한 번 더 받거나 검증 없이 계속할 수 있습니다.</Text>
+      {!hold && <Text style={muted}>보관된 계획을 확인하는 중…</Text>}
       <View style={styles.row}>
         {option("검증 1회 더", false, () => void decide(false), "extra", !hold, "review-limit")}
         {option("검증 없이 계속", false, () => void decide(true), "unverified", !hold, "review-limit")}
@@ -208,6 +214,10 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
     start: ++n,
   };
   const status = (value: boolean) => value ? "선택됨" : "선택 필요";
+  // The start box has a choice of its own only in 교차개발 until the placement is picked; otherwise it waits on the boxes above.
+  const startChoosing = method === "cross" && !placement;
+  const startDone = !startChoosing && before;
+  const startStatus = startChoosing ? "선택 필요" : before ? "준비됨" : "앞 상자를 먼저 고르세요";
   const noted = (key: string, button: ReactNode, note: string) => <View key={key} style={{ gap: 2, maxWidth: 260 }}>
     {button}<Text style={styles.muted}>{note}</Text>
   </View>;
@@ -233,9 +243,10 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
     </View>, status(done.build))}
     {shown.model && zone("start12-box-model", <Heading n={num.model} title="구현 모델" />, done.model, <>
       {method === "parallel" ? <>
-        <Text style={styles.muted}>{plannerProvider
-          ? `제품: ${providerNames[plannerProvider]}(이 대화와 같은 제품)`
-          : "이 대화의 제품을 확인하는 중…"}</Text>
+        {plannerProvider
+          ? <Text style={styles.muted}>{`제품: ${providerNames[plannerProvider]}(이 대화와 같은 제품)`}</Text>
+          // Without the conversation's product no sub-agent model can be picked; the other methods stay open.
+          : <Text style={styles.todo}>이 대화의 제품을 확인하지 못했습니다. 잠시 뒤 다시 열거나 단독개발·교차개발을 고르세요.</Text>}
         <Text style={styles.muted}>하위 에이전트 모델·추론을 하나 고르면 모든 갈래에 적용합니다.</Text>
       </> : <>
         {line("제품", (["codex", "claude"] as const).map(p => option(providerNames[p], p === provider,
@@ -260,7 +271,7 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
     {shown.reviewModel && <PlanReviewPicker workflow={workflow} theme={theme} approval={null} choice={review} onChoice={setReview}
       onComplete={onReviewModel} locked={false} disabled={busy} title={<Heading n={num.reviewModel} title="검증 모델" />} emphasize={emphasize}
       part="model" zoneTestID="start12-box-review-model" />}
-    {zone("start12-box-start", <Heading n={num.start} title="시작" />, method === "cross" ? !!placement : before, <>
+    {zone("start12-box-start", <Heading n={num.start} title="시작" />, startDone, <>
       {method === "cross"
         ? line("다른 작업과 겹칠 때", (["worktree", "wait"] as const).map(p => option(placementNames[p], p === placement, () => setPlacement(p), p, false, "placement")))
         : method && <Text style={styles.muted}>같은 폴더에서 다른 대화가 쓰는 중이면 끝난 뒤 시작합니다.</Text>}
@@ -270,6 +281,6 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
         {method && option("취소", false, () => { choose(null); setTransition(false); })}
       </View>
       {!!message && <Text style={styles.muted}>{message}</Text>}
-    </>, status(method === "cross" ? !!placement : before))}
+    </>, startStatus)}
   </View>;
 }

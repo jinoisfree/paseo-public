@@ -44,10 +44,18 @@ const handlers={
 window.rpc=new Proxy(handlers,{get:(target,name)=>target[name]??(async input=>{window.calls.push({rpc:name,input});throw new Error('unexpected '+String(name));})});
 const contract=Number(q.get('contract')??12);
 window.w={id:'fresh',contract,mode:'undecided',status:'active',startScope:'',turns:0,heldApproval:null,
-  plannerAgent:{provider:q.get('planner')??'claude',model:'planner',thinking:'high'}};
-if(q.get('scenario')==='limit')Object.assign(window.w,{mode:'federated',status:'needs_input',
-  startChoice:{version:12,method:'parallel',build:null,model:{provider:'claude',model:'writer',thinking:'max'},review:{provider:'codex',model:'checker',thinking:'high'},placement:'wait',scope:'시험 범위',requestId:'fresh'},
+  plannerAgent:q.get('planner')==='none'?null:{provider:q.get('planner')??'claude',model:'planner',thinking:'high'}};
+const started={version:12,method:'parallel',build:null,model:{provider:'claude',model:'writer',thinking:'max'},review:{provider:'codex',model:'checker',thinking:'high'},placement:'wait',scope:'시험 범위',requestId:'fresh'};
+if(q.get('scenario')==='limit')Object.assign(window.w,{mode:'federated',status:'needs_input',startChoice:started,
   planReview:{stage:'limit',round:2,maxRounds:2},heldApproval:{id:3,decisionHash:'h',summary:'요약',handoff:'인계'}});
+// The limit is reached but the held plan has not been read yet.
+if(q.get('scenario')==='limit-unheld')Object.assign(window.w,{mode:'federated',status:'needs_input',startChoice:started,
+  planReview:{stage:'limit',round:2,maxRounds:2},heldApproval:null});
+if(q.get('scenario')==='reviewing')Object.assign(window.w,{mode:'federated',status:'active',startChoice:started,
+  reviewSelection:{enabled:true,stage:'ready'},planReview:{stage:'reviewing',round:1,maxRounds:20,path:'docs/plan-review.md',error:'검증 대화를 만들지 못했습니다.'},
+  heldApproval:{id:4,decisionHash:'h',summary:'요약',handoff:'인계'}});
+if(q.get('scenario')==='unreviewed')Object.assign(window.w,{mode:'federated',status:'active',startChoice:{...started,review:null},
+  planReview:{stage:'off',round:0,maxRounds:20,error:''}});
 const theme={colors:{surface0:'#111',surface1:'#181818',surface2:'#222',border:'#555',foreground:'#eee',foregroundMuted:'#aaa',accent:'#3366ff',accentForeground:'#ffffff',statusSuccess:'#22aa55',statusWarning:'#e0a020',statusDanger:'#d33'}};
 function App(){const[w]=useState(window.w);return <DevelopmentStart workflow={w} theme={theme} onChanged={()=>{}}/>;}
 window.root=createRoot(document.getElementById('root'));window.root.render(<App/>);
@@ -136,7 +144,7 @@ test('U1-a the visible boxes and their numbers follow the method, hidden boxes t
 test('U1-b,c each box turns from "선택 필요" to "선택됨" and the blink walks the boxes in order, ending on "개발 시작" only', { timeout: 120000 }, async () => {
   const { page, errors, box } = await open('planner=claude');
   await page.getByTestId('start12-box-method').waitFor();
-  await until(() => boxes(page), [`1. 진행 방식|선택 필요|${WARNING}`, `2. 시작|선택 필요|${WARNING}`], 'fresh');
+  await until(() => boxes(page), [`1. 진행 방식|선택 필요|${WARNING}`, `2. 시작|앞 상자를 먼저 고르세요|${WARNING}`], 'fresh');
   await expectFocus(page, ['method/브레인스토밍', 'method/단독개발', 'method/병렬개발', 'method/교차개발'], 'method');
   await button(box('method'), '교차개발').click();
   await expectFocus(page, ['method/textbox:요청 범위'], 'scope');
@@ -167,7 +175,7 @@ test('U1-b,c each box turns from "선택 필요" to "선택됨" and the blink wa
   await expectFocus(page, ['start/개발 시작'], 'primary only');
   await expectMissing(page, [], 'nothing missing');
   await until(() => boxes(page), [`1. 진행 방식|선택됨|${SUCCESS}`, `2. 구현 방식|선택됨|${SUCCESS}`, `3. 구현 모델|선택됨|${SUCCESS}`,
-    `4. 검증|선택됨|${SUCCESS}`, `5. 검증 모델|선택됨|${SUCCESS}`, `6. 시작|선택됨|${SUCCESS}`], 'all chosen');
+    `4. 검증|선택됨|${SUCCESS}`, `5. 검증 모델|선택됨|${SUCCESS}`, `6. 시작|준비됨|${SUCCESS}`], 'all chosen');
   assert.deepEqual(await calls(page), []);
   assert.deepEqual(errors, []);
   await page.close();
@@ -315,6 +323,93 @@ test('U1-j at the plan review limit the saved summary offers one more review or 
   ]);
   assert.deepEqual(errors, []);
   await page.close();
+});
+
+test('U2-a the start box with nothing left to pick waits on the boxes above, then reads "준비됨"', { timeout: 120000 }, async () => {
+  const { page, errors, box } = await open('planner=claude');
+  await page.getByTestId('start12-box-method').waitFor();
+  const start = async () => (await boxes(page)).at(-1).replace(/^\d+\. /, '');
+  const expectStart = (expected, label) => until(start, expected, label);
+  await expectStart(`시작|앞 상자를 먼저 고르세요|${WARNING}`, 'no method');
+  await button(box('method'), '단독개발').click();
+  await expectStart(`시작|앞 상자를 먼저 고르세요|${WARNING}`, 'solo without scope');
+  await fillScope(page);
+  await expectStart(`시작|준비됨|${SUCCESS}`, 'solo ready');
+  await button(box('method'), '병렬개발').click();
+  await expectStart(`시작|앞 상자를 먼저 고르세요|${WARNING}`, 'parallel without model');
+  await button(box('model'), 'Writer').click();
+  await button(box('model'), 'Mid').click();
+  await expectStart(`시작|앞 상자를 먼저 고르세요|${WARNING}`, 'parallel without review');
+  await button(box('review'), '검증 안 함').click();
+  await expectStart(`시작|준비됨|${SUCCESS}`, 'parallel ready');
+  // 교차개발's start box has its own pick; once picked it still waits on the boxes above.
+  await button(box('method'), '교차개발').click();
+  await expectStart(`시작|선택 필요|${WARNING}`, 'cross placement to pick');
+  await button(box('start'), '앞 작업이 끝나면 시작').click();
+  await expectStart(`시작|앞 상자를 먼저 고르세요|${WARNING}`, 'cross placement before the rest');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('U2-b 병렬개발 without the conversation\'s product says so and points back at the other methods', { timeout: 120000 }, async () => {
+  const { page, errors, box } = await open('planner=none');
+  await page.getByTestId('start12-box-method').waitFor();
+  await button(box('method'), '병렬개발').click();
+  await fillScope(page);
+  await box('model').getByText('이 대화의 제품을 확인하지 못했습니다. 잠시 뒤 다시 열거나 단독개발·교차개발을 고르세요.', { exact: true }).waitFor();
+  assert.equal(await page.getByText('이 대화의 제품을 확인하는 중…', { exact: true }).count(), 0);
+  await expectFocus(page, ['method/브레인스토밍', 'method/단독개발', 'method/교차개발'], 'another method blinks');
+  await expectMissing(page, ['다른 진행 방식(병렬개발은 이 대화의 제품을 확인하지 못해 고를 수 없음)'], 'missing names the way out');
+  assert.equal(await button(box('start'), '개발 시작').isDisabled(), true);
+  assert.deepEqual((await calls(page)).filter(call => call.rpc === 'workflow.models'), []);
+  await button(box('method'), '단독개발').click();
+  await expectFocus(page, ['start/개발 시작'], 'solo can start');
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('U2-c the saved summary shows the plan review progress, its error and why the limit buttons wait', { timeout: 120000 }, async () => {
+  const { reviewProgress } = await import('../shared/plan-review.ts');
+  {
+    const { page, errors } = await open('planner=claude&scenario=reviewing');
+    const saved = page.getByTestId('development-start-saved');
+    await saved.waitFor();
+    const expected = reviewProgress({ stage: 'reviewing', round: 1, maxRounds: 20, path: 'docs/plan-review.md', error: '검증 대화를 만들지 못했습니다.' },
+      { selection: { enabled: true, stage: 'ready' }, hasPlan: true });
+    assert.equal(await saved.getByTestId('start12-review-progress').innerText(), expected);
+    assert.match(expected, /^검증 1\/20회 · 검증 중/);
+    assert.equal(await saved.getByTestId('start12-review-error').innerText(), '검증 대화를 만들지 못했습니다.');
+    assert.equal(await page.getByTestId('start12-review-limit').count(), 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  {
+    const { page, errors } = await open('planner=claude&scenario=limit-unheld');
+    const limit = page.getByTestId('start12-review-limit');
+    await limit.waitFor();
+    await limit.getByText('보관된 계획을 확인하는 중…', { exact: true }).waitFor();
+    assert.equal(await button(limit, '검증 1회 더').isDisabled(), true);
+    assert.equal(await button(limit, '검증 없이 계속').isDisabled(), true);
+    assert.equal(await page.getByTestId('start12-review-error').count(), 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  {
+    const { page, errors } = await open('planner=claude&scenario=limit');
+    const limit = page.getByTestId('start12-review-limit');
+    await limit.waitFor();
+    assert.equal(await limit.getByText('보관된 계획을 확인하는 중…', { exact: true }).count(), 0);
+    assert.match(await page.getByTestId('start12-review-progress').innerText(), /^검증 2\/2회 · 횟수 소진/);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+  {
+    const { page, errors } = await open('planner=claude&scenario=unreviewed');
+    await page.getByTestId('development-start-saved').getByText('계획 검증 · 검증 안 함', { exact: true }).waitFor();
+    assert.equal(await page.getByTestId('start12-review-progress').count(), 0);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
 });
 
 test('U1-k a contract 11 task keeps the earlier start screen', { timeout: 120000 }, async () => {
