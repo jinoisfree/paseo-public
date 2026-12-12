@@ -5,6 +5,8 @@ import { PLAN_HASH_REPAIR, planReviewSchema, reviewSelectionSchema } from "../sh
 import { MAX_BRANCHES, MAX_RUN_REPAIRS, crossReviewWarning, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, within, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
+import { ReviewerUnavailable } from "./reviewer-unavailable";
+import { DELIVERY_UNCONFIRMED_REFUSAL, STOPPED_MEMBER_RECHECK_MS } from "./delivery-exits";
 import { observeSubagentTiming } from "./subagent-timing";
 import { canonicalDecision, decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
@@ -466,6 +468,19 @@ const RETIRED_REFUSAL = "지원이 끝난 예전 병렬개발 작업은 이어�
 const START_CHECKPOINT_REFUSAL = "개발 시작 복구 기록을 확인하지 못해 이 작업을 이어서 진행할 수 없습니다. 기록은 보존됩니다.";
 /** checkResume's refusal when a member conversation is archived or gone; the view repeats it before the user tries. */
 const MEMBER_ARCHIVED_REFUSAL = "연결된 대화가 보관되어 재개할 수 없습니다. 새 대화에서 다시 시작하세요.";
+/** How confirmDelivery's stop of an unprotected delivery begins; resume repeats the same check, resend settles it (D-5 D1). */
+const DELIVERY_UNCONFIRMED_ERROR = "이전 메시지의 전달 여부를 확인할 수 없습니다.";
+/**
+ * Contract 12 병렬·교차 (design-stage3 B-6): the plan reviewer is not a required member once its review is no longer
+ * needed, so neither its archive nor its absence pauses, refuses or is shown for the task.
+ */
+function reviewSettled(w: Workflow) {
+  return !w.reviewSelection.enabled || ["done", "off", "unverified_approved", "passed"].includes(w.planReview.stage);
+}
+/** The same failure as a reviewer that cannot be used, so contract 12 recovers it instead of stopping (B-4). */
+function reviewerUnavailable(error: unknown) {
+  return error instanceof ReviewerUnavailable ? error : new ReviewerUnavailable(error instanceof Error ? error.message : String(error));
+}
 const ABANDONED = "작업을 그만두었습니다. 파일과 커밋, 대화는 그대로 남고 작업 기록은 보관 목록으로 옮겼습니다.";
 const UNCONFIRMED_PUSH = "확인되지 않은 푸시 기록이 있었습니다. 원격 상태는 직접 확인하세요.";
 
@@ -1015,6 +1030,8 @@ export class WorkflowEngine {
   // Task id → the member the periodic check (observe) last saw archived. Not stored: the view's
   // resume refusal reads it instead of inspecting conversations on every status read.
   private readonly archivedMembers = new Map<string, string>();
+  // Task id → when its members were last read while it stood stopped (design-stage3 D-5 D6); not stored either.
+  private readonly stoppedMemberChecks = new Map<string, number>();
   private readonly modeQuestions = new Map<string, { question: string; header?: string; review?: { question: string; header: string } }>();
   private readonly pickerInFlight = new Map<string, Promise<void>>();
   // Wait cards are not stored: the timeline is the record, these only spare repeated reads in this process.
@@ -4830,10 +4847,32 @@ export class WorkflowEngine {
     // Only the automatic resume reads its members (checkResume); a running task offers pause instead.
     if (!automates(w) || capabilities(w).standalone || w.status === "active") return undefined;
     const archived = this.archivedMembers.get(w.id);
-    // A member seen archived counts only while it is still one of this task's members.
-    if (archived && [w.plan, w.execute, w.reviewer].some(member => member?.id === archived &&
-        !(member === w.execute && member.workspaceId === null))) return MEMBER_ARCHIVED_REFUSAL;
+    // A member seen archived counts only while it is still one of this task's required members (checkResume's list).
+    if (archived && this.requiredMembers(w).some(member => member.id === archived)) return MEMBER_ARCHIVED_REFUSAL;
+    // An unprotected delivery stopped unconfirmed: resume repeats the same check, '전달 확인 후 다시 보내기' settles it.
+    // Where resend itself refuses (a proven duplicate, a contract 11 child assignment) resume stays offered as before.
+    const pending = w.pending;
+    if (w.status === "error" && pending?.stage === "sending" && w.detail.startsWith(DELIVERY_UNCONFIRMED_ERROR) &&
+        !this.resultDeliveries.has(w.id) && !this.pendingResultDelivery(w) && !this.recovery.pendingDuplicate(w) &&
+        !(directsChildren(w) && w.delegatedExecution?.assignments.some(a => a.deliveryId === pending.id)))
+      return DELIVERY_UNCONFIRMED_REFUSAL;
     return undefined;
+  }
+  /**
+   * The members a resume must find usable: an executor not created yet is restored by resume, a reviewer never created
+   * is not archived (design-stage3 P2b), and contract 12 병렬·교차 never requires its reviewer (B-6).
+   */
+  private requiredMembers(w: Workflow): Member[] {
+    return [w.plan, w.execute, w.reviewer].filter((member): member is Member => !!member &&
+      !(member === w.execute && member.workspaceId === null) &&
+      !(member === w.reviewer && (member.workspaceId === null || this.optionalReviewer(w))));
+  }
+  /**
+   * Contract 12 병렬·교차's first-plan reviewer is not a required member (B-6). A follow-up review in progress keeps it
+   * required as before: its sent request has no other watcher for an archive, so passing over it could wait silently.
+   */
+  private optionalReviewer(w: Workflow) {
+    return reviewNeverStalls(w) && !this.planReviewGate.followUpActive(w);
   }
   /**
    * The periodic check's second look at members it remembered archived: one read each, as observe reads them. A member
@@ -4842,15 +4881,19 @@ export class WorkflowEngine {
    */
   private async recheckArchivedMembers() {
     const workflows = (await this.db()).workflows;
+    // The members read here, so the stopped tasks' check (recheckStoppedMembers) does not read them again this tick.
+    const read = new Set<string>();
     for (const [id, agentId] of [...this.archivedMembers]) {
       const w = workflows.find(row => row.id === id);
       if (!w || ![w.plan, w.execute, w.reviewer].some(member => member?.id === agentId)) {
         this.archivedMembers.delete(id);
         continue;
       }
+      read.add(agentId);
       const snapshot = await this.port.inspect(agentId).catch(() => null);
       if (snapshot && !snapshot.archived) this.noteMember(w, agentId, false);
     }
+    return read;
   }
   private noteMember(w: Workflow, agentId: string, gone: boolean) {
     if (gone) this.archivedMembers.set(w.id, agentId);
@@ -4942,6 +4985,8 @@ export class WorkflowEngine {
       w.repeatedPlans = 0;
       // 병렬개발's repeated-report stop: the user's resume allows one more correction.
       delete w.selfRepair;
+      // The user's resume also allows one more recreation of an unusable reviewer (design-stage3 B-2, R3).
+      delete w.planReview.regenerated;
       // The user's resume also grants fresh report repairs; automatic recovery keeps what it has used.
       // High risk always needs an independent final review, so a correction could never pass and none is granted.
       if (w.delegatedExecution?.riskLevel !== "high") {
@@ -5016,9 +5061,9 @@ export class WorkflowEngine {
       : member === w.plan || member === w.reviewer;
   }
   private async checkResume(w: Workflow, message: string) {
-    for (const member of [w.plan, w.execute, w.reviewer]) {
-      // An executor whose creation failed is restored by resume below.
-      if (!member || (member === w.execute && member.workspaceId === null)) continue;
+    // An executor whose creation failed is restored by resume below; a reviewer never created is not archived (its
+    // creation is tried again), and contract 12's reviewer is recovered by the review instead (design-stage3 B-6).
+    for (const member of this.requiredMembers(w)) {
       const snapshot = await this.port.inspect(member.id);
       // A refused resume changes nothing, the view included; only a member seen back clears a remembered archive.
       if (snapshot && !snapshot.archived) this.noteMember(w, member.id, false);
@@ -5125,7 +5170,7 @@ export class WorkflowEngine {
       await this.archives.checkArchives().catch((error) =>
         console.error("role-workflow: archive check failed; will retry:", error),
       );
-      await this.recheckArchivedMembers();
+      await this.recheckStoppedMembers(await this.recheckArchivedMembers());
       const workflows = (await this.db()).workflows;
       const due = workflows.flatMap(w => {
         const at = this.recovery.due(w);
@@ -5146,6 +5191,37 @@ export class WorkflowEngine {
       }
       await this.save();
     });
+  }
+  /**
+   * design-stage3 D-5 D6: a stopped task is no longer observed, so a member archived after the stop would only show when
+   * a resume is refused. Every STOPPED_MEMBER_RECHECK_MS of standing stopped, the members a resume requires are read once
+   * and the first archived one is remembered for the view's refusal. Only that memory changes, never the flow; a failed
+   * read keeps what is remembered. A task already showing an archive is left to recheckArchivedMembers, and a member it
+   * read this tick (`read`) is not read again.
+   */
+  private async recheckStoppedMembers(read: Set<string>) {
+    const workflows = (await this.db()).workflows;
+    const stopped = (w: Workflow) => automates(w) && !capabilities(w).standalone && !inertRecord(w) &&
+      (w.status === "paused" || w.status === "needs_input" || w.status === "error");
+    for (const id of [...this.stoppedMemberChecks.keys()])
+      if (!workflows.some(w => w.id === id && stopped(w))) this.stoppedMemberChecks.delete(id);
+    const now = this.now();
+    for (const w of workflows) {
+      if (!stopped(w)) continue;
+      const last = this.stoppedMemberChecks.get(w.id);
+      // The interval counts from when the task was first seen stopped; observe read its members up to the stop.
+      if (last === undefined) { this.stoppedMemberChecks.set(w.id, now); continue; }
+      if (now - last < STOPPED_MEMBER_RECHECK_MS) continue;
+      this.stoppedMemberChecks.set(w.id, now);
+      if (this.archivedMembers.has(w.id)) continue;
+      for (const member of this.requiredMembers(w)) {
+        if (!member.workspaceId || read.has(member.id)) continue;
+        // As checkResume reads it: an archived or missing conversation refuses the resume; a failed read decides nothing.
+        const snapshot = await this.port.inspect(member.id).catch(() => undefined);
+        if (snapshot === undefined) continue;
+        if (!snapshot || snapshot.archived) { this.noteMember(w, member.id, true); break; }
+      }
+    }
   }
   private async verifiedPartialReview(w: Workflow, text: string) {
     if (w.delegatedExecution?.riskLevel !== "high" || !w.subagents || !w.lastResult) return false;
@@ -5483,6 +5559,13 @@ export class WorkflowEngine {
       if (member === w.execute && w.worktreeCleanup?.stage === "done") continue;
       if (snapshot?.archived && isFinished(w)) {
         if (member === w.execute) await this.worktreeCleanup.manuallyArchived(w);
+        return false;
+      }
+      // Contract 12 병렬·교차 (design-stage3 B-6): an archived or missing reviewer never pauses the task. Once its review is
+      // not needed it is passed over; during the review it is recovered (recreated once, then unverified) and the step ends.
+      if (member === w.reviewer && this.optionalReviewer(w) && (!snapshot || snapshot.archived)) {
+        if (reviewSettled(w)) continue;
+        await this.planReviewGate.recoverReviewer(w, "검증 대화가 보관되었거나 없습니다.");
         return false;
       }
       if (!snapshot) {
@@ -6149,7 +6232,8 @@ export class WorkflowEngine {
     );
   }
 
-  private async advance(w: Workflow) {
+  /** `recovered` counts the reviewer recoveries this call already made (design-stage3 B-4: recreate once, then unverified). */
+  private async advance(w: Workflow, recovered = 0) {
     if (this.stopped || w.status !== "active" || w.generalTransition || inertRecord(w)) return;
     if (this.recovery.candidate(w) && !w.quotaPause && !w.transientPause) return;
     const reviewingKey = w.planConflict?.stage === "review" ? w.planConflict.key : undefined;
@@ -6177,9 +6261,23 @@ export class WorkflowEngine {
       }
       await this.prepareMember(w, "plan");
       await this.prepareMember(w, "execute");
-      if (w.reviewSelection.enabled && w.planReview.stage !== "done") await this.prepareMember(w, "reviewer");
+      if (w.reviewSelection.enabled && w.planReview.stage !== "done" && !(reviewNeverStalls(w) && reviewSettled(w)))
+        await this.prepareMember(w, "reviewer");
       await this.deliver(w);
-    } catch (error) {
+    } catch (caught) {
+      let error = caught;
+      // Contract 12 병렬·교차: an unusable reviewer goes to the review's recovery instead of stopping the task. Two
+      // recoveries settle it (recreated, then unverified); a third failure, or a failed recovery, stops as before.
+      if (error instanceof ReviewerUnavailable && reviewNeverStalls(w) && recovered < 2) {
+        try {
+          await this.planReviewGate.recoverReviewer(w, error.message);
+          await this.save();
+          if (w.status === "active") await this.advance(w, recovered + 1);
+          return;
+        } catch (failed) {
+          error = failed;
+        }
+      }
       const failure = error instanceof Error ? error.message : String(error);
       await this.recovery.recordTransient(w, w.pending?.role ?? this.floor(w), failure, "error");
       w.status = "error";
@@ -6202,7 +6300,8 @@ export class WorkflowEngine {
     const current = w[role]!;
     if (!current.workspaceId) {
       if (role === "reviewer") {
-        current.config.modeId = await this.planReviewGate.validate(w, w.reviewSelection);
+        try { current.config.modeId = await this.planReviewGate.validate(w, w.reviewSelection); }
+        catch (error) { throw reviewerUnavailable(error); }
       }
       if (role === "execute" && capabilities(w).executorSelection) {
         await this.executorChoice.restoreExecutor(w);
@@ -6265,12 +6364,17 @@ export class WorkflowEngine {
           await this.save();
         }
       }
-      current.workspaceId = await this.port.create(
-        w,
-        role,
-        current,
-        (await this.settings()).titleMarker,
-      );
+      const titleMarker = (await this.settings()).titleMarker;
+      try {
+        current.workspaceId = await this.port.create(
+          w,
+          role,
+          current,
+          titleMarker,
+        );
+      } catch (error) {
+        throw role === "reviewer" ? reviewerUnavailable(error) : error;
+      }
       if (!(role === "execute" && w.isolation === "worktree") && w.startPin && !w.startPin.workspaces.some((row) => row.id === current.workspaceId))
         w.startPin.workspaces.push({
           id: current.workspaceId,
@@ -6296,16 +6400,18 @@ export class WorkflowEngine {
     const primaryReview = !!resultDelivery && resultDelivery.phase === "forwarding" && resultDelivery.reviewDeliveryId === pending.id;
     if (pending.role === "reviewer" && !channel) {
       if (w.planReview.stage === "done" || !w.reviewSelection.enabled) return;
-      const mode = await this.planReviewGate.validate(w, w.reviewSelection);
-      if (w.reviewer?.config.modeId !== mode) throw new Error("검증 대화의 읽기 전용 모드가 바뀌었습니다.");
+      const mode = await this.planReviewGate.validate(w, w.reviewSelection).catch(error => { throw reviewerUnavailable(error); });
+      if (w.reviewer?.config.modeId !== mode) throw new ReviewerUnavailable("검증 대화의 읽기 전용 모드가 바뀌었습니다.");
     }
+    // A reviewer that cannot be used is a ReviewerUnavailable (same sentence); contract 12 recovers it (design-stage3 B-4).
+    const Unusable = pending.role === "reviewer" ? ReviewerUnavailable : Error;
     const member = w[pending.role];
-    if (!member) throw new Error("다음 담당 대화가 없습니다.");
+    if (!member) throw new Unusable("다음 담당 대화가 없습니다.");
     if (!member.workspaceId) return;
     const snapshot = await this.port.inspect(member.id);
-    if (!snapshot || snapshot.archived) throw new Error("다음 담당 대화를 사용할 수 없습니다.");
+    if (!snapshot || snapshot.archived) throw new Unusable("다음 담당 대화를 사용할 수 없습니다.");
     if (pending.role === "reviewer" && snapshot.config?.modeId && snapshot.config.modeId !== member.config.modeId)
-      throw new Error("검증 대화의 실제 읽기 전용 모드가 바뀌었습니다.");
+      throw new ReviewerUnavailable("검증 대화의 실제 읽기 전용 모드가 바뀌었습니다.");
     if (pending.stage === "sending") {
       if (primaryReview) {
         await this.confirmDelivery(pending, member, { workflow: w, delivery: resultDelivery });
