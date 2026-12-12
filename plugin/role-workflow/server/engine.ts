@@ -45,6 +45,7 @@ import {
   stripTitleDecor,
   decorateTitle,
   titleProgress,
+  PUSH_TARGETS_SPEC,
   type Decision,
   type TitleRole,
 } from "./protocol";
@@ -430,8 +431,11 @@ const SELF_PUSH_WAIT = "병렬개발 결과의 푸시 대상 확인에서 승인
 /** 병렬개발 never runs a follow-up plan review: the field is not dropped silently (design-stage2 fix 1). */
 const SELF_FOLLOW_UP_SKIPPED = "병렬개발에서는 후속 계획 검증을 하지 않습니다. 재계획은 바로 시작 지시로 이어집니다.";
 const SELF_RESULT_STOP = "병렬개발 결과에 푸시 대상이 없습니다. 대화에서 커밋과 푸시 대상을 보고하게 하거나 재개하세요.";
-/** The correction sent once (and the stop after it) for push targets the host could not take. */
-const targetsRefused = (reason: string) => `푸시 대상을 받지 못했습니다: ${reason.replace(/[.\s]+$/, "")}. 고쳐서 다시 보고하세요.`;
+/** Push targets the host could not take, as the screen says it (the user has the conversation report again). */
+const targetsRefused = (reason: string) => `푸시 대상을 받지 못했습니다: ${reason.replace(/[.\s]+$/, "")}.`;
+/** 병렬개발's one correction, in the words of its push request guidance (status input with pushTargets, no verdict). */
+const targetsCorrection = (reason: string) => `${targetsRefused(reason)} status input 상태 블록에 ${PUSH_TARGETS_SPEC}를 ` +
+  "고쳐 넣어 다시 보고하세요. 푸시할 변경이 없으면 pushTargets 없이 complete로 끝내세요.";
 /** The response reports push targets, in a '푸시대상:' line or its state block, readable or not. */
 function reportsTargets(text: string) {
   const prose = proseArtifacts(text);
@@ -641,6 +645,14 @@ export function startMethod(w: Workflow): "solo" | "parallel" | "cross" | null {
 /** 병렬개발: the same conversation plans, runs sub-agents, integrates and checks. */
 export function selfBuilds(w: Workflow) {
   return startMethod(w) === "parallel";
+}
+/**
+ * A branch plan the host cannot use. In contract 12 '병렬개발' names the one-conversation method, so 교차개발's planner
+ * reads its own build's name (병렬모델구현); every earlier contract keeps the 병렬개발 wording.
+ */
+function branchPlanError(w: Workflow, problem: string) {
+  if (startMethod(w) !== "cross") return `병렬개발 갈래 계획 오류: ${problem}`;
+  return `병렬모델구현 갈래 계획 오류: ${problem.replace(/^병렬개발 계획/, "병렬모델구현 계획")}`;
 }
 /** A single-conversation start: contract 11 simple development or contract 12 단독개발. */
 export function soloStart(w: Workflow) {
@@ -6846,7 +6858,7 @@ export class WorkflowEngine {
     // 단독개발 reads no state block for its flow and the host sends it nothing to carry a note: push targets this turn
     // reported but the host could not take are said on the screen, never dropped silently.
     if (startMethod(w) === "solo" && inbox.failed === null && w.invalidTargets && reportsTargets(inbox.text))
-      this.touch(w, targetsRefused(w.artifactNotice.trim() || "푸시 대상 형식이 올바르지 않습니다."));
+      this.touch(w, `${targetsRefused(w.artifactNotice.trim() || "푸시 대상 형식이 올바르지 않습니다.")} 대화에서 푸시 대상을 고쳐 다시 보고하게 하세요.`);
   }
   /** The reply to a delivered instruction. Whatever it says, that instruction is over. */
   private async answered(w: Workflow, role: Role, inbox: Inbox) {
@@ -7062,7 +7074,7 @@ export class WorkflowEngine {
       const d = parseDecision(inbox.text);
       if (w.subagents && role === "plan" && d.status === "plan") {
         const checked = subagentPlanProblem(d, branchLimit(w));
-        if ("problem" in checked) throw new DecisionError(`병렬개발 갈래 계획 오류: ${checked.problem}`);
+        if ("problem" in checked) throw new DecisionError(branchPlanError(w, checked.problem));
         if (directsChildren(w)) {
           if (!d.riskLevel) throw new DecisionError("현재 대화 위임 계획에 riskLevel이 필요합니다.");
           if (checked.plan.sharedFiles.length) throw new DecisionError("현재 대화의 모든 제품 파일에 자식 갈래를 배정하세요.");
@@ -7187,8 +7199,9 @@ export class WorkflowEngine {
       choices[branch.id] = choice;
     }
     if (unconfirmed.length && fixed) {
+      // Variable values go in parentheses so no particle depends on them (as in crossReviewWarning).
       this.noteCatalogWarning(w, `범위 경고: 갈래 ${unconfirmed.join(", ")}의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 ` +
-        `${fixed.model} · 추론 ${fixed.thinking || "기본"}으로 진행합니다. ${reason}`);
+        `값으로 진행합니다(${fixed.model} · 추론 ${fixed.thinking || "기본"}). ${reason}`);
     }
     return choices;
   }
@@ -7540,7 +7553,9 @@ export class WorkflowEngine {
       this.touch(w, SELF_PUSH_WAIT + (w.scopeWarning ? `\n${w.scopeWarning}` : ""));
       return true;
     }
-    if (d.status === "complete" && w.invalidTargets) {
+    // Only a complete that itself reports targets is refused: the correction lets a complete without pushTargets end a
+    // run with nothing to push, so the earlier unreadable targets still stored do not hold that one back.
+    if (d.status === "complete" && w.invalidTargets && reportsTargets(inbox.text)) {
       // Targets the host could not take never complete the task: the reason goes back once, the same reason again stops.
       const reason = w.artifactNotice.trim() || "푸시 대상 형식이 올바르지 않습니다.";
       w.asker = null;
@@ -7552,7 +7567,7 @@ export class WorkflowEngine {
       w.selfRepair = { kind: "targets", reason };
       // The correction itself carries the reason; the next message does not note it again.
       this.settlePushNote(w, inbox.agentId, [reason]);
-      this.queue(w, "plan", targetsRefused(reason), w.phase);
+      this.queue(w, "plan", targetsCorrection(reason), w.phase);
       this.touch(w, `푸시 대상을 받지 못해 완료하지 않고 정정을 한 번 요청했습니다: ${reason}`);
       return true;
     }
@@ -7627,7 +7642,10 @@ export class WorkflowEngine {
     }
     this.scopeAttestations.delete(w.id);
     // 교차개발: the start model the catalog could not confirm for this delivery is judged in the same review.
-    if (startMethod(w) === "cross" && w.catalogWarning) parallel += `\n\n${w.catalogWarning}`;
+    // The stored lines carry the screen's "범위 경고:" head; the review lists them under their own heading.
+    if (startMethod(w) === "cross" && w.catalogWarning)
+      parallel += "\n\n시작 모델 카탈로그 경고(호스트는 멈추지 않고 시작 화면의 선택대로 진행했습니다):\n" +
+        w.catalogWarning.split("\n").map(line => "- " + line.replace(/^범위 경고: /, "")).join("\n");
     const verification = directsChildren(w)
       ? "\n현재 대화가 지휘한 구현입니다. 승인된 변경과 시험을 확인하고 판정 문서를 작성하세요. 아직 커밋 전이면 수락한 변경을 한 번 커밋하세요. 셸 조회·시험·커밋은 가능한 경우 각각 독립된 포그라운드 호출로 실행하세요. 그 커밋을 verification에 실제 로그와 함께 연결하고 condition은 자체 점검으로 기록하세요." +
         (w.delegatedExecution?.riskLevel === "high" ? " 고위험은 독립 최종 검증 전까지 부분 완료로 기록하고 input으로 대기하세요." : "")
@@ -7643,7 +7661,9 @@ export class WorkflowEngine {
   }
   private async complete(w: Workflow, d: Decision, role: Role) {
     if (automates(w) && w.contract >= 2 && role === "plan") {
-      let problem = this.needsFinalDevelopmentReview(w)
+      // 병렬개발 has no final review record: a complete without a verdict ends without a correction round trip, and one
+      // it writes anyway is only checked for the warning below.
+      let problem = selfBuilds(w) && !d.verdict ? "" : this.needsFinalDevelopmentReview(w)
         ? "구현 결과와 최초 계획 담당이 확인한 변경본·시험·판정 기록이 필요합니다."
         : await verdictProblem(w.cwd, d.verdict);
       if (
@@ -7656,7 +7676,7 @@ export class WorkflowEngine {
       if (directsChildren(w) && w.delegatedExecution?.riskLevel === "high")
         problem = "고위험 구현의 독립 최종 검증이 필요합니다.";
       w.verdictIssue = problem;
-      if (problem && w.completeRepairs === 0) {
+      if (problem && w.completeRepairs === 0 && !selfBuilds(w)) {
         w.completeRepairs++;
         this.queue(w, "plan", VERDICT_REPAIR.replace("<사유>", problem), w.phase);
         this.touch(w, `완료 판정 정보를 한 번 다시 요청합니다: ${problem}`);
@@ -7737,7 +7757,7 @@ export class WorkflowEngine {
   ) {
     const branchPlan = w.subagents ? subagentPlanProblem(d, branchLimit(w)) : null;
     if (branchPlan && "problem" in branchPlan) {
-      this.touch(w, `병렬개발 갈래 계획 오류: ${branchPlan.problem}`);
+      this.touch(w, branchPlanError(w, branchPlan.problem));
       w.status = "needs_input";
       w.asker = "plan";
       return;

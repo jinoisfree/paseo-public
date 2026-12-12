@@ -133,6 +133,13 @@ export const MESSAGE_CASES = {
     choice: { method: "parallel", build: null, model: SUB_AGENT, review: null }, plan: { branches: branches(["A", "B"]) },
     report: ["plan", "result", { summary: "하위 에이전트 완료" }],
   },
+  // A complete whose push target the host cannot take (a repository that does not exist) gets the one correction in
+  // the push request's words.
+  "parallel-targets": {
+    choice: { method: "parallel", build: null, model: SUB_AGENT, review: null }, plan: { branches: branches(["A", "B"]) },
+    report: (f) => ["plan", "complete", { summary: "완료",
+      pushTargets: [{ repository: path.join(f.dir, "missing"), remote: "origin", branch: "main", commit: "0".repeat(40) }] }],
+  },
   "parallel-review": {
     choice: { method: "parallel", build: null, model: SUB_AGENT, review: REVIEWER },
     plan: { branches: branches(["A", "B"]) }, review: true,
@@ -161,7 +168,7 @@ export async function startMessages12(t) {
       await answerMain(f, "reviewer", "result", { planReview: verdict((await f.live()).heldApproval.decisionHash) });
       await answerMain(f, "plan", "note");
     }
-    if (report) await answerMain(f, ...report);
+    if (report) await answerMain(f, ...(typeof report === "function" ? report(f) : report));
     const w = await f.live();
     const roles = new Map([[w.plan?.id, "plan"], [w.execute?.id, "execute"], [w.reviewer?.id, "reviewer"]]);
     for (const [index, row] of f.sent.entries())

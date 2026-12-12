@@ -90,8 +90,8 @@ export class ExecutorChoice {
       try { confirmed = await validateSelection(checked, provider => this.catalog(w, provider)); }
       catch (error) { checked.error = error instanceof Error ? error.message : String(error); }
       if (!confirmed)
-        this.host.catalogWarning(w, `범위 경고: 시작 화면에서 고른 ${state.provider}/${state.model} · 추론 ${state.thinking || "기본"}을 ` +
-          `카탈로그에서 확인하지 못해 그대로 진행합니다. ${checked.error || "선택한 모델을 확인하지 못했습니다."}`);
+        this.host.catalogWarning(w, `범위 경고: 시작 화면에서 고른 구현 모델·추론을 카탈로그에서 확인하지 못해 ` +
+          `그대로 진행합니다(${state.provider}/${state.model} · 추론 ${state.thinking || "기본"}). ${checked.error || "선택한 모델을 확인하지 못했습니다."}`);
       return true;
     }
     try {

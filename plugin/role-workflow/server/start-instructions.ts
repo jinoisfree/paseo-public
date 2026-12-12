@@ -58,4 +58,4 @@ export function parallelRun(plan: SubagentPlan, choice: SubagentChoice, provider
   ].filter(Boolean).join("\n") + "\n\n계획의 다음 행동:";
 }
 
-export const SELF_RESULT_NUDGE = `구현 결과를 받았습니다. ${SELF_PUSH_REQUEST} 푸시할 변경이 없으면 complete로 끝내세요.`;
+export const SELF_RESULT_NUDGE = `구현 결과를 받았습니다. ${SELF_PUSH_REQUEST} 푸시할 변경이 없으면 pushTargets 없이 complete로 끝내세요.`;

@@ -15,7 +15,8 @@ import { block, fixture, flush } from "./brainstorm-fixture.mjs";
 import { answerMain, received } from "./follow-up-fixture.mjs";
 
 const START = "[병렬개발 · 시작 지시]";
-const ASSIGNMENT = "[병렬개발 · 하위 에이전트 배정]";
+/** 교차개발's implementer gets the assignment under its build's name; '병렬개발' names the one-conversation method. */
+const ASSIGNMENT = "[병렬모델구현 · 하위 에이전트 배정]";
 const CROSS_WARNING = "병렬모델구현 대조 경고";
 const scope = "계약12 통합 범위";
 const claude = { provider: "claude", model: "builder", thinking: "high" };
@@ -306,6 +307,7 @@ test("(e) 교차개발 · 단일모델구현: plan, the chosen implementer, resu
   assert.equal(instruction.length, 1);
   assert.ok(instruction[0].prompt.includes("진행 방식: 교차개발 · 단일모델구현"), instruction[0].prompt);
   assert.ok(!instruction[0].prompt.includes(ASSIGNMENT));
+  assert.ok(!instruction[0].prompt.includes("하위 에이전트 배정]"));
   const head = await commit(f, { "impl.txt": "impl" });
   await answerMain(f, "execute", "result", { summary: "구현 완료" });
   w = await f.live();
@@ -487,6 +489,7 @@ test("fix 3: 단독개발 push targets the host could not take are said on the s
   const w = await f.live();
   assert.equal(w.invalidTargets, true);
   assert.equal(w.pushApprovalPending, false);
-  assert.equal(w.detail, "푸시 대상을 받지 못했습니다: 푸시대상 형식이 올바르지 않습니다. 고쳐서 다시 보고하세요.");
+  // The screen tells the user what to have the conversation do; nothing is addressed to a model that never reads it.
+  assert.equal(w.detail, "푸시 대상을 받지 못했습니다: 푸시대상 형식이 올바르지 않습니다. 대화에서 푸시 대상을 고쳐 다시 보고하게 하세요.");
   assert.equal(f.sent.length, 1, "단독개발 gets no host message");
 });

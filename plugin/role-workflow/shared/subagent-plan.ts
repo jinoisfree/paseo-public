@@ -246,6 +246,8 @@ export function crossReviewWarning(line: string): string {
     [/^Git 변경 확인 불가: 현재 작업 폴더의 변경 근거를 읽지 못했습니다\. /u, () => "Git 변경 확인 불가: 호스트가 현재 작업 폴더의 변경 근거를 읽지 못했습니다."],
     [/^Git 변경 확인 불가: 승인 당시 기준이 없습니다\. /u, () => "Git 변경 확인 불가: 승인 당시 Git 기준이 없습니다."],
     [/^기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다\. /u, () => "호스트가 기준 커밋 대비 실제 변경 파일을 Git에서 읽지 못했습니다."],
+    [/^subagentRuns (\d+)개 중 상한 (\d+)개까지만 대조했습니다\. /u,
+      (count, bound) => `구현 담당이 보고한 subagentRuns 중 앞부분만 대조했습니다(보고 ${count}개, 대조 ${bound}개). 나머지 실행 기록은 대조되지 않았습니다.`],
   ];
   for (const [pattern, fact] of facts) {
     const match = pattern.exec(line);

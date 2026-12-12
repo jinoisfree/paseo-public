@@ -251,7 +251,7 @@ test("P4/(g) a result without targets gets one nudge, with targets waits for app
   assert.equal(host.push().length, 1);
 });
 
-test("P6/(f) complete with targets waits for approval; complete without a verdict is asked once and then completes with a warning", async t => {
+test("P6/(f) complete with targets waits for approval; complete without a verdict completes without a correction", async t => {
   const { f } = await started(t, { count: 2 });
   const head = await commit(f, { "B0.txt": "B0" });
   await answerMain(f, "plan", "complete", { summary: "완료", pushTargets: [{ repository: f.dir, remote: "origin", branch: "main", commit: head }] });
@@ -260,16 +260,25 @@ test("P6/(f) complete with targets waits for approval; complete without a verdic
   assert.equal(w.status, "needs_input");
   assert.equal(w.pushApprovalPending, true);
 
+  // 병렬개발 is told to report by push targets without a verdict and to end with complete when nothing is to push.
   const g = await started(t, { count: 2 });
-  await answerMain(g.f, "plan", "complete", { summary: "완료" });
-  w = await g.f.live();
-  assert.equal(w.status, "active");
-  assert.equal(w.completeRepairs, 1);
-  assert.equal(g.f.sent.at(-1).id, "A");
+  const sent = g.f.sent.length;
   await answerMain(g.f, "plan", "complete", { summary: "완료" });
   w = await g.f.live();
   assert.equal(w.status, "completed", w.detail);
-  assert.ok(w.verdictIssue, "the missing verdict stays as a warning");
+  assert.equal(w.completeRepairs, 0);
+  assert.equal(g.f.sent.length, sent, "no verdict correction goes back");
+  assert.equal(w.verdictIssue, "");
+  assert.doesNotMatch(w.detail, /판정/);
+
+  // A verdict it writes anyway that cannot be read is a warning only, still without a round trip.
+  const h = await started(t, { count: 2 });
+  const before = h.f.sent.length;
+  await answerMain(h.f, "plan", "complete", { summary: "완료", verdict: { path: "missing-verdict.md", judgement: "완료", condition: "자체 점검" } });
+  w = await h.f.live();
+  assert.equal(w.status, "completed", w.detail);
+  assert.equal(h.f.sent.length, before);
+  assert.ok(w.verdictIssue, "the unreadable verdict stays as a warning");
   assert.match(w.detail, /판정 경고/);
 });
 
@@ -504,7 +513,11 @@ test("fix 3: a complete whose push targets were not taken is corrected once, the
   assert.equal(w.status, "active", w.detail);
   const correction = f.sent.at(-1);
   assert.equal(correction.id, "A");
-  assert.ok(correction.prompt.includes("푸시 대상을 받지 못했습니다: 푸시대상 형식이 올바르지 않습니다. 고쳐서 다시 보고하세요."), correction.prompt);
+  // The correction speaks the push request guidance: status input with pushTargets, complete without them for no push.
+  assert.ok(correction.prompt.includes("푸시 대상을 받지 못했습니다: 푸시대상 형식이 올바르지 않습니다. status input 상태 블록에 " +
+    "pushTargets([{repository, remote, branch, commit}] — commit은 전체 해시)를 고쳐 넣어 다시 보고하세요. " +
+    "푸시할 변경이 없으면 pushTargets 없이 complete로 끝내세요."), correction.prompt);
+  assert.doesNotMatch(correction.prompt, /verdict/);
   assert.ok(!correction.prompt.includes("참고(푸시 대상)"), "the correction carries the reason; no second note");
   const sends = f.sent.length;
   await reply(f, invalid);
@@ -525,6 +538,19 @@ test("fix 3: a complete whose push targets were not taken is corrected once, the
   w = await f.live();
   assert.equal(w.pushApprovalPending, true);
   assert.equal(w.status, "needs_input");
+});
+
+test("fix 3: after the correction a complete without push targets ends the run with nothing to push", async t => {
+  const { f } = await started(t, { count: 2 });
+  await reply(f, `구현을 마쳤습니다.\n푸시대상: [잘못된 형식]\n${block("complete", { summary: "완료" })}`);
+  let w = await f.live();
+  assert.equal(w.selfRepair?.kind, "targets");
+  const sends = f.sent.length;
+  await reply(f, `푸시할 변경이 없습니다.\n작업상태: 푸시 불필요\n${block("complete", { summary: "변경 없음" })}`);
+  w = await f.live();
+  assert.equal(w.status, "completed", w.detail);
+  assert.equal(w.selfRepair, undefined);
+  assert.equal(f.sent.length, sends, "neither a second correction nor a verdict request");
 });
 
 test("fix 3: valid targets kept from a lowered wait reopen the approval instead of completing without the push", async t => {

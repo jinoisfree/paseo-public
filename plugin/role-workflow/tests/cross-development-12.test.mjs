@@ -109,7 +109,7 @@ test("X1 교차개발 · 단일모델구현 creates the chosen executor and runs
   assert.equal(w.delegatedExecution, undefined);
   assert.equal(w.subagents ?? null, null);
   assert.deepEqual(f.pickers, [], "no executor card");
-  assert.ok(!received(f, executor)[0].prompt.includes("[병렬개발 · 하위 에이전트 배정]"));
+  assert.ok(!received(f, executor)[0].prompt.includes("하위 에이전트 배정]"));
 
   await writeFile(path.join(repository, "src/b0/one.ts"), "changed\n");
   git("add", ".");
@@ -152,11 +152,18 @@ test("X2 교차개발 · 병렬모델구현 runs every branch with the executor'
   await answerMain(f, "execute", "result", { subagentRuns: [run("B0", ["src/b0/two.ts", "src/b1/one.ts"], { model: "other" })] });
   w = await inReview(f, executor);
   assert.match(w.scopeWarning, /^범위 경고: /);
-  for (const reason of [/갈래 B1를 하위 에이전트로 실행한 기록이 없습니다/, /갈래 B0의 모델\(other\)/,
-    /담당 밖 파일 src\/b1\/one\.ts/, /실제 변경 파일 README\.md이 어느 갈래/]) {
-    assert.match(w.scopeWarning, reason);
-    assert.match(w.subagents.issue, reason);
-    assert.match(w.pending.prompt, reason);
+  // The stored issue and the screen keep the original lines; the planner's review states each one as a fact.
+  const reasons = [
+    [/갈래 B1를 하위 에이전트로 실행한 기록이 없습니다/, /- 갈래 B1: 하위 에이전트로 실행한 기록이 보고되지 않았습니다\./],
+    [/갈래 B0의 모델\(other\)/, /- 갈래 B0: 보고된 모델이 시작 화면에서 고른 모델과 다릅니다\(보고 other, 선택 builder\)\./],
+    [/담당 밖 파일 src\/b1\/one\.ts/, /- 갈래 B0: 담당 밖 파일을 고쳤다고 보고됐습니다\(src\/b1\/one\.ts\)\./],
+    [/실제 변경 파일 README\.md이 어느 갈래/, /- 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않는 실제 변경이 있습니다\(README\.md\)\./],
+  ];
+  for (const [original, fact] of reasons) {
+    assert.match(w.scopeWarning, original);
+    assert.match(w.subagents.issue, original);
+    assert.doesNotMatch(w.pending.prompt, original);
+    assert.match(w.pending.prompt, fact);
   }
   assert.ok(w.pending.prompt.includes(WARNING), "the planner's review carries the comparison warning");
   assert.match(w.pending.prompt, /병렬모델구현 파일 대조: 불일치\(아래 대조 경고\)/);
@@ -211,7 +218,7 @@ test("X2 a branch catalog that cannot be read keeps the start screen's model wit
   await planned(f, "parallel", { branches: branchList(3) });
   const w = await f.live();
   assert.deepEqual(w.subagents.choices, { B0: fixed, B1: fixed, B2: fixed });
-  assert.match(w.scopeWarning, /^범위 경고: 갈래 B0, B1, B2의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 builder · 추론 high으로 진행합니다/);
+  assert.match(w.scopeWarning, /^범위 경고: 갈래 B0, B1, B2의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 값으로 진행합니다\(builder · 추론 high\)/);
 });
 
 test("X2 the fixed branch choice is confirmed against the catalog only on contract 12 leniently", async t => {
@@ -333,7 +340,10 @@ test("fix 6: the branch catalog warning reaches the planner's review even when t
   await answerMain(f, "execute", "result", { subagentRuns: [run("B0"), run("B1", ["src/b1/one.ts"])] });
   const w = await inReview(f, executor);
   assert.equal(w.subagents.evidence.comparison, "matched");
-  assert.match(w.pending.prompt, /갈래 B0, B1의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 builder · 추론 high으로 진행합니다/);
+  // Under its own heading, without the screen's "범위 경고:" head and apart from the comparison warning.
+  assert.match(w.pending.prompt, /시작 모델 카탈로그 경고\(호스트는 멈추지 않고 시작 화면의 선택대로 진행했습니다\):\n- 갈래 B0, B1의 모델·추론을 카탈로그에서 확인하지 못해 시작 화면에서 고른 값으로 진행합니다\(builder · 추론 high\)/);
+  assert.doesNotMatch(w.pending.prompt, /범위 경고: 갈래 B0, B1의 모델/);
+  assert.ok(!w.pending.prompt.includes(WARNING), "a matching report carries no comparison warning");
   assert.match(w.pending.prompt, /병렬모델구현 파일 대조: 승인된 계획의 시작 기준과 일치/);
   assert.match(w.scopeWarning, /^범위 경고: 갈래 B0, B1의 모델·추론/);
 });
@@ -352,7 +362,7 @@ test("fix 7: a catalog that cannot confirm the start model at the first delivery
   assert.equal(w.execute.config.thinkingOptionId, "high");
   assert.equal(w.selection.model, "builder", "the stored start choice is left as it was");
   assert.equal(w.selection.thinking, "high");
-  assert.match(w.scopeWarning, /시작 화면에서 고른 codex\/builder · 추론 high을 카탈로그에서 확인하지 못해 그대로 진행합니다/);
+  assert.match(w.scopeWarning, /시작 화면에서 고른 구현 모델·추론을 카탈로그에서 확인하지 못해 그대로 진행합니다\(codex\/builder · 추론 high\)/);
 });
 
 test("fix 5: a report of more than sixty runs is compared up to sixty and warns about the rest instead of being unreadable", async t => {
@@ -362,13 +372,26 @@ test("fix 5: a report of more than sixty runs is compared up to sixty and warns 
   const w = await inReview(f, executor);
   assert.match(w.scopeWarning, /subagentRuns 61개 중 상한 60개까지만 대조했습니다/);
   assert.ok(w.pending.prompt.includes(WARNING));
+  assert.match(w.pending.prompt, /- 구현 담당이 보고한 subagentRuns 중 앞부분만 대조했습니다\(보고 61개, 대조 60개\)\./);
+});
+
+test("a 교차개발 plan of sixty-one branches is a plan error named after its build, not the one-conversation method", async t => {
+  const { f } = await crossTask(t);
+  await begin(f, "parallel");
+  await answerMain(f, "plan", "plan", { branches: branchList(61) });
+  const w = await f.live();
+  assert.equal(w.pending?.role, "plan", w.detail);
+  assert.match(w.pending.prompt, /병렬모델구현 갈래 계획 오류: /);
+  assert.doesNotMatch(w.pending.prompt, /병렬개발 갈래 계획 오류/);
+  assert.ok(!w.execute, "no implementer for an unusable plan");
 });
 
 test("X2 the executor instruction carries the advisory sub-agent assignment", async t => {
   const { f } = await crossTask(t);
   const executor = await planned(f, "parallel", { branches: branchList(2) });
   const prompt = received(f, executor)[0].prompt;
-  assert.match(prompt, /\[병렬개발 · 하위 에이전트 배정\]/);
+  assert.match(prompt, /\[병렬모델구현 · 하위 에이전트 배정\]/);
+  assert.ok(!prompt.includes("[병렬개발 · 하위 에이전트 배정]"), prompt);
   assert.ok(prompt.includes("모든 갈래는 구현 담당 자신과 같은 모델·추론을 쓴다."), prompt);
   assert.ok(prompt.includes("경고로만 싣고 되돌려 보내지 않는다"), prompt);
   assert.ok(!prompt.includes("맞지 않으면 되돌려 보낸다"), prompt);

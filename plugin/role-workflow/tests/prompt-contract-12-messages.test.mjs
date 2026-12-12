@@ -39,7 +39,8 @@ test("REQ-DS2-D1-T3 each contract 12 message names the method the user chose and
       assert.ok(!text.includes("작업 ID:"), key);
     } else if (name.startsWith("parallel")) {
       if (order.endsWith("-reviewer")) assert.equal(line, PARALLEL_REVIEWER + "읽기 전용 계획 검증 담당", key);
-      else if (text.includes("[병렬개발 · 시작 지시]") || text.includes(SELF_RESULT_NUDGE)) {
+      // After the start, the nudge and the push target correction go to the conversation as the one that builds.
+      else if (text.includes("[병렬개발 · 시작 지시]") || text.includes(SELF_RESULT_NUDGE) || text.includes("\n이번 지시:\n푸시 대상을 받지 못했습니다: ")) {
         assert.equal(line, PARALLEL + "구현·통합·점검 담당", key);
         assert.match(text, /^상태 블록 next는 이 대화 자신의 다음 행동입니다\.$/mu, key);
       } else assert.equal(line, PARALLEL + "계획 담당", key);
@@ -52,6 +53,12 @@ test("REQ-DS2-D1-T3 each contract 12 message names the method the user chose and
       assert.equal(line, `진행 방식: ${method} · 이 대화의 역할: ${role}`, key);
     }
   }
+  // The push target correction speaks the push request's words and asks for no verdict.
+  const correction = Object.entries(actual).find(([key]) => key.startsWith("message/12/parallel-targets/") && key.endsWith("-plan") &&
+    actual[key].includes("\n이번 지시:\n푸시 대상을 받지 못했습니다: "));
+  assert.ok(correction, "parallel-targets: the correction was captured");
+  assert.match(correction[1], /status input 상태 블록에 pushTargets\(/);
+  assert.doesNotMatch(correction[1], /verdict/);
   for (const name of ["parallel", "parallel-review"])
     assert.ok(Object.entries(actual).some(([key, text]) => key.includes(`/${name}/`) && text.includes("[병렬개발 · 시작 지시]")), `${name}: start instruction`);
   assert.ok(Object.entries(actual).some(([key, text]) => key.includes("/cross-parallel/") && key.endsWith("-execute") && text.includes("하위 에이전트 배정")), "cross-parallel assignment");
