@@ -13,6 +13,41 @@ acceptance=importlib.util.module_from_spec(spec);spec.loader.exec_module(accepta
 
 
 class AcceptanceTests(unittest.TestCase):
+    def test_symlinked_operating_directory_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            home = root/'home'
+            home.mkdir()
+            target = root/'data'
+            target.mkdir()
+            linked = home/'.paseo'
+            linked.symlink_to(target)
+            alias = root/'alias'
+            alias.symlink_to(linked)
+            home_alias = root/'home-alias'
+            home_alias.symlink_to(home)
+            with mock.patch.object(acceptance, 'REAL_HOME', home):
+                for path in (home, home_alias, linked, linked/'test', target, target/'test', alias, alias/'test'):
+                    with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, '운영 홈'):
+                        acceptance.require_scope(path, 6799)
+                sibling = root/'data-test'
+                self.assertEqual(acceptance.require_scope(sibling, 6799), sibling)
+
+    def test_symlinked_operating_output_directories_are_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            home = root/'home'
+            with mock.patch.object(acceptance, 'REAL_HOME', home):
+                for name in ('Library/LaunchAgents', 'Library/Application Support/Paseo'):
+                    linked = home/name
+                    linked.parent.mkdir(parents=True, exist_ok=True)
+                    target = root/linked.name
+                    target.mkdir()
+                    linked.symlink_to(target)
+                    for path in (linked, target, linked/'output', target/'output'):
+                        with self.subTest(path=path), self.assertRaisesRegex(RuntimeError, '운영 경로'):
+                            acceptance.Acceptance(path, root/'missing.app', 6799)
+
     def test_operating_home_and_port_and_symlink_alias_are_rejected(self):
         for path,port in [(acceptance.REAL_HOME,6799),(acceptance.REAL_HOME/'.paseo',6799),(acceptance.REAL_HOME/'.paseo/test',6799),(Path('/tmp/fixture'),6767)]:
             with self.assertRaises(RuntimeError):acceptance.require_scope(path,port)

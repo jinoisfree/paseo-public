@@ -30,7 +30,8 @@ REAL_HOME = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
 
 def require_scope(home, port):
     home = Path(home).resolve()
-    if home == REAL_HOME or home == REAL_HOME/'.paseo' or REAL_HOME/'.paseo' in home.parents:
+    operating_directory = (REAL_HOME/'.paseo').resolve()
+    if home == REAL_HOME or home.is_relative_to(operating_directory):
         raise RuntimeError('운영 홈은 수락 시험 대상으로 쓸 수 없습니다.')
     if port == 6767 or not 1024 <= port <= 65535:
         raise RuntimeError('시험 포트는 6767 이외의 비특권 포트여야 합니다.')
@@ -120,7 +121,7 @@ class Acceptance:
         self.out = output.resolve()
         for candidate in range(port,port+5): require_scope(self.out,candidate)
         protected = [REAL_HOME/'Library/LaunchAgents', REAL_HOME/'Library/Application Support/Paseo']
-        if any(self.out == p or p in self.out.parents for p in protected): raise RuntimeError('운영 경로에 시험 출력을 쓰지 않습니다.')
+        if any(self.out.is_relative_to(p.resolve()) for p in protected): raise RuntimeError('운영 경로에 시험 출력을 쓰지 않습니다.')
         self.app = app.resolve(); self.cli = self.app/'Contents/Resources/bin/paseo'
         if not self.cli.is_file(): raise RuntimeError('앱 내장 CLI가 없습니다.')
         self.node = node_executable({})
