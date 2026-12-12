@@ -4347,8 +4347,10 @@ export class WorkflowEngine {
     const check = w.recoveryCheck;
     if (check && check.nextCheckAt > this.now()) return;
     const detail = `${RESULT_WAIT} (${reason})`;
-    if ((check?.attempts ?? 0) < RESULT_WAIT_DEFERRALS) {
-      this.deferObservation(w, detail);
+    if (check && !check.reason.startsWith(RESULT_WAIT)) w.recoveryCheck = null;
+    if ((w.recoveryCheck?.attempts ?? 0) < RESULT_WAIT_DEFERRALS) {
+      this.deferObservation(w, detail, reason === "continue"
+        ? "구현 담당이 작업을 이어가고 있습니다. 미결 조정 항목의 반영과 구현 결과를 기다립니다. " : "");
       return;
     }
     w.recoveryCheck = { ...check!, attempts: RESULT_WAIT_DEFERRALS + 1, lastCheckedAt: this.now(), reason: detail };
@@ -4358,10 +4360,10 @@ export class WorkflowEngine {
     w.asker = null;
     this.touch(w, `${detail}. 구현 담당 대화의 마지막 응답을 확인한 뒤 재개하세요.`);
   }
-  private deferObservation(w: Workflow, reason: string) {
+  private deferObservation(w: Workflow, reason: string, detailPrefix = "") {
     const attempts = (w.recoveryCheck?.attempts ?? 0) + 1;
     w.recoveryCheck = { attempts, reason, lastCheckedAt: this.now(), nextCheckAt: this.now() + transientDelay(attempts - 1) };
-    this.touch(w, `${reason} · 다음 이력 확인 ${new Date(w.recoveryCheck.nextCheckAt).toISOString()}`);
+    this.touch(w, `${detailPrefix}${reason} · 다음 이력 확인 ${new Date(w.recoveryCheck.nextCheckAt).toISOString()}`);
   }
   private async stepWorkflow(w: Workflow) {
     if (w.recoveryCheck && this.now() < w.recoveryCheck.nextCheckAt) return;
@@ -4562,6 +4564,19 @@ export class WorkflowEngine {
       outcome === "completed" ? "original-received" : `turn-${outcome}`, {
         closed: true, duplicate: duplicate || undefined, ...(outcome === "completed" ? { receivedAt: this.now() } : {}),
       });
+    let decision: Decision | undefined;
+    if (outcome === "completed") {
+      try { decision = parseDecision(history.text); } catch { /* Unstructured replies retain normal result handling. */ }
+    }
+    if (delivery.phase === "awaiting" && decision?.status === "continue" && !decision.coordination &&
+        !w.processed.includes(history.key) && hasPendingCoordination(delivery.coordination)) {
+      pending.stage = "sent";
+      // The coordination request has an answer; retain its ID to read later automatic turns.
+      delivery.coordinationBoundary = false;
+      if (continuation) continuation.stage = "sent";
+      this.deferResultWait(w, "continue");
+      return;
+    }
     // A stop made by the result wait's limit ends with the result it waited for; a pause or another wait stays.
     if (w.status === "needs_input" && !w.asker && resultWaitStopped(w.recoveryCheck)) {
       w.status = "active";
@@ -4571,7 +4586,13 @@ export class WorkflowEngine {
     pending.stage = "sent";
     if (continuation) delivery.continuation = null;
     if (w.processed.includes(history.key)) return;
-    if (outcome === "completed" && await this.coordinationTurn(w, delivery, history)) return;
+    if (decision && await this.coordinationTurn(w, delivery, history, decision)) return;
+    if (decision?.status === "result") {
+      for (const item of delivery.coordination.items) {
+        if (item.stage === "received" && item.deliveryId)
+          this.acknowledgeCoordination(w, delivery, delivery.agentId, { itemId: item.itemId, deliveryId: item.deliveryId, applied: true });
+      }
+    }
     // The original report was already captured. A coordination-only turn cannot replace its evidence.
     if (delivery.phase === "captured") { await this.save(); return; }
     delivery.resultMessageId = query.deliveryId;
@@ -4760,10 +4781,8 @@ export class WorkflowEngine {
       return false;
     }
   }
-  private async coordinationTurn(w: Workflow, delivery: ResultDelivery, history: History) {
+  private async coordinationTurn(w: Workflow, delivery: ResultDelivery, history: History, decision: Decision) {
     if (!this.canCoordinate(w)) return false;
-    let decision: Decision;
-    try { decision = parseDecision(history.text); } catch { return false; }
     const event = decision.coordination;
     let asksForInput = false;
     if (!event) {
@@ -4866,11 +4885,16 @@ export class WorkflowEngine {
       await this.save();
       return;
     }
-    if (!ready || continuation) return;
+    // A continuation is sent at a coordination boundary. A settled plain continue leaves that boundary,
+    // keeping the same query ID until a new message is sent. An unanswered continuation still owns the floor.
+    const afterContinue = delivery.phase === "awaiting" && (continuation
+      ? !delivery.coordinationBoundary && continuation.stage === "sent"
+      : w.recoveryCheck?.reason === `${RESULT_WAIT} (continue)`);
+    if (!ready || (continuation && !afterContinue)) return;
     const id = ready.deliveryId!;
-    const wake = idle && (delivery.coordinationBoundary || delivery.phase === "captured");
+    const wake = idle && (afterContinue || delivery.coordinationBoundary || delivery.phase === "captured");
     const attempt = delivery.coordinationAttempts[id];
-    if (origin === "observe" && (!wake || attempt !== "ready" && attempt !== "unsupported")) return;
+    if (origin === "observe" && ((!wake && !afterContinue) || attempt !== "ready" && attempt !== "unsupported")) return;
     if (idle && !wake || !idle && (!this.port.steer || attempt === "unsupported")) return;
     const answer = ready.answer?.value;
     const option = answer && "optionId" in answer && ready.payload.kind === "question"
@@ -4880,7 +4904,11 @@ export class WorkflowEngine {
       (answerText ? `\n사용자 답변: ${answerText}` : "") +
       `\ncoordination_ack로 수신을 기록하고, 실제 반영 후 applied=true를 기록하세요. 도구가 없으면 상태 블록의 coordination({kind:"ack",ack:{itemId,deliveryId,applied}})를 사용하세요.\n전달 ID: ${id}`;
     delivery.coordinationAttempts[id] = "sending";
-    if (wake) delivery.continuation = { id, prompt, hash: createHash("sha256").update(prompt).digest("hex"), stage: "sending" };
+    if (wake) {
+      delivery.coordinationBoundary = true;
+      delivery.continuation = { id, prompt, hash: createHash("sha256").update(prompt).digest("hex"), stage: "sending" };
+      if (afterContinue && w.recoveryCheck?.reason.startsWith(RESULT_WAIT)) w.recoveryCheck = null;
+    }
     await this.save();
     let submitted = false;
     try {

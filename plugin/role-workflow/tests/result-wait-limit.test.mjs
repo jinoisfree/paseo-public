@@ -423,3 +423,18 @@ test("T02-6 stored events of the receipt turn (continue) and the result turn (re
   assert.equal(x.reviews(), 1, "the result reached the planner");
   assert.equal(x.executorSent(), 1, "the executor instruction was not sent again");
 });
+
+test("SF12 T03-1 a different observation wait keeps its deadline then starts the result count at one", async t => {
+  const x = await start(t);
+  const { f } = x;
+  const prior = { reason: "대화 조회 실패", attempts: 5, lastCheckedAt: x.now(), nextCheckAt: x.now() + 30_000 };
+  (await f.live()).recoveryCheck = { ...prior };
+  x.set(() => waiting("read-failed"));
+  await f.engine.deliveryEnded(x.executor, { turnId: "early", outcome: "completed" });
+  assert.deepEqual((await f.live()).recoveryCheck, prior);
+  await x.due();
+  await f.engine.tick();
+  const w = await f.live();
+  assert.deepEqual([w.status, w.recoveryCheck.attempts, w.recoveryCheck.nextCheckAt], ["active", 1, x.now() + 60_000]);
+  assert.equal(w.recoveryCheck.reason, "구현 결과 확인 대기 (read-failed)");
+});
