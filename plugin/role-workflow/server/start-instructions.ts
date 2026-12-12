@@ -10,7 +10,7 @@ import { BRANCH_GUIDE, WRITE_EDIT_RULE } from "./protocol";
 export function SOLO_START(scope: string): string {
   return `단독개발을 시작합니다. 진행 방식: 단독개발.
 이 대화가 아래 범위를 처음 설정한 모델·추론으로 직접 조사·구현·자체 점검하고 커밋하세요. 계획 검증과 상태 블록 인계는 없으며 paseo-role-workflow-v1, paseo-automation-v1 블록은 적용하지 않습니다.
-커밋을 마치면 저장소·원격·브랜치·전체 커밋을 '푸시대상: [{"repository":"…","remote":"…","branch":"…","commit":"…"}]' 한 줄로 보고하고 사용자의 화면 승인을 기다리세요. git push는 직접 실행하지 않습니다.
+커밋을 마치면 저장소·원격·브랜치·전체 커밋을 '푸시대상: [{"repository":"…","remote":"…","branch":"…","commit":"…"}]' 한 줄로 보고하고, 같은 답에 '푸시 승인을 기다립니다.'라고 적은 뒤 사용자의 화면 승인을 기다리세요. git push는 직접 실행하지 않습니다.
 
 사용자가 승인한 범위
 ${scope}`;

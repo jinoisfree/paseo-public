@@ -277,7 +277,7 @@ export function ManagedPushPanel({ workflow: w, refresh, styles: s }: Props) {
       )}
       {!!w.scopeWarning && (
         <Text accessibilityRole="alert" selectable style={s.error} testID="push-scope-warning">
-          {w.scopeWarning.startsWith("범위 확인 불가") ? w.scopeWarning : `범위 경고: ${w.scopeWarning}`}
+          {w.scopeWarning}
         </Text>
       )}
       {!!notice && (

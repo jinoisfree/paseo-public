@@ -100,7 +100,11 @@ export async function waiting(t) {
 
 export async function mask(f, text) {
   const w = await f.live();
+  // The fixture's initial commit differs per run; the review evidence names it by its short hash.
+  const head = git(f, "rev-parse", "HEAD");
   return text
+    .replaceAll(head, "<COMMIT>")
+    .replaceAll(head.slice(0, 8), "<COMMIT>")
     .replaceAll(w.id, "<WORKFLOW>")
     .replaceAll(f.dir, "<CWD>")
     .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gu, "<ID>");
@@ -119,21 +123,34 @@ const IMPLEMENTER = { provider: "codex", model: "builder", thinking: "high" };
 const REVIEWER = { provider: "codex", model: "builder", thinking: "high" };
 const branches = (ids) => ids.map((id) => ({ id, files: [id + ".txt"], title: id, dependsOn: [], difficulty: "보통" }));
 
+// The order of the real flows (tests/contract12-flows.test.mjs): submission → plan instruction → plan → (review relay)
+// → start (병렬개발: the same conversation; 교차개발: the implementer) → the first report the host answers with a message
+// (병렬개발: a result without targets gets SELF_RESULT_NUDGE; 교차개발: the implementer's result brings the final review).
+const mismatch = { subagentRuns: [{ branch: "A", provider: "codex", model: "other", effort: "high", files: ["A.txt"] }] };
 export const MESSAGE_CASES = {
   solo: { choice: { method: "solo", build: null, model: null, review: null }, plan: false },
-  parallel: { choice: { method: "parallel", build: null, model: SUB_AGENT, review: null }, plan: { branches: branches(["A", "B"]) } },
+  parallel: {
+    choice: { method: "parallel", build: null, model: SUB_AGENT, review: null }, plan: { branches: branches(["A", "B"]) },
+    report: ["plan", "result", { summary: "하위 에이전트 완료" }],
+  },
   "parallel-review": {
     choice: { method: "parallel", build: null, model: SUB_AGENT, review: REVIEWER },
     plan: { branches: branches(["A", "B"]) }, review: true,
   },
-  "cross-single": { choice: { method: "cross", build: "single", model: IMPLEMENTER, review: null }, plan: {} },
-  "cross-parallel": { choice: { method: "cross", build: "parallel", model: IMPLEMENTER, review: null }, plan: { branches: branches(["A", "B"]) } },
+  "cross-single": {
+    choice: { method: "cross", build: "single", model: IMPLEMENTER, review: null }, plan: {},
+    report: ["execute", "result", { summary: "구현 완료" }],
+  },
+  "cross-parallel": {
+    choice: { method: "cross", build: "parallel", model: IMPLEMENTER, review: null }, plan: { branches: branches(["A", "B"]) },
+    report: ["execute", "result", mismatch],
+  },
 };
 
 /** Every message sent per start choice, keyed by order and the recipient's role. Needs the integrated engine. */
 export async function startMessages12(t) {
   const out = {};
-  for (const [name, { choice, plan, review }] of Object.entries(MESSAGE_CASES)) {
+  for (const [name, { choice, plan, review, report }] of Object.entries(MESSAGE_CASES)) {
     const f = await waiting(t);
     const reply = await f.engine.beginDevelopment(f.id, {
       version: 12, placement: "wait", scope: SCOPE, requestId: "start-1", ...choice,
@@ -144,6 +161,7 @@ export async function startMessages12(t) {
       await answerMain(f, "reviewer", "result", { planReview: verdict((await f.live()).heldApproval.decisionHash) });
       await answerMain(f, "plan", "note");
     }
+    if (report) await answerMain(f, ...report);
     const w = await f.live();
     const roles = new Map([[w.plan?.id, "plan"], [w.execute?.id, "execute"], [w.reviewer?.id, "reviewer"]]);
     for (const [index, row] of f.sent.entries())

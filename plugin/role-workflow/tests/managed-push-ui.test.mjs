@@ -294,7 +294,8 @@ createRoot(document.getElementById('root')).render(<Dashboard theme={{colors}} h
           mode: "federated",
           startChoice: { version: 12, method: "parallel", build: null, model: { provider: "codex", model: "chosen", thinking: "high" },
             review: null, placement: "wait", scope: "범위", requestId: "task" },
-          scopeWarning: "src/outside.ts: 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다.",
+          // The server stores the finished sentence with its prefix; the panel shows it once as stored.
+          scopeWarning: "범위 경고: src/outside.ts: 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다.",
         });
       });
       await scope.waitFor();

@@ -159,7 +159,7 @@ test("X2 교차개발 · 병렬모델구현 runs every branch with the executor'
     assert.match(w.pending.prompt, reason);
   }
   assert.ok(w.pending.prompt.includes(WARNING), "the planner's review carries the comparison warning");
-  assert.match(w.pending.prompt, /병렬개발 파일 대조: 불일치\(아래 대조 경고\)/);
+  assert.match(w.pending.prompt, /병렬모델구현 파일 대조: 불일치\(아래 대조 경고\)/);
   const view = (await f.engine.list()).workflows.find(row => row.id === f.id);
   assert.equal(view.scopeWarning, w.scopeWarning);
   assert.deepEqual(calls, { observe: 0, delegation: 0, settled: 0 }, "no provider evidence on contract 12");
@@ -194,7 +194,7 @@ test("X2 a report whose files have no final change is a warning, and a matching 
   assert.equal(w.subagents.issue, "");
   assert.equal(w.subagents.evidence.comparison, "matched");
   assert.ok(!w.pending.prompt.includes(WARNING));
-  assert.match(w.pending.prompt, /병렬개발 파일 대조: 승인된 계획의 시작 기준과 일치/);
+  assert.match(w.pending.prompt, /병렬모델구현 파일 대조: 승인된 계획의 시작 기준과 일치/);
   assert.equal(calls.observe, 0);
 });
 
@@ -300,10 +300,13 @@ test("X3 the planner's push targets after the cross review are stored and open a
   assert.equal(calls.observe, 0);
 });
 
-test("X2 the executor instruction carries the advisory sub-agent assignment", {
-  todo: "deliver (branch P) attaches subagentAssignment(..., \"advisory\") on contract 12 교차개발 at integration",
-}, async t => {
+test("X2 the executor instruction carries the advisory sub-agent assignment", async t => {
   const { f } = await crossTask(t);
   const executor = await planned(f, "parallel", { branches: branchList(2) });
-  assert.match(received(f, executor)[0].prompt, /\[병렬개발 · 하위 에이전트 배정\]/);
+  const prompt = received(f, executor)[0].prompt;
+  assert.match(prompt, /\[병렬개발 · 하위 에이전트 배정\]/);
+  assert.ok(prompt.includes("모든 갈래는 구현 담당 자신과 같은 모델·추론을 쓴다."), prompt);
+  assert.ok(prompt.includes("경고로만 싣고 되돌려 보내지 않는다"), prompt);
+  assert.ok(!prompt.includes("맞지 않으면 되돌려 보낸다"), prompt);
+  assert.ok(!prompt.includes("paseo-assignment"), prompt);
 });

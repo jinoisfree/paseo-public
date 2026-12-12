@@ -60,7 +60,9 @@ test("REQ-DS2-D1-T1 contract 12 system prompts and the undecided header equal th
     assert.equal(text, BASE[key], key);
   }
   assert.equal(actual.length, 9);
-  assert.deepEqual([...new Set(actual.map(([key]) => key))].sort(), Object.keys(BASE).sort(), "no captured text is missing or new");
+  // The host messages (message/12/...) are compared by tests/prompt-contract-12-messages.test.mjs.
+  assert.deepEqual([...new Set(actual.map(([key]) => key))].sort(), Object.keys(BASE).filter(key => !key.startsWith("message/12/")).sort(),
+    "no captured text is missing or new");
 });
 
 test("REQ-DS2-D2-T1 the first conversation's prompt has one section per method and no contract 10·11 wording", () => {
@@ -192,7 +194,7 @@ test("REQ-DS2-D2-T6 the contract 12 header names the method and tells 병렬개�
   w.phase = "execute";
   assert.equal(await progress(w.plan), "진행 방식: 병렬개발(이 대화가 계획·하위 에이전트 구현·통합·점검) · 이 대화의 역할: 구현·통합·점검 담당");
   w.reviewer = other;
-  assert.equal(await progress(other), "진행 방식: 병렬개발(이 대화가 계획·하위 에이전트 구현·통합·점검) · 이 대화의 역할: 읽기 전용 계획 검증 담당");
+  assert.equal(await progress(other), "진행 방식: 병렬개발(계획 대화가 계획·하위 에이전트 구현·통합·점검) · 이 대화의 역할: 읽기 전용 계획 검증 담당");
   assert.equal(await ownNext(other), false);
   w.reviewer = null;
   w.startChoice = choice("cross", "single");

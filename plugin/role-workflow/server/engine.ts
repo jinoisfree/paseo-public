@@ -969,7 +969,7 @@ export class WorkflowEngine {
     port: () => this.port, settings: () => this.settings(),
     queue: (w, role, prompt, phase) => this.queue(w, role, prompt, phase),
     touch: (w, detail) => this.touch(w, detail),
-    describeExecutionStart,
+    describeExecutionStart: w => ({ ...describeExecutionStart(w), selfBuilds: selfBuilds(w) }),
     startReserved: w => this.startReservedImplementation(w),
     prepareMember: (w, role) => this.prepareMember(w, role),
     save: () => this.save(), seen: (w, key) => this.seen(w, key),
@@ -5952,7 +5952,8 @@ export class WorkflowEngine {
     if (w.contract === 12) {
       const method = startMethod(w);
       mode = method === "solo" ? "단독개발"
-        : method === "parallel" ? "병렬개발(이 대화가 계획·하위 에이전트 구현·통합·점검)"
+        // The reviewer reads the same method, but the work belongs to the planning conversation, not to it.
+        : method === "parallel" ? `병렬개발(${planner ? "이 대화" : "계획 대화"}가 계획·하위 에이전트 구현·통합·점검)`
         : method === "cross" ? `교차개발 · ${w.startChoice?.build === "parallel" ? "병렬모델구현(구현 담당이 같은 모델의 하위 에이전트 사용)" : "단일모델구현"}`
         : "방식 미정(시작 화면 대기)";
       role = member === w.reviewer ? "읽기 전용 계획 검증 담당"
@@ -7485,7 +7486,9 @@ export class WorkflowEngine {
         : comparison === "unavailable" || subagents.base === SUBAGENT_EVIDENCE_REQUIRED && !subagents.evidence ? "확인 불가"
           : legacy && !subagents.issue ? "구형 기준(시작 HEAD)으로 검토됨" : "대조 결과 대기";
       const branches = subagents.plan.branches.map(branch => branch.id).join(", ");
-      parallel = `\n\n병렬개발 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
+      // In contract 12 '병렬개발' names the one-conversation method; the cross review names its own build.
+      const label = startMethod(w) === "cross" ? "병렬모델구현" : "병렬개발";
+      parallel = `\n\n${label} 파일 대조: ${files}.\n갈래 실행 시간: 측정 불가 (${branches}). 제공자 이벤트로 갈래와 실제 시작·종료 시각을 연결할 수 없습니다.`;
       if (crossIssue)
         parallel += "\n병렬모델구현 대조 경고(호스트는 되돌리지 않았습니다. 구현 담당의 subagentRuns와 실제 Git 변경을 직접 확인해 판정하세요):\n" +
           crossIssue.split("\n").map(line => "- " + line).join("\n");

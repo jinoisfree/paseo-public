@@ -39,10 +39,6 @@ function Heading({ n, title }: { n: number; title: string }) {
   return <Text><Text style={{ fontSize: 20, fontWeight: "700" }}>{`${n}. `}</Text><Text style={{ fontWeight: "700" }}>{title}</Text></Text>;
 }
 
-// TEMP(stage2 S): branch S adds `unverified` to the select-plan-review input. Until the merge the input type is widened
-// here only; delete this type and pass the object literal straight to the RPC once shared/contracts.ts has the field.
-type PlanReviewInput = z.input<typeof selectPlanReview.input> & { unverified?: true };
-
 /** The saved contract 12 choice; at the plan review limit it offers one more review or going on without it (U7). */
 function Started12({ choice, workflow, theme, onChanged }: { choice: SavedChoice; workflow: Workflow; theme: Theme; onChanged: () => void }) {
   const choose = useRpc(selectPlanReview);
@@ -58,8 +54,7 @@ function Started12({ choice, workflow, theme, onChanged }: { choice: SavedChoice
     sending.current = true;
     setBusy(true);
     try {
-      const input: PlanReviewInput = { id: workflow.id, holdId: hold.id, enabled: true, ...(unverified ? { unverified: true } : { extra: true }) };
-      const result = await choose(input);
+      const result = await choose({ id: workflow.id, holdId: hold.id, enabled: true, ...(unverified ? { unverified: true } : { extra: true }) });
       setMessage(result.detail);
       onChanged();
     } catch (error) { setMessage(error instanceof Error ? error.message : String(error)); }

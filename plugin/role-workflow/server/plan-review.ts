@@ -21,15 +21,18 @@ export interface PlanReviewHost extends Omit<FollowUpHost, "validateReviewer" | 
   settings(): Promise<Settings>;
   queue(w: Workflow, role: Role, prompt: string, phase: Workflow["phase"]): void;
   touch(w: Workflow, detail: string): void;
-  describeExecutionStart(w: Workflow): { reserved: boolean; executor: string };
+  /** `selfBuilds`: contract 12 병렬개발, where the planner itself implements and no implementer conversation exists. */
+  describeExecutionStart(w: Workflow): { reserved: boolean; executor: string; selfBuilds?: boolean };
   startReserved(w: Workflow): Promise<boolean>;
   prepareMember(w: Workflow, role: "reviewer"): Promise<void>;
 }
 
-function recordingStartGuide(approved: boolean, atLimit: boolean, { reserved, executor }: ReturnType<PlanReviewHost["describeExecutionStart"]>): string {
+function recordingStartGuide(approved: boolean, atLimit: boolean, { reserved, executor, selfBuilds }: ReturnType<PlanReviewHost["describeExecutionStart"]>): string {
   if (!approved && atLimit) return "다음 자동 검토 없음. 보완·기록 뒤 사용자 결정으로 올라갑니다.";
   const recording = approved ? "계획을 유지해 기록 후 note를 반환하면" : "보완한 계획이 검증을 통과하면";
-  const guide = reserved
+  const guide = reserved && selfBuilds
+    ? `하위 에이전트 모델은 시작 화면에서 정해졌습니다 (${executor}). ${recording} 이 대화에 병렬개발 시작 지시가 자동으로 도착합니다. 사용자에게 모델 선택이나 시작 승인을 요청하지 마세요.`
+    : reserved
     ? `구현 담당은 이미 예약돼 있습니다 (${executor}). ${recording} 예약한 구현 담당으로 자동 시작합니다. 사용자에게 구현 담당 선택이나 시작 승인을 요청하지 마세요.`
     : `${recording} 사용자가 화면에서 승인해야 구현을 시작합니다.`;
   return atLimit ? `${guide} 계획이 달라져 새 plan을 내면 자동 검토 없이 사용자 결정으로 올라갑니다.` : guide;
