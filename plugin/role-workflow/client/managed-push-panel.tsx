@@ -172,6 +172,19 @@ export function unverifiedTargets(w: Workflow) {
   });
 }
 
+/** How many review gaps the push warning names; the rest are counted. */
+const REVIEW_GAPS_SHOWN = 3;
+/**
+ * design-stage3 B-8·E-5: what went on without a review (the view keeps them in the order they happened), newest first.
+ * Each text already says whether it was the first plan or a follow-up plan and why.
+ */
+export function reviewGapsWarning(gaps: readonly string[] | undefined) {
+  if (!gaps?.length) return "";
+  const newest = gaps.slice(-REVIEW_GAPS_SHOWN).reverse();
+  const more = gaps.length - newest.length;
+  return `검증 기록 없음: ${newest.join(" / ")}${more ? ` 외 ${more}건` : ""}. 변경본을 직접 확인한 뒤 승인하세요.`;
+}
+
 function requestState(push: Workflow["managedPush"], uncertain: string) {
   return {
     waiting: !!push && ["running", "checking", "unknown"].includes(push.state),
@@ -191,6 +204,7 @@ export function ManagedPushPanel({ workflow: w, refresh, styles: s }: Props) {
   const push = w.managedPush;
   const history = w.pushHistory?.filter((record) => record.id !== push?.id) ?? [];
   const { waiting, unresolved } = requestState(push, uncertain);
+  const reviewGaps = reviewGapsWarning(w.reviewGaps);
 
   const run = useCallback(
     async (action: "prepare" | "execute" | "recheck") => {
@@ -278,6 +292,11 @@ export function ManagedPushPanel({ workflow: w, refresh, styles: s }: Props) {
       {!!w.scopeWarning && (
         <Text accessibilityRole="alert" selectable style={s.error} testID="push-scope-warning">
           {w.scopeWarning}
+        </Text>
+      )}
+      {!!reviewGaps && (
+        <Text accessibilityRole="alert" selectable style={s.error} testID="push-review-gaps">
+          {reviewGaps}
         </Text>
       )}
       {!!notice && (

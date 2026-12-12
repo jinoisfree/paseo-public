@@ -8,7 +8,7 @@ import { chromium } from "playwright";
 
 test(
   "AC-107/B-1/R-2: archive UI explains preserved worktrees; managed push previews approval and offers read-only recovery",
-  { timeout: 60000 },
+  { timeout: 120000 },
   async (t) => {
     const root = path.resolve(import.meta.dirname, "..");
     const bundle = await build({
@@ -316,6 +316,59 @@ createRoot(document.getElementById('root')).render(<Dashboard theme={{colors}} h
       await scope.waitFor({ state: "detached" });
       await selfCheck.waitFor({ state: "detached" });
       assert.ok((await page.getByTestId("workflow-task").textContent()).includes("교차개발 · 단일모델구현 · "));
+    });
+    await t.test("U4: review gaps warn above the approval without changing it", async () => {
+      const gaps = page.getByTestId("push-review-gaps");
+      const tail = ". 변경본을 직접 확인한 뒤 승인하세요.";
+      const plan = "첫 계획 검증 없음: 검증 담당을 쓸 수 없어 검증 없이 계속합니다: 모델 없음";
+      const followUp = "후속 계획 세대 2 검증 없이 전달: 사용자가 검증 없이 전달을 골랐습니다.";
+      // Without the view field the panel is as before (the earlier steps ran with no field at all).
+      assert.equal(await gaps.count(), 0);
+      await page.evaluate((text) => { window.__state.workflows[0].reviewGaps = [text]; }, plan);
+      await gaps.waitFor();
+      assert.equal(await gaps.textContent(), `검증 기록 없음: ${plan}${tail}`);
+      assert.equal(await gaps.getAttribute("role"), "alert");
+      await page.evaluate((text) => { window.__state.workflows[0].reviewGaps = [text]; }, followUp);
+      await page.getByText(`검증 기록 없음: ${followUp}${tail}`, { exact: true }).waitFor();
+      // Five records: the newest three first, the rest counted.
+      const five = [plan, followUp, "후속 계획 세대 3 검증 없이 전달: 한도", "후속 계획 세대 4 검증 없이 전달: 차단", "후속 계획 세대 5 검증 없이 전달: 멈춤"];
+      await page.evaluate((list) => {
+        Object.assign(window.__state.workflows[0], {
+          reviewGaps: list,
+          startChoice: { ...window.__state.workflows[0].startChoice, method: "parallel", build: null },
+          scopeWarning: "범위 경고: src/outside.ts: 어느 갈래 담당 파일이나 sharedFiles에도 속하지 않습니다.",
+        });
+      }, five);
+      const expected = `검증 기록 없음: ${five[4]} / ${five[3]} / ${five[2]} 외 2건${tail}`;
+      await page.getByText(expected, { exact: true }).waitFor();
+      // Shown together with the other warnings.
+      await page.getByTestId("push-scope-warning").waitFor();
+      assert.equal(await page.getByTestId("push-self-check-task").textContent(), "자체 점검 · 독립 검증 없음");
+      // Prepare a target: the warning sits before the approval button, which stays enabled.
+      await page.evaluate(() => { window.__failure = false; window.__calls = []; });
+      await page.getByTestId("managed-push-prepare-task").click();
+      const approve = page.getByTestId("managed-push-execute-task");
+      await approve.waitFor();
+      assert.equal(await gaps.textContent(), expected);
+      assert.ok(await page.evaluate(() => {
+        const warning = document.querySelector('[data-testid="push-review-gaps"]');
+        const button = document.querySelector('[data-testid="managed-push-execute-task"]');
+        return !!(warning.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING);
+      }), "warning precedes the approval button");
+      assert.equal(await approve.isEnabled(), true, "review gaps must not change approval availability");
+      const requestId = await page.evaluate(() => window.__state.workflows[0].managedPush.id);
+      await approve.click();
+      await page.waitForFunction(() => window.__calls.some((call) => call.name === "execute"));
+      assert.deepEqual(await page.evaluate(() => window.__calls.filter((call) => call.name === "execute").map((call) => call.input)),
+        [{ id: "task", requestId, approved: true }]);
+      await page.evaluate(() => window.__resolveExecute());
+      await panel.getByText("[PUSH] 원격 반영 확인", { exact: true }).waitFor();
+      await page.evaluate(() => {
+        const w = window.__state.workflows[0];
+        delete w.reviewGaps;
+        delete w.scopeWarning;
+      });
+      await gaps.waitFor({ state: "detached" });
     });
     assert.deepEqual(errors, []);
   },
