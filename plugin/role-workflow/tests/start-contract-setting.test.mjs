@@ -8,7 +8,7 @@ import path from "node:path";
 import contribute from "../index.server.ts";
 import { OwnerPolicyStore } from "../server/owner-policy.ts";
 import { ownerPolicySchema } from "../shared/owner-policy.ts";
-import { settingsSchema } from "../shared/contracts.ts";
+import { settingsSchema, status as statusRpc } from "../shared/contracts.ts";
 import { recommendedSettings } from "../shared/recommended.ts";
 import { configureFixture, isolateOwnerHome } from "./owner-fixture.mjs";
 
@@ -94,7 +94,9 @@ async function host(t, startEnv) {
 
 test("SC-03 the setting applies to conversations created after it is saved, without a restart, and never to enrolled work", async t => {
   const h = await host(t, undefined);
-  assert.equal((await h.status()).settings.startContract, "current");
+  const initial = statusRpc.output.parse(await h.status());
+  assert.equal(initial.settings.startContract, "current");
+  assert.equal(initial.startContractOverride, null);
   const before = await h.create("before");
   assert.equal((await h.workflow("before")).contract, 10);
   assert.doesNotMatch(before, new RegExp(V7));
@@ -117,9 +119,14 @@ test("SC-03 the setting applies to conversations created after it is saved, with
 });
 
 test("SC-04 the start environment wins over the setting; any other value leaves the setting in charge", async t => {
-  for (const [env, setting, contract] of [["11", "12", 11], ["12", "current", 12], ["13", "12", 12], ["13", "current", 10]]) {
+  for (const [env, setting, contract, override] of [
+    ["11", "12", 11, 11], ["12", "current", 12, 12], ["13", "12", 12, null], ["13", "current", 10, null],
+  ]) {
     const h = await host(t, env);
     if (setting !== "current") await h.choose(setting);
+    const state = statusRpc.output.parse(await h.status());
+    assert.equal(state.startContractOverride, override);
+    assert.equal(state.settings.startContract, setting);
     const prompt = await h.create(`agent-${env}-${setting}`);
     const w = await h.workflow(`agent-${env}-${setting}`);
     assert.equal(w.contract, contract, `${env}/${setting}`);

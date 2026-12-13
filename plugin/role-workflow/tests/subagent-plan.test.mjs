@@ -47,6 +47,28 @@ test('AC2 a missing or invalid branch list is refused with a reason that names t
   }
 });
 
+test('new plans reject NUL in either path list while existing state remains readable', () => {
+  const owned = { branches: [branch('A', ['src/a\0b'])], sharedFiles: [] };
+  const shared = { branches: [branch('A', ['src'])], sharedFiles: ['a\0b'] };
+  for (const max of [undefined, null, 3]) {
+    assert.match(subagentPlanProblem(owned, max).problem, /branches\.0\.files\.0.*NUL/);
+    assert.match(subagentPlanProblem(shared, max).problem, /sharedFiles\.0.*NUL/);
+    const valid = { branches: [branch('A', ['src/ 한글\t\n '])], sharedFiles: [' index.ts '] };
+    assert.deepEqual(subagentPlanProblem(valid, max).plan, valid);
+  }
+  for (const plan of [owned, shared])
+    assert.deepEqual(subagentStateSchema.parse({ enabled: true, plan }).plan, plan);
+});
+
+test('new plans enforce the contract branch limit and the contract 12 storage bound', () => {
+  const block = length => ({ branches: Array.from({ length }, (_, i) => branch('A' + i, ['f' + i])) });
+  assert.equal(subagentPlanProblem(block(6)).plan.branches.length, 6);
+  assert.match(subagentPlanProblem(block(7)).problem, /branches/);
+  for (const count of [7, 60])
+    assert.equal(subagentPlanProblem(block(count), null).plan.branches.length, count);
+  assert.match(subagentPlanProblem(block(61), null).problem, /branches/);
+});
+
 test('within treats a directory entry as owning everything below it, never a sibling prefix', () => {
   assert.equal(within('src', 'src/a.ts'), true);
   assert.equal(within('src/', 'src/a/b.ts'), true);

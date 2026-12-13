@@ -63,7 +63,7 @@ export default function contribute(server: PluginServerContext) {
   const home = paseoHome();
   // A host can validate the candidate enrollment without migrating existing work. The environment (tests, e2e,
   // the contract 11 experiment) wins over the owner's setting, which is read per new conversation.
-  const envStartContract = process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT === "12" ? 12
+  const envStartContract: 11 | 12 | null = process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT === "12" ? 12
     : process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT === "11" ? 11 : null;
   const startContractFor = (settings: Settings) =>
     envStartContract ?? (settings.startContract === "12" ? 12 : CURRENT_CONTRACT);
@@ -364,7 +364,7 @@ export default function contribute(server: PluginServerContext) {
         ...workflow,
         coordinationClick: { supported: false, reason: "user-provenance-unavailable" } as const,
       }));
-      return { ...listed, workflows, error, devices: await notifier.activeCount(), runtimeCopy };
+      return { ...listed, startContractOverride: envStartContract, workflows, error, devices: await notifier.activeCount(), runtimeCopy };
     } catch (error) {
       report(error);
       settingsReadable = false;
@@ -372,6 +372,7 @@ export default function contribute(server: PluginServerContext) {
       return {
         settings: null,
         settingsRevision: null,
+        startContractOverride: envStartContract,
         federation: { available: false, reason: "상태를 읽을 수 없습니다." },
         workflows: [],
         archives: [],

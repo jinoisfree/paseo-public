@@ -430,6 +430,9 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
   }
   function settingsPanel() {
     if (!draft || !settingsOpen) return null;
+    const saved = loadError || data?.error ? null : data?.settings;
+    const override = data?.startContractOverride;
+    const startChoices = [["current", "기존 방식(진행 방식 질문)"], ["12", "새 시작 화면(단독·병렬·교차개발)"]] as const;
     return (
       <View style={s.card}>
         <Text style={s.muted}>새 일반개발은 최초 설정으로 직접 작업합니다. 새 연합개발은 제품·모델·추론 3질문을 한 호출에 함께 표시하고 조합을 확인합니다. 실행 모델 질문 스위치는 기존 작업에만 적용됩니다. 자동 왕복 한도는 연합개발과 기존 역할 분리 작업에 적용됩니다.</Text>
@@ -439,9 +442,21 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           "workflow-auto-start",
         )}
         <Text style={s.muted}>새 작업 시작 방식 (이미 시작한 작업은 그대로)</Text>
-        {([["current", "기존 방식(진행 방식 질문)"], ["12", "새 시작 화면(단독·병렬·교차개발)"]] as const).map(([value, label]) => (
+        {startChoices.map(([value, label]) => (
           <View key={value}>{button(`${draft.startContract === value ? "✓ " : ""}${label}`, () => setDraft({ ...draft, startContract: value }), `workflow-start-contract-${value}`)}</View>
         ))}
+        {saved ? <>
+          <Text style={s.muted}>
+            저장된 설정 · 자동 연결 {saved.autoStart ? "켜짐" : "꺼짐"} · {startChoices.find(([value]) => value === saved.startContract)?.[1]}
+          </Text>
+          {(saved.startContract !== draft.startContract || saved.autoStart !== draft.autoStart) &&
+            <Text style={s.muted}>위 선택은 저장된 설정과 다릅니다.</Text>}
+          <Text style={s.muted}>
+            {override === undefined ? "데몬 우선 설정을 확인할 수 없습니다."
+              : override === null ? "데몬 우선 설정이 없습니다."
+              : `자동 연결 시 데몬 설정(계약 ${override})이 저장된 시작 방식보다 우선합니다.`}
+          </Text>
+        </> : <Text style={s.muted}>저장된 시작 설정을 확인할 수 없습니다.</Text>}
         <Text style={s.muted}>같은 폴더에 다른 작업이 있을 때</Text>
         {([["ask", "매번 묻기"], ["worktree", "항상 따로 작업 공간"], ["wait", "항상 기다리기"]] as const).map(([value, label]) => (
           <View key={value}>{button(`${draft.executorPlacement === value ? "✓ " : ""}${label}`, () => setDraft({ ...draft, executorPlacement: value }))}</View>

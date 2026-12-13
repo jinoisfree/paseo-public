@@ -90,7 +90,7 @@ test("REQ-DS2-D2-T1 the first conversation's prompt has one section per method a
     for (const method of ["단독개발", "병렬개발"])
       assert.ok(methodsOf(mode, OWN_NEXT).includes(method), `${provider}: ${method} own next`);
     // 병렬개발 tells every sub-agent the Write/Edit rule and sets no branch count.
-    for (const pattern of [/Write\/Edit로만 수정한다/u, /셸로 파일을 고치지 않는다/u, /갈래 수에 한도가 없다/u, /나눈 탓에 통합·검토가 늘면 묶는다/u])
+    for (const pattern of [/Write\/Edit로만 수정한다/u, /셸로 파일을 고치지 않는다/u, /한 계획에 최대 60갈래/u, /나눈 탓에 통합·검토가 늘면 묶는다/u])
       for (const section of [mode, block(prompt, "paseo-automation-v1")])
         assert.ok(methodsOf(section, pattern).includes("병렬개발"), `${provider}: 병렬개발 ${pattern}`);
   }
@@ -132,7 +132,7 @@ test("REQ-DS2-D2-T4 each host message names its method; one-conversation message
 
   const plan = PARALLEL_PLAN(SCOPE);
   assert.ok(plan.startsWith("진행 방식: 병렬개발. 지금은 계획만 작성하세요"));
-  for (const pattern of [/갈래 수에 한도가 없다/u, OWN_NEXT, /모델 이름은 계획에 적지 않습니다/u]) assert.match(plan, pattern);
+  for (const pattern of [/한 계획에 최대 60갈래/u, OWN_NEXT, /모델 이름은 계획에 적지 않습니다/u]) assert.match(plan, pattern);
 
   const claude = parallelRun(PLAN, { model: "claude-opus-5", thinking: "high" }, "claude");
   const codex = parallelRun(PLAN, { model: "gpt-5.5", thinking: "" }, "codex");
@@ -143,7 +143,7 @@ test("REQ-DS2-D2-T4 each host message names its method; one-conversation message
   assert.match(claude, /^- A 기반\n {2}담당 파일: shared\/a\.ts$/mu);
   assert.match(claude, /^- B 화면 · 선행 A 완료 뒤\n {2}담당 파일: client\/b\.tsx, client\/b2\.tsx$/mu);
   assert.match(claude, /^이 대화만 고치는 공유 파일: package\.json$/mu);
-  for (const pattern of [/담당 파일은 Write\/Edit로만 수정한다\. 셸로 파일을 고치지 않는다/u, /갈래 수에 한도가 없다/u, OWN_NEXT, PUSH_REPORT])
+  for (const pattern of [/담당 파일은 Write\/Edit로만 수정한다\. 셸로 파일을 고치지 않는다/u, /한 계획에 최대 60갈래/u, OWN_NEXT, PUSH_REPORT])
     assert.match(claude, pattern);
   assert.doesNotMatch(parallelRun({ ...PLAN, sharedFiles: [] }, { model: "x", thinking: "" }, "codex"), /공유 파일/u);
 
@@ -161,7 +161,7 @@ test("REQ-DS2-D2-T4 each host message names its method; one-conversation message
     assert.ok(text.endsWith(`사용자가 승인한 범위\n${SCOPE}`));
   }
   assert.doesNotMatch(single, /branches|갈래/u);
-  assert.match(parallel, /갈래 수에 한도가 없다.*같은 모델·추론의 하위 에이전트/u);
+  assert.match(parallel, /한 계획에 최대 60갈래.*같은 모델·추론의 하위 에이전트/u);
 });
 
 test("REQ-DS2-D2-T5 the advisory assignment keeps the duty but only warns about a mismatching report", () => {
@@ -265,7 +265,10 @@ test("REQ-DS2-S2-T3 every branch guide of 병렬개발 and 병렬모델구현 ca
     mode: lineOf(mode, "병렬개발: "), item: PARALLEL_ITEM, cross: CROSS_PARALLEL_ITEM, plan: PARALLEL_PLAN(SCOPE),
     crossPlan: CROSS_PLAN("parallel", SCOPE), run: parallelRun(PLAN, { model: "x", thinking: "" }, "codex"),
   };
-  for (const [name, text] of Object.entries(texts)) assert.match(text, /한 계획에 최대 60갈래/u, name);
+  for (const [name, text] of Object.entries(texts)) {
+    assert.match(text, /한 계획에 최대 60갈래/u, name);
+    assert.doesNotMatch(text, /한도(?:가)? 없|무제한/u, name);
+  }
   assert.doesNotMatch(CROSS_PLAN("single", SCOPE), /60갈래/u);
 });
 

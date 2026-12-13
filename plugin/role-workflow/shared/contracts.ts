@@ -238,6 +238,7 @@ export const status = defineRpc({
   output: z.object({
     settings: settingsSchema.nullable(),
     settingsRevision: z.number().int().nonnegative().nullable(),
+    startContractOverride: z.union([z.literal(11), z.literal(12)]).nullable().optional(),
     federation: z.object({ available: z.boolean(), reason: z.string().nullable() }),
     projects: z.record(z.string(), projectDefaultsSchema).default({}),
     workflows: z.array(workflowViewSchema),

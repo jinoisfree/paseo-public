@@ -25,10 +25,12 @@ export const fileSchema = z.string().min(1).max(400).refine(path =>
 // Git uses slash separators. Backslash is a literal character in a POSIX path component.
 const gitPathSchema = z.string().refine(path => !path.includes("\0") && isRelativePath(path), relativePathMessage);
 
-const branchSchema = z.object({
+// Older state can contain NUL. Only newly submitted plans must reject it.
+const planFileSchema = fileSchema.refine(path => !path.includes("\0"), "경로에 NUL 문자를 사용할 수 없습니다");
+const branchSchema = (file: typeof fileSchema) => z.object({
   id: branchIdSchema,
   title: z.string().trim().min(1).max(200),
-  files: z.array(fileSchema).min(1).max(60),
+  files: z.array(file).min(1).max(60),
   dependsOn: z.array(branchIdSchema).max(1).default([]),
   difficulty: z.string().trim().min(1).max(40),
 }).strict();
@@ -40,13 +42,13 @@ export function within(owned: string, file: string) {
 }
 const overlaps = (a: string, b: string) => within(a, b) || within(b, a);
 
-/** Contract 12 checks no branch count; this bounds only what the state file stores. */
+/** Contract 12 uses the storage bound as its per-plan limit. */
 export const MAX_STORED_BRANCHES = 60;
 
-const planSchema = (max: number) => z.object({
-  branches: z.array(branchSchema).min(MIN_BRANCHES).max(max),
+const planSchema = (max: number, file = planFileSchema) => z.object({
+  branches: z.array(branchSchema(file)).min(MIN_BRANCHES).max(max),
   /** Files only the executor itself edits while it integrates the branches (an index file, a lock file). */
-  sharedFiles: z.array(fileSchema).max(30).default([]),
+  sharedFiles: z.array(file).max(30).default([]),
 }).superRefine(({ branches, sharedFiles }, ctx) => {
   const ids = new Set(branches.map(branch => branch.id));
   if (ids.size !== branches.length) ctx.addIssue({ code: "custom", message: "갈래 ID가 중복됩니다" });
@@ -70,8 +72,9 @@ const planSchema = (max: number) => z.object({
 });
 /** The plan a new contract ≤11 plan is checked against: at most MAX_BRANCHES branches. */
 export const subagentPlanSchema = planSchema(MAX_BRANCHES);
-/** The same plan as stored and shown: wide enough for a contract 12 plan, which has no branch limit. */
-export const storedSubagentPlanSchema = planSchema(MAX_STORED_BRANCHES);
+/** Read previously stored plans without imposing new input restrictions. */
+export const storedSubagentPlanSchema = planSchema(MAX_STORED_BRANCHES, fileSchema);
+const contract12PlanSchema = planSchema(MAX_STORED_BRANCHES);
 export type SubagentPlan = z.infer<typeof subagentPlanSchema>;
 
 /**
@@ -80,7 +83,7 @@ export type SubagentPlan = z.infer<typeof subagentPlanSchema>;
  */
 export function subagentPlanProblem(block: { branches?: unknown; sharedFiles?: unknown }, max: number | null = MAX_BRANCHES): { plan: SubagentPlan } | { problem: string } {
   if (block.branches === undefined) return { problem: "병렬개발 계획에 branches가 없습니다" };
-  const schema = max === null ? storedSubagentPlanSchema : max === MAX_BRANCHES ? subagentPlanSchema : planSchema(max);
+  const schema = max === null ? contract12PlanSchema : max === MAX_BRANCHES ? subagentPlanSchema : planSchema(max);
   const parsed = schema.safeParse({ branches: block.branches, sharedFiles: block.sharedFiles });
   if (parsed.success) return { plan: parsed.data };
   return { problem: parsed.error.issues.slice(0, 4).map(issue => `${issue.path.join(".") || "branches"}: ${issue.message}`).join("; ") };

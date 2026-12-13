@@ -216,6 +216,33 @@ test("SC-05 the settings offer the new work start choice (current by default, no
     assert.equal(saved.expectedRevision, 0);
 }));
 
+test("start settings distinguish saved values, unsaved choices and daemon precedence", { timeout: 60_000 }, () => each(async (page, open) => {
+  await open([], { autoStart: true, startContract: "current" });
+  await page.getByTestId("workflow-settings-toggle").click();
+  const see = text => page.getByText(text, { exact: true }).waitFor();
+  await see("데몬 우선 설정을 확인할 수 없습니다.");
+  const reload = async (override, autoStart) => {
+    await page.evaluate(([override, autoStart]) => {
+      window.state.startContractOverride = override;
+      window.state.settings.autoStart = autoStart;
+    }, [override, autoStart]);
+    await page.getByTestId("workflow-reload-settings").click();
+  };
+  await reload(null, true);
+  await see("데몬 우선 설정이 없습니다.");
+  await page.getByTestId("workflow-start-contract-12").click();
+  await see("위 선택은 저장된 설정과 다릅니다.");
+  await see("저장된 설정 · 자동 연결 켜짐 · 기존 방식(진행 방식 질문)");
+  await reload(12, true);
+  await see("자동 연결 시 데몬 설정(계약 12)이 저장된 시작 방식보다 우선합니다.");
+  assert.equal(await page.getByText("위 선택은 저장된 설정과 다릅니다.").count(), 0);
+  await reload(11, false);
+  await see("자동 연결 시 데몬 설정(계약 11)이 저장된 시작 방식보다 우선합니다.");
+  await page.getByTestId("workflow-auto-start").click();
+  await see("위 선택은 저장된 설정과 다릅니다.");
+  await see("저장된 설정 · 자동 연결 꺼짐 · 기존 방식(진행 방식 질문)");
+}));
+
 test("T01/T03 a contract 11 start can be cancelled, then submitted once and restored", { timeout: 60_000 }, () => each(async (page, open) => {
   const row = { id: "fresh11", contract: 11, mode: "undecided", status: "active", startScope: "정해둔 범위" };
   await page.evaluate(() => {
