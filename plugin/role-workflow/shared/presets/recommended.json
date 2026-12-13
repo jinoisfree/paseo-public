@@ -17,6 +17,7 @@
     "executorThinking": "",
     "askMode": true,
     "defaultMode": "federated",
+    "startContract": "current",
     "askExecutorModel": true,
     "rememberProjectChoices": true,
     "autoStart": true,

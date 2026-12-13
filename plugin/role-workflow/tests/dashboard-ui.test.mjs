@@ -188,6 +188,34 @@ test("T06-1 the settings list the follow-up scope auto-approval, off by default,
     assert.equal(saved.expectedRevision, 0);
 }));
 
+test("SC-05 the settings offer the new work start choice (current by default, no contract 11) and save it through the existing path", { timeout: 60_000 }, () => each(async (page, open) => {
+    const current = "기존 방식(진행 방식 질문)";
+    const screen = "새 시작 화면(단독·병렬·교차개발)";
+    await open([], { startContract: "12" });
+    await page.getByTestId("workflow-settings-toggle").click();
+    await page.getByText("새 작업 시작 방식", { exact: false }).waitFor();
+    await page.getByRole("button", { name: `✓ ${screen}`, exact: true }).waitFor();
+    await page.getByRole("button", { name: current, exact: true }).waitFor();
+    assert.equal(await page.getByTestId("workflow-start-contract-11").count(), 0);
+    await page.reload();
+    await page.evaluate(() => {
+      window.rpc["workflow.configure"] = async input => {
+        window.calls.push({ rpc: "workflow.configure", input });
+        return { settings: input.settings, revision: input.expectedRevision + 1 };
+      };
+    });
+    await open([]);
+    await page.getByTestId("workflow-settings-toggle").click();
+    await page.getByRole("button", { name: `✓ ${current}`, exact: true }).waitFor();
+    await page.getByTestId("workflow-start-contract-12").click();
+    await page.getByRole("button", { name: `✓ ${screen}`, exact: true }).waitFor();
+    await page.getByTestId("workflow-save").click();
+    await page.waitForFunction(() => window.calls.some(call => call.rpc === "workflow.configure"));
+    const saved = await page.evaluate(() => window.calls.find(call => call.rpc === "workflow.configure").input);
+    assert.equal(saved.settings.startContract, "12");
+    assert.equal(saved.expectedRevision, 0);
+}));
+
 test("T01/T03 a contract 11 start can be cancelled, then submitted once and restored", { timeout: 60_000 }, () => each(async (page, open) => {
   const row = { id: "fresh11", contract: 11, mode: "undecided", status: "active", startScope: "정해둔 범위" };
   await page.evaluate(() => {

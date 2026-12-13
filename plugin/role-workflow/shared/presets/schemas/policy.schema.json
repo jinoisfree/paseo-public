@@ -291,6 +291,13 @@
             "federated"
           ]
         },
+        "startContract": {
+          "type": "string",
+          "enum": [
+            "12",
+            "current"
+          ]
+        },
         "askExecutorModel": {
           "type": "boolean"
         },

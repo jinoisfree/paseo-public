@@ -438,6 +438,10 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
           () => setDraft({ ...draft, autoStart: !draft.autoStart }),
           "workflow-auto-start",
         )}
+        <Text style={s.muted}>새 작업 시작 방식 (이미 시작한 작업은 그대로)</Text>
+        {([["current", "기존 방식(진행 방식 질문)"], ["12", "새 시작 화면(단독·병렬·교차개발)"]] as const).map(([value, label]) => (
+          <View key={value}>{button(`${draft.startContract === value ? "✓ " : ""}${label}`, () => setDraft({ ...draft, startContract: value }), `workflow-start-contract-${value}`)}</View>
+        ))}
         <Text style={s.muted}>같은 폴더에 다른 작업이 있을 때</Text>
         {([["ask", "매번 묻기"], ["worktree", "항상 따로 작업 공간"], ["wait", "항상 기다리기"]] as const).map(([value, label]) => (
           <View key={value}>{button(`${draft.executorPlacement === value ? "✓ " : ""}${label}`, () => setDraft({ ...draft, executorPlacement: value }))}</View>

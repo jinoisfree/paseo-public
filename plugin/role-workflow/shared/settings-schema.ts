@@ -22,6 +22,9 @@ export const settingsValuesSchema = z.object({
   askMode: z.boolean(),
   // Used for new conversations while the mode question is off.
   defaultMode: z.enum(["general", "federated"]),
+  // How new work starts: "current" keeps the mode question (CURRENT_CONTRACT), "12" opens the 단독·병렬·교차개발 start screen.
+  // Read when a conversation is enrolled; existing work keeps its recorded contract.
+  startContract: z.enum(["current", "12"]),
   askExecutorModel: z.boolean(),
   rememberProjectChoices: z.boolean(),
   autoStart: z.boolean(),

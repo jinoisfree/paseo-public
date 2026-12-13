@@ -34,6 +34,7 @@ export const settingsSchema = z.object({
   executorThinking: settingsValuesSchema.shape.executorThinking.default(recommendedSettings.executorThinking),
   askMode: settingsValuesSchema.shape.askMode.default(recommendedSettings.askMode),
   defaultMode: settingsValuesSchema.shape.defaultMode.default(recommendedSettings.defaultMode),
+  startContract: settingsValuesSchema.shape.startContract.default(recommendedSettings.startContract),
   askExecutorModel: settingsValuesSchema.shape.askExecutorModel.default(recommendedSettings.askExecutorModel),
   rememberProjectChoices: settingsValuesSchema.shape.rememberProjectChoices.default(recommendedSettings.rememberProjectChoices),
   autoStart: settingsValuesSchema.shape.autoStart.default(recommendedSettings.autoStart),

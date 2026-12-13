@@ -61,9 +61,12 @@ export default function contribute(server: PluginServerContext) {
   let settingsReadable = false;
   let settingsReadError: string | null = null;
   const home = paseoHome();
-  // A host can validate the candidate enrollment without migrating existing work.
-  const startContract = process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT === "12" ? 12
-    : process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT === "11" ? 11 : CURRENT_CONTRACT;
+  // A host can validate the candidate enrollment without migrating existing work. The environment (tests, e2e,
+  // the contract 11 experiment) wins over the owner's setting, which is read per new conversation.
+  const envStartContract = process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT === "12" ? 12
+    : process.env.PASEO_ROLE_WORKFLOW_START_CONTRACT === "11" ? 11 : null;
+  const startContractFor = (settings: Settings) =>
+    envStartContract ?? (settings.startContract === "12" ? 12 : CURRENT_CONTRACT);
   const access = createWorkspaceAccess(home);
   const port = withCallBudgets({
     ...createPort(access.api),
@@ -92,6 +95,8 @@ export default function contribute(server: PluginServerContext) {
   );
   interface Seed {
     firstPrompt?: string;
+    /** Fixed when the conversation's system prompt is composed, so enrollment records the same contract. */
+    contract: number;
     titled: boolean;
     mode: StartMode;
     config: PaseoAgentConfig;
@@ -154,6 +159,7 @@ export default function contribute(server: PluginServerContext) {
       const titles =
         titlePrompts(addsTitle, automated && settings.titleMarker) + pushApprovalPrompt();
       const currentSelection = current && mode !== "general" ? SCREEN_SELECTION_PROMPT : "";
+      const startContract = startContractFor(settings);
       const systemPrompt = current && mode
         ? composeCurrentPrompt(provider, request.config.systemPrompt, startContract >= 11 ? "undecided" : mode, rulesReadme, startContract >= 11 ? "" : currentSelection, titles, startContract)
         : ready
@@ -193,6 +199,7 @@ export default function contribute(server: PluginServerContext) {
           ? request.initialPrompt : undefined,
         titled: !(addsTitle || settings.titleMarker),
         mode,
+        contract: startContract,
         // The planner's workspace is never recreated; the engine keeps only what it reads.
         config: {
           provider: config.model ? `${provider}/${config.model}` : provider,
@@ -255,7 +262,7 @@ export default function contribute(server: PluginServerContext) {
         const snapshot = await port.inspect(agent.id).catch(() => null);
         if (!snapshot) continue;
         await engine
-          .enroll(snapshot, seed.config, seed.env, seed.mode, seed.titled, startContract, seed.firstPrompt)
+          .enroll(snapshot, seed.config, seed.env, seed.mode, seed.titled, seed.contract, seed.firstPrompt)
           .catch(report);
         return;
       }
