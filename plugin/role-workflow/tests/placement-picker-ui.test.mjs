@@ -5,22 +5,30 @@ import path from "node:path";
 import { build } from "esbuild";
 import { chromium } from "playwright";
 
-test("AC-02/AC-03/AC-04/AC-15: placement card explains both choices, sends the RPC, then hides buttons", { timeout: 60000 }, async t => {
+test("AC-02/AC-03/AC-04/AC-15: placement choices and RPC, T01: placement and mode card emphasis", { timeout: 60000 }, async t => {
   const root = path.resolve(import.meta.dirname, "..");
   const bundle = await build({
     stdin: { contents: `
 import React from 'react';
 import { createRoot } from 'react-dom/client';
 import { PlacementPickerCard } from './client/placement-picker';
+import { ModePickerCard } from './client/mode-picker';
+window.__workflow={id:'task',contract:5,mode:'undecided',status:'needs_input'};
+window.__status=async()=>({workflows:[structuredClone(window.__workflow)]});
 window.__calls=[];window.__fail=false;
-window.__choose=async input=>{window.__calls.push(structuredClone(input));return {ok:!window.__fail,detail:window.__fail?'이미 정해졌습니다.':input.placement==='wait'?'앞 작업이 끝나면 자동으로 시작합니다.':'따로 작업 공간에서 시작합니다.'};};
-createRoot(document.getElementById('root')).render(<PlacementPickerCard item={{data:{workflowId:'task',number:7,title:'기존 작업'}}} theme={{colors:{foreground:'#111',foregroundMuted:'#555',border:'#bbb'}}}/>);
+window.__choose=async input=>{
+  window.__calls.push(structuredClone(input));
+  if(window.__hold) await new Promise(resolve=>{window.__release=resolve});
+  return {ok:!window.__fail,detail:window.__fail?'이미 정해졌습니다.':input.mode?'방식 선택 완료':input.placement==='wait'?'앞 작업이 끝나면 자동으로 시작합니다.':'따로 작업 공간에서 시작합니다.'};
+};
+const Card=location.search==='?mode'?ModePickerCard:PlacementPickerCard;
+createRoot(document.getElementById('root')).render(<Card item={{data:{workflowId:'task',number:7,title:'기존 작업'}}} theme={{colors:{foreground:'#111',foregroundMuted:'#555',border:'#bbb',statusWarning:'#e0a020'}}}/>);
 `, resolveDir: root, loader: "tsx" },
     bundle: true, write: false, platform: "browser", format: "iife", jsx: "automatic",
-    alias: { "react-native": "react-native-web" },
+    alias: { "react-native": "react-native-web", "@getpaseo/plugin/client/react-native": "react-native-web" },
     plugins: [{ name: "sdk", setup(builder) {
       builder.onResolve({ filter: /^@getpaseo\/plugin(?:\/client)?$/ }, args => ({ path: args.path, namespace: "sdk" }));
-      builder.onLoad({ filter: /.*/, namespace: "sdk" }, args => ({ contents: args.path.endsWith("/client") ? "export const useRpc=()=>window.__choose;" : "export const defineRpc=x=>x;" }));
+      builder.onLoad({ filter: /.*/, namespace: "sdk" }, args => ({ contents: args.path.endsWith("/client") ? "export const useRpc=c=>c.name==='workflow.status'?window.__status:window.__choose;" : "export const defineRpc=x=>x;" }));
     } }],
   });
   const server = createServer((request, response) => {
@@ -56,5 +64,44 @@ createRoot(document.getElementById('root')).render(<PlacementPickerCard item={{d
   await page.getByRole("button", { name: "앞 작업이 끝나면 시작", exact: true }).click();
   await page.getByText("이미 정해졌습니다.", { exact: true }).waitFor();
   assert.equal(await page.getByRole("button").count(), 2);
+  const start = new Date("2026-12-18T00:00:00Z");
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(new Date(start.getTime() + 1000));
+  const buttons = page.getByRole("button");
+  const borders = () => buttons.evaluateAll(nodes => nodes.map(node => getComputedStyle(node).borderTopColor));
+  const on = Array(2).fill("rgb(224, 160, 32)");
+  const off = Array(2).fill("rgb(187, 187, 187)");
+  for (const query of ["", "?mode"]) {
+    await page.goto(url + query);
+    await buttons.first().waitFor();
+    assert.deepEqual(await borders(), on);
+    await page.clock.runFor(600);
+    assert.deepEqual(await borders(), off);
+    await page.clock.runFor(600);
+    assert.deepEqual(await borders(), on);
+    await page.evaluate(() => { window.__hold = window.__fail = true; });
+    await buttons.first().click();
+    assert.equal(await buttons.last().isDisabled(), true);
+    assert.deepEqual(await borders(), off);
+    await page.clock.runFor(600);
+    assert.deepEqual(await borders(), off);
+    await page.evaluate(() => window.__release());
+    await page.getByText("이미 정해졌습니다.", { exact: true }).waitFor();
+    assert.deepEqual(await borders(), on);
+    await page.evaluate(() => { window.__hold = window.__fail = false; });
+    await buttons.last().click();
+    await buttons.first().waitFor({ state: "detached" });
+    assert.deepEqual(await page.evaluate(() => window.__calls), query
+      ? [{ id: "task", mode: "federated" }, { id: "task", mode: "general" }]
+      : [{ id: "task", placement: "worktree" }, { id: "task", placement: "wait" }]);
+  }
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.goto(url + "?mode");
+  await buttons.first().waitFor();
+  await page.clock.runFor(600);
+  assert.deepEqual(await borders(), on);
+  await page.evaluate(() => { window.__workflow.mode = "general"; });
+  await page.clock.runFor(3000);
+  assert.deepEqual(await borders(), off);
   assert.deepEqual(errors, []);
 });

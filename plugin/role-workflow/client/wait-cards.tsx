@@ -6,6 +6,7 @@ import { status, type workflowViewSchema } from "../shared/contracts";
 import { preparePush } from "../shared/managed-push";
 import { pushTargetsCanonical, type followUpWaitCardSchema, type pushApprovalCardSchema } from "../shared/timeline-cards";
 import { FollowUpCard } from "./follow-up-card";
+import { useActionEmphasis } from "./action-emphasis";
 
 type Workflow = z.infer<typeof workflowViewSchema>;
 type Targets = Parameters<typeof pushTargetsCanonical>[0];
@@ -78,7 +79,7 @@ export function FollowUpWaitCard({ item, theme }: PluginTimelineItemProps<z.infe
       <Text style={s.title}>후속 계획 검토 · 사용자 결정 대기</Text>
       {!loaded && <Text style={s.muted}>{failed ? "상태를 불러오지 못했습니다. 다시 확인하는 중…" : "상태를 불러오는 중…"}</Text>}
       {current && view && (
-        <FollowUpCard id={pin.workflowId} view={view} expect={{ generation: pin.generation, stage: pin.stage, hash: pin.hash }}
+        <FollowUpCard id={pin.workflowId} view={view} chatTheme={theme} expect={{ generation: pin.generation, stage: pin.stage, hash: pin.hash }}
           onMessage={setMessage} onChanged={() => void load()} buttonStyle={{ button: s.choice, text: s.text }} />
       )}
       {!!result && <Text selectable style={s.text} testID="follow-up-wait-result">{result}</Text>}
@@ -104,6 +105,9 @@ export function createPushApprovalCard(review: ReviewPush) {
     const { workflow, loaded, failed } = useWorkflow(pin.workflowId);
     const [state, setState] = useState<PushState>();
     const [busy, setBusy] = useState(false);
+    const [reviewedKey, setReviewedKey] = useState<string>();
+    const emphasize = useActionEmphasis(theme,
+      loaded && workflow && state?.key === pin.key && !state.pushed && !busy && reviewedKey !== pin.key ? pin.key : null);
     const locked = useRef(false);
     const [message, setMessage] = useState("");
     useEffect(() => {
@@ -128,12 +132,13 @@ export function createPushApprovalCard(review: ReviewPush) {
       setBusy(true);
       try {
         const result = await review(prepare, async () => workflow);
+        setReviewedKey(result.ok ? pin.key : undefined);
         setMessage(result.ok ? "자동 작업 화면에서 표시된 대상을 확인한 뒤 승인하세요." : result.detail);
       } finally {
         locked.current = false;
         setBusy(false);
       }
-    }, [prepare, workflow]);
+    }, [prepare, workflow, pin.key]);
     let body;
     if (!loaded || (workflow && !state))
       body = <Text style={s.muted}>{failed ? "상태를 불러오지 못했습니다. 다시 확인하는 중…" : "푸시 대상을 불러오는 중…"}</Text>;
@@ -155,7 +160,7 @@ export function createPushApprovalCard(review: ReviewPush) {
             </View>
           ))}
           <Text style={s.muted}>확인을 누르면 대상을 준비하고 승인 화면을 엽니다. 푸시는 승인 화면에서 승인해야 실행됩니다.</Text>
-          <Pressable accessibilityRole="button" disabled={busy} onPress={() => void confirm()} style={s.choice}>
+          <Pressable accessibilityRole="button" disabled={busy} onPress={() => void confirm()} style={[s.choice, emphasize()]}>
             <Text style={s.text}>푸시 대상 확인</Text>
           </Pressable>
         </>

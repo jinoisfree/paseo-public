@@ -202,7 +202,7 @@ window.root=createRoot(document.getElementById('root'));window.root.render(<App/
     }, BLINK_MS);
     await page.goto(`http://127.0.0.1:${server.address().port}?early=1`);
     await page.getByRole('button', { name: '✓ High', exact: true }).waitFor();
-    await waitUntil(page, () => window.motionReads === 2 && document.querySelectorAll('[data-testid="picker-focus"]').length === 2, 'motion query and focus');
+    await waitUntil(page, () => window.motionReads === 1 && document.querySelectorAll('[data-testid="picker-focus"]').length === 2, 'one shared motion query and focus');
     if (reducedMotion === 'no-preference') await waitUntil(page, () => window.blinkTimers.size === 1, 'one interval');
     const focus = page.getByTestId('picker-focus');
     assert.deepEqual(await names(focus), ['검증 안 함', '검증 받기']);

@@ -286,5 +286,50 @@ createRoot(document.getElementById('root')).render(<App />);
     assert.deepEqual(await calls(), []);
   });
 
+  await t.test("REQ-7B2048DC-01: only actionable chat waits blink, stopping while busy and after success", async () => {
+    const start = new Date("2026-11-14T00:00:00Z");
+    await page.clock.install({ time: start });
+    await page.clock.pauseAt(new Date(start.getTime() + 1000));
+    await page.reload();
+    const warning = "rgb(224, 160, 32)", plain = "rgb(170, 170, 170)";
+    const borders = () => page.getByRole("button").evaluateAll(nodes => nodes.map(node => getComputedStyle(node).borderColor));
+    const checkBlink = async count => {
+      for (const [elapsed, color] of [[0, warning], [600, plain], [1200, warning]]) {
+        if (elapsed) await page.clock.runFor(600);
+        assert.deepEqual(await borders(), Array(count).fill(color), `at ${elapsed}ms`);
+      }
+    };
+    for (const [stage, label] of [["scope", "이 변경 승인"], ["limit", "검증 1회 더"], ["blocked", "다시 시도"]]) {
+      await page.evaluate(([stage, hash]) => {
+        window.followUp = window.waitView(3, stage, hash);
+        window.show("follow-up-wait", { workflowId: "job", generation: 3, stage, hash });
+        window.reply = new Promise(resolve => { window.refuse = () => resolve({ ok: false, detail: "다시 선택하세요" }); });
+      }, [stage, hash]);
+      await button(label).waitFor();
+      const count = stage === "scope" ? 3 : 2;
+      await checkBlink(count);
+      await button(label).click();
+      assert.deepEqual(await borders(), Array(count).fill(plain));
+      await page.evaluate(() => window.refuse());
+      await page.getByText("다시 선택하세요", { exact: true }).waitFor();
+      await checkBlink(count);
+      await page.evaluate(() => { window.reply = { ok: true, detail: "" }; });
+      await button(label).click();
+      await page.getByText("다시 선택하세요", { exact: true }).waitFor({ state: "hidden" });
+      await page.clock.runFor(1200);
+      assert.deepEqual(await borders(), Array(count).fill(plain));
+    }
+    await page.evaluate(([targets, key]) => {
+      window.pushTargets = targets;
+      window.show("push-approval", { workflowId: "job", key });
+    }, [targets, key]);
+    await button("푸시 대상 확인").waitFor();
+    await checkBlink(1);
+    await button("푸시 대상 확인").click();
+    await page.getByText("자동 작업 화면에서 표시된 대상을 확인한 뒤 승인하세요.", { exact: true }).waitFor();
+    await page.clock.runFor(3000);
+    assert.deepEqual(await borders(), [plain], "refreshing the same targets does not restart emphasis");
+  });
+
   assert.deepEqual(errors, []);
 });

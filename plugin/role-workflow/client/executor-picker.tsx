@@ -1,12 +1,13 @@
 import { decisionHash } from "../shared/plan-approval";
 import type { Decision } from "../shared/decision";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { AccessibilityInfo, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View, type ViewStyle } from "react-native";
+import { useActionEmphasis } from "./action-emphasis";
 import { useRpc, type PluginHostProps, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
 import { models, selectExecutor, cancelImplementationReservation, control, status, reviewOptions, selectPlanReview, type ExecutorModel } from "../shared/contracts";
 import { DEFAULT_REVIEW_ROUNDS, reviewProgress, type PlanReview, type ReviewSelection } from "../shared/plan-review";
-import { type executorPickerCardSchema, REVIEW_LOCKED, firstPlanGated, picksExecutor, pickerBlockers, pickerFocus, startChooses, type FocusTarget, pickerDefaultThinking, pickerThinking, BLINK_MS } from "../shared/executor-picker";
+import { type executorPickerCardSchema, REVIEW_LOCKED, firstPlanGated, picksExecutor, pickerBlockers, pickerFocus, startChooses, type FocusTarget, pickerDefaultThinking, pickerThinking } from "../shared/executor-picker";
 import type { SubagentChoice, subagentPlanSchema } from "../shared/subagent-plan";
 import type { WorkflowProvider } from "../shared/assignment";
 import { screenStart } from "../shared/capabilities";
@@ -33,32 +34,11 @@ type Workflow = Parameters<typeof picksExecutor>[0] & {
 };
 const PROVIDERS: [WorkflowProvider, string][] = [["codex", "Codex"], ["claude", "Claude Code"]];
 
-type Emphasis = (target: FocusTarget | undefined, selected: boolean, disabled: boolean) => { testID?: string; style?: { borderWidth: number; borderColor: string } };
+type Emphasis = (target: FocusTarget | undefined, selected: boolean, disabled: boolean) => { testID?: string; style?: ViewStyle };
 
 /** Shared rows, selection emphasis, labels, step boxes and action buttons for both pickers. */
 export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus: FocusTarget | null = null, inheritedEmphasis?: Emphasis) {
-  const [reduceMotion, setReduceMotion] = useState(true);
-  const [blink, setBlink] = useState({ target: focus, on: true });
-  useEffect(() => {
-    let live = true, changed = false;
-    let subscription: { remove: () => void } | undefined;
-    try {
-      subscription = AccessibilityInfo.addEventListener("reduceMotionChanged", value => {
-        changed = true;
-        if (live) setReduceMotion(value);
-      });
-      void AccessibilityInfo.isReduceMotionEnabled().then(value => {
-        if (live && !changed) setReduceMotion(value);
-      }).catch(() => { if (live) setReduceMotion(true); });
-    } catch { setReduceMotion(true); }
-    return () => { live = false; subscription?.remove(); };
-  }, []);
-  useEffect(() => {
-    setBlink({ target: focus, on: true });
-    if (!focus || reduceMotion) return;
-    const timer = setInterval(() => setBlink(previous => ({ target: focus, on: !previous.on })), BLINK_MS);
-    return () => clearInterval(timer);
-  }, [focus, reduceMotion]);
+  const highlight = useActionEmphasis(theme, busy || inheritedEmphasis ? null : focus);
   const c = theme.colors;
   const colors = useMemo(
     () => ({ accent: c.accent ?? c.foreground, accentForeground: c.accentForeground ?? "#000",
@@ -82,7 +62,7 @@ export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean,
   );
   const emphasize: Emphasis = inheritedEmphasis ?? ((target, selected, disabled) =>
     target && focus === target && !selected && !disabled && !busy
-      ? { testID: "picker-focus", style: { borderWidth: 2, borderColor: reduceMotion || blink.target !== focus || blink.on ? colors.warning : c.border } }
+      ? { testID: "picker-focus", style: highlight() }
       : {});
   const option = (label: string, on: boolean, press: () => void, key = label, disabled = false, target?: FocusTarget) => (
     <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: on }} disabled={busy || disabled}

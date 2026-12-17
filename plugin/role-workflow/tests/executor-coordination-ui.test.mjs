@@ -55,7 +55,7 @@ const key = { workflowId: 'job', approvalId: 'approval-2', instructionId: 'instr
 const current = {
   ...key, sourceRole: 'execute', sourceAgentId: 'executor', targets: ['EXPORT'], stage: 'open',
   answer: null, deliveryId: null, receiptId: null,
-  payload: { kind: 'question', text: '내보내기 형식을 선택하세요.', options: [
+  payload: { kind: 'question', text: '내보내기 형식을 선택하세요.', options: window.questionOptions ?? [
     { id: 'csv', label: 'CSV', impact: '스프레드시트에서 열 수 있습니다.' },
     { id: 'json', label: 'JSON', impact: '데이터의 중첩 구조가 유지됩니다.' },
   ] },
@@ -127,7 +127,7 @@ window.setStage = stage => { current.stage = stage; };
 window.resetQuestion = () => { current.stage = 'open'; current.answer = null; current.deliveryId = null; };
 
 const theme = { colors: { foreground: '#111', foregroundMuted: '#555', border: '#aaa', surface0: '#fff',
-  surface1: '#eee', surface2: '#ddd', statusDanger: '#b00', statusSuccess: '#070' } };
+  surface1: '#eee', surface2: '#ddd', statusDanger: '#b00', statusSuccess: '#070', statusWarning: '#b50' } };
 const host = { id: 'test', label: 'test' };
 const layout = { compact: window.innerWidth < 600, platform: 'web' };
 const timeline = new Map(), commands = new Map(), screens = new Map();
@@ -190,6 +190,33 @@ createRoot(document.getElementById('root')).render(<App />);
   t.after(() => new Promise(resolve => server.close(resolve)));
   const browser = await chromium.launch({ headless: true });
   t.after(() => browser.close());
+  const borderWidth = locator => locator.evaluate(el => getComputedStyle(el).borderWidth);
+  await t.test("only timeline answers pulse and explicit label markers retain their color, text and ID", async t => {
+    const chat = await browser.newPage();
+    t.after(() => chat.close());
+    const labels = ["CSV (추천)", "[추천] JSON", "추천 XML", "TXT 추천", "(Recommended) PDF", "ZIP (Recommended)",
+      "비추천", "추천하지 않음", "추천 안 함", "HTML"];
+    await chat.addInitScript(labels => {
+      window.questionOptions = labels.map((label, i) => ({ id: "format-" + i, label, impact: "설명 (추천)" }));
+    }, labels);
+    await chat.clock.install({ time: new Date("2026-11-14T00:00:00Z") });
+    await chat.clock.pauseAt(new Date("2026-11-14T00:00:01Z"));
+    await chat.goto(`http://127.0.0.1:${server.address().port}`);
+    const buttons = chat.getByTestId("executor-coordination-card").getByRole("button");
+    const colors = () => buttons.evaluateAll(elements => elements.map(el => getComputedStyle(el).borderColor));
+    const on = [...Array(6).fill("rgb(0, 119, 0)"), ...Array(4).fill("rgb(187, 85, 0)"), "rgb(170, 170, 170)"];
+    await buttons.first().waitFor();
+    assert.deepEqual(await buttons.evaluateAll(elements => elements.slice(0, -1).map(el => el.getAttribute("aria-label"))), labels);
+    assert.deepEqual(await colors(), on);
+    await chat.clock.runFor(600);
+    assert.deepEqual(await colors(), on.map(() => "rgb(170, 170, 170)"));
+    await chat.clock.runFor(600);
+    assert.deepEqual(await colors(), on);
+    await chat.getByRole("button", { name: labels[4], exact: true }).click();
+    await chat.getByText("기록된 답변 · (Recommended) PDF", { exact: true }).waitFor();
+    assert.deepEqual(await chat.evaluate(() => window.calls.map(call => call.value)), [{ optionId: "format-4" }]);
+    assert.equal(await buttons.count(), 0);
+  });
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
   page.setDefaultTimeout(10_000);
   const errors = [];
@@ -216,6 +243,7 @@ createRoot(document.getElementById('root')).render(<App />);
   assert.equal(await dashboard.getByTestId("executor-coordination-publication").count(), 1);
   assert.ok(await dashboard.getByText("사용자 답변 대기", { exact: true }).isVisible());
   assert.ok(await option.isEnabled());
+  assert.equal(await borderWidth(option), "1px", "dashboard has no emphasis");
   await page.evaluate(() => window.showCurrent());
   await dashboard.waitFor({ state: "detached" });
   await publication.waitFor();
@@ -228,10 +256,14 @@ createRoot(document.getElementById('root')).render(<App />);
   assert.equal(await stage.textContent(), "사용자 답변 대기");
   assert.equal(await option.isEnabled(), false);
   const retry = page.getByRole("button", { name: "같은 답변 다시 보내기" });
+  assert.equal(await borderWidth(option), "1px");
+  assert.equal(await borderWidth(sendText), "1px");
+  assert.equal(await borderWidth(retry), "2px");
   await page.evaluate(() => { window.replyMode = "delayed"; });
   await retry.click();
   await page.getByText("답변 저장 중…").waitFor();
   assert.equal(await retry.isEnabled(), false);
+  assert.equal(await borderWidth(retry), "1px");
   const [first, second] = await calls();
   assert.deepEqual(first, { workflowId: "job", approvalId: "approval-2", instructionId: "instruction-2", itemId: "format", replyId: first.replyId, value: { optionId: "csv" } });
   assert.ok(first.replyId);
@@ -297,12 +329,15 @@ createRoot(document.getElementById('root')).render(<App />);
   await page.evaluate(() => { window.resetQuestion(); window.showCurrent(); });
   const input = page.getByRole("textbox", { name: "직접 입력 답변" });
   await input.fill("   ");
+  assert.equal(await borderWidth(sendText), "1px");
   await sendText.click();
   await page.getByText("직접 입력 답변을 1~4,000자로 작성하세요.").waitFor();
   await input.fill("x".repeat(4001));
+  assert.equal(await borderWidth(sendText), "1px");
   await sendText.click();
   assert.equal((await calls()).length, 2);
   await input.fill("  TSV  ");
+  assert.equal(await borderWidth(sendText), "2px");
   await page.evaluate(() => { window.replyMode = "rejected"; });
   await sendText.click();
   await page.getByText("현재 승인 회차를 확인하세요.").waitFor();

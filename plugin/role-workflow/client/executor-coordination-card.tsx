@@ -4,6 +4,7 @@ import { useRpc, type PluginHostProps, type PluginTimelineItemProps } from "@get
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { answerCoordination, status, type CoordinationClick } from "../shared/contracts";
 import { coordinationAnswerValueSchema, type Item, type Key } from "../shared/executor-coordination";
+import { useActionEmphasis } from "./action-emphasis";
 
 export function coordinationIdentity({ workflowId, approvalId, instructionId, itemId }: Key) {
   return JSON.stringify([workflowId, approvalId, instructionId, itemId]);
@@ -40,13 +41,21 @@ type CardProps = {
   publication?: Publication;
   coordinationClick?: CoordinationClick;
   canAnswer?: boolean;
+  inTimeline?: boolean;
 };
+
+function hasRecommendation(label: string) {
+  const lower = label.toLowerCase();
+  if (["(추천)", "[추천]", "(recommended)"].some(marker => lower.startsWith(marker) || lower.endsWith(marker))) return true;
+  if (/(?:^|\s)(?:비|미|안)\s*추천$|^추천\s+(?:안(?:\s|함|해|됨|돼|하)|하지|않|없|아님)/.test(label)) return false;
+  return /(?:^|\s)추천$|^추천\s/.test(label);
+}
 
 function errorMessage(error: unknown) {
   return error instanceof Error && error.message ? error.message : String(error);
 }
 
-export function ExecutorCoordinationCard({ item, theme, refresh, publication, coordinationClick, canAnswer = true }: CardProps) {
+export function ExecutorCoordinationCard({ item, theme, refresh, publication, coordinationClick, canAnswer = true, inTimeline = false }: CardProps) {
   const answer = useRpc(answerCoordination);
   const inFlight = useRef(false);
   const [busy, setBusy] = useState(false);
@@ -60,6 +69,8 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
   const clickSupported = coordinationClick?.supported === true;
   const actionable = awaitingAnswer && clickSupported && canAnswer;
   const choiceDisabled = !actionable || busy || retry !== null;
+  const validDraft = inTimeline && !choiceDisabled && coordinationAnswerValueSchema.safeParse({ text: draft }).success;
+  const emphasize = useActionEmphasis(theme, inTimeline && actionable && !busy ? (retry ? "retry" : "answer") : null);
   const unsupported = awaitingAnswer && !clickSupported;
   const answerPending = payload.kind === "question" && (
     (open && accepted) || item.stage === "ready" || item.stage === "sent" || item.stage === "received"
@@ -147,7 +158,8 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
           {payload.options.map(option => (
             <Pressable key={option.id} accessibilityRole="button" accessibilityLabel={option.label}
               accessibilityHint={option.impact} disabled={choiceDisabled}
-              onPress={() => choose({ optionId: option.id })} style={[button, choiceDisabled && disabledStyle]}>
+              onPress={() => choose({ optionId: option.id })}
+              style={[button, choiceDisabled ? disabledStyle : emphasize(hasRecommendation(option.label))]}>
               <Text style={[text, { fontWeight: "600" }]}>{option.label}</Text>
               <Text style={muted}>{option.impact}</Text>
             </Pressable>
@@ -156,11 +168,11 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
             multiline editable={!choiceDisabled} value={draft} onChangeText={setDraft}
             style={[text, { borderColor: border, borderWidth: 1, borderRadius: 6, padding: 10 }, choiceDisabled && disabledStyle]} />
           <Pressable accessibilityRole="button" disabled={choiceDisabled}
-            onPress={() => choose({ text: draft })} style={[button, choiceDisabled && disabledStyle]}>
+            onPress={() => choose({ text: draft })} style={[button, choiceDisabled && disabledStyle, validDraft && emphasize()]}>
             <Text style={text}>직접 입력 답변 보내기</Text>
           </Pressable>
           {retry && (
-            <Pressable accessibilityRole="button" disabled={busy} onPress={() => void submit(retry)} style={button}>
+            <Pressable accessibilityRole="button" disabled={busy} onPress={() => void submit(retry)} style={[button, emphasize()]}>
               <Text style={text}>같은 답변 다시 보내기</Text>
             </Pressable>
           )}
@@ -226,7 +238,7 @@ function TimelineCoordination({ identity, workflowId, theme }: {
   const color = theme.colors.foreground;
   return (
     <View style={{ gap: 8 }}>
-      {entry && <ExecutorCoordinationCard {...entry} theme={theme} refresh={refresh} canAnswer={!error} />}
+      {entry && <ExecutorCoordinationCard {...entry} theme={theme} refresh={refresh} canAnswer={!error} inTimeline />}
       {(!entry || error) && (
         <Text accessibilityLiveRegion="polite" selectable style={{ color }}>{notice}</Text>
       )}

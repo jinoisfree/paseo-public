@@ -178,6 +178,9 @@ createRoot(document.getElementById('root')).render(<App />);
       await page.getByRole('button', { name: primary, exact: true }).waitFor();
       const read = await followUpButtons(page);
       assertFollowUpButtons(read, { stage, primary, width });
+      const borders = await page.getByTestId('follow-up-card').getByRole('button')
+        .evaluateAll(buttons => buttons.map(button => getComputedStyle(button).borderTop));
+      assert.deepEqual(borders, read.buttons.map(() => '1px solid rgb(170, 170, 170)'), 'dashboard keeps its own unaccented border');
       // Same shape as the dashboard's other buttons: the plan conversation button beside the card.
       const other = await page.evaluate(() => {
         const element = [...document.querySelectorAll('[data-testid="workflow-job"] [role="button"]')].find(b => b.textContent.startsWith('기획·설계·검증'));

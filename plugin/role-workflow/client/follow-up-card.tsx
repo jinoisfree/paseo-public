@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { Pressable, Text, View, type StyleProp, type TextStyle, type ViewStyle } from "react-native";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
+import { useActionEmphasis } from "./action-emphasis";
 import { followUpAction } from "../shared/contracts";
 import type { FollowUpView } from "../shared/follow-up";
 
@@ -31,9 +32,10 @@ const bordered: FollowUpButtonStyle = { button: { paddingHorizontal: 10, padding
  * Every choice carries the wait it was made for: `expect` when the caller pins one (a conversation card), otherwise
  * the view this card drew.
  */
-export function FollowUpCard({ id, view, onChanged, expect, onMessage, buttonStyle = bordered }: {
+export function FollowUpCard({ id, view, onChanged, expect, onMessage, buttonStyle = bordered, chatTheme }: {
   id: string; view: FollowUpView; onChanged?: () => void; expect?: FollowUpExpect; onMessage?: (message: string) => void;
   buttonStyle?: FollowUpButtonStyle;
+  chatTheme?: PluginTimelineItemProps["theme"];
 }) {
   const act = useRpc(followUpAction);
   const [busy, setBusy] = useState(false);
@@ -41,6 +43,11 @@ export function FollowUpCard({ id, view, onChanged, expect, onMessage, buttonSty
   const sending = useRef(false);
   const [message, setMessage] = useState("");
   const [confirm, setConfirm] = useState<"skip" | null>(null);
+  const [answered, setAnswered] = useState<string>();
+  const wait = `${id}:${view.generation}:${view.stage}:${view.hash}`;
+  const live = !["delivered", "canceled", "expired"].includes(view.stage);
+  const emphasize = useActionEmphasis(chatTheme,
+    chatTheme && live && !busy && answered !== wait ? `${wait}:${confirm ?? "choices"}` : null);
   const offered = ACTIONS[view.stage];
   const run = async (action: Action) => {
     if (sending.current) return;
@@ -48,6 +55,7 @@ export function FollowUpCard({ id, view, onChanged, expect, onMessage, buttonSty
     setBusy(true);
     try {
       const result = await act({ id, action, expect: expect ?? { generation: view.generation, stage: view.stage, hash: view.hash } });
+      if (chatTheme) setAnswered(result.ok ? wait : undefined);
       setMessage(result.ok ? "" : result.detail);
       onMessage?.(result.ok ? "" : result.detail);
       onChanged?.();
@@ -60,12 +68,11 @@ export function FollowUpCard({ id, view, onChanged, expect, onMessage, buttonSty
       setBusy(false);
     }
   };
-  const live = !["delivered", "canceled", "expired"].includes(view.stage);
   // Retry is also offered while the planner was asked again and answered without a plan (design-stage3 C-4).
   const retry = view.waiting === true && offered?.action !== "retry";
   // Cancel stays last and light; the offered action is the bold one.
   const button = (label: string, testID: string, onPress: () => void, weight: "700" | "400") => (
-    <Pressable accessibilityRole="button" testID={testID} disabled={busy} onPress={onPress} style={[buttonStyle.button, busy && { opacity: 0.5 }]}>
+    <Pressable accessibilityRole="button" testID={testID} disabled={busy} onPress={onPress} style={[buttonStyle.button, emphasize(), busy && { opacity: 0.5 }]}>
       <Text style={[buttonStyle.text, { fontWeight: weight }]}>{label}</Text>
     </Pressable>
   );

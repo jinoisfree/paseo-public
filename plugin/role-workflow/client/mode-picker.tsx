@@ -4,6 +4,7 @@ import { useRpc, type PluginTimelineItemProps } from "@getpaseo/plugin/client";
 import { z } from "zod";
 import { selectMode, status, workflowViewSchema } from "../shared/contracts";
 
+import { useActionEmphasis } from "./action-emphasis";
 import { DevelopmentStart } from "./development-start";
 import { screenStart } from "../shared/capabilities";
 import { modePickerCardSchema } from "../shared/timeline-cards";
@@ -29,6 +30,10 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [done, setDone] = useState(false);
+  const startScreen = screenStart({ contract });
+  const emphasize = useActionEmphasis(theme,
+    loaded && !startScreen && !busy && !done && workflow?.mode === "undecided" &&
+    !workflow.retired && workflow.status !== "completed" ? workflow.id : null);
   const c = theme.colors;
   const styles = useMemo(
     () => ({
@@ -58,7 +63,7 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
   );
   if (!loaded) return <View style={styles.box}><Text style={styles.muted}>진행 방식을 불러오는 중…</Text></View>;
   if (!workflow) return <Text style={styles.muted}>작업을 찾을 수 없습니다.</Text>;
-  if (screenStart({ contract })) return <DevelopmentStart workflow={workflow} theme={theme}
+  if (startScreen) return <DevelopmentStart workflow={workflow} theme={theme}
     onChanged={() => { void load().then(setWorkflow).catch(() => {}); }} />;
   return (
     <View style={styles.box}>
@@ -73,7 +78,7 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
               ...(contract >= 8 ? [["parallel", "병렬개발"] as const] : []),
             ] as const
           ).map(([mode, label]) => (
-            <Pressable key={mode} accessibilityRole="button" disabled={busy} onPress={() => void pick(mode)} style={styles.choice}>
+            <Pressable key={mode} accessibilityRole="button" disabled={busy} onPress={() => void pick(mode)} style={[styles.choice, emphasize()]}>
               <Text style={styles.text}>{label}</Text>
             </Pressable>
           ))}
