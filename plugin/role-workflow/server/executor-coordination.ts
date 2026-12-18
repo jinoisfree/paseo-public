@@ -1,3 +1,4 @@
+import { questionAdvice } from "../shared/recommendation";
 import { createHash } from "node:crypto";
 import { defineAgentTool } from "@getpaseo/plugin/server";
 import {
@@ -25,7 +26,7 @@ export function createCoordinationTools(handlers: CoordinationToolHandlers) {
   return {
     submit: defineAgentTool({
       name: "coordination_submit",
-      description: "승인 범위 안 보완·결과 요청 또는 사용자 선택 질문을 등록합니다. 항목을 저장하면 바로 반환합니다.",
+      description: "승인 범위 안 보완·결과 요청 또는 사용자 선택 질문을 등록합니다. 항목을 저장하면 바로 반환합니다. " + questionAdvice,
       input: coordinationSubmitSchema,
       execute: (input, { agent }) => coordinationTool(() => handlers.coordinationSubmit(agent.id, input)),
     }),

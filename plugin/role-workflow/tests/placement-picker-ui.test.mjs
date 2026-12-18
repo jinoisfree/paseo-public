@@ -22,7 +22,8 @@ window.__choose=async input=>{
   return {ok:!window.__fail,detail:window.__fail?'이미 정해졌습니다.':input.mode?'방식 선택 완료':input.placement==='wait'?'앞 작업이 끝나면 자동으로 시작합니다.':'따로 작업 공간에서 시작합니다.'};
 };
 const Card=location.search==='?mode'?ModePickerCard:PlacementPickerCard;
-createRoot(document.getElementById('root')).render(<Card item={{data:{workflowId:'task',number:7,title:'기존 작업'}}} theme={{colors:{foreground:'#111',foregroundMuted:'#555',border:'#bbb',statusWarning:'#e0a020'}}}/>);
+const advice=Card===PlacementPickerCard?[{group:'placement',optionId:'wait',reason:'이전 시작 화면 추천'}]:undefined;
+createRoot(document.getElementById('root')).render(<Card item={{data:{workflowId:'task',number:7,title:'기존 작업',advice}}} theme={{colors:{foreground:'#111',foregroundMuted:'#555',border:'#bbb',statusWarning:'#e0a020'}}}/>);
 `, resolveDir: root, loader: "tsx" },
     bundle: true, write: false, platform: "browser", format: "iife", jsx: "automatic",
     alias: { "react-native": "react-native-web", "@getpaseo/plugin/client/react-native": "react-native-web" },
@@ -50,6 +51,7 @@ createRoot(document.getElementById('root')).render(<Card item={{data:{workflowId
     await page.goto(url);
     await page.getByText("같은 폴더에서 다른 작업이 아직 진행 중이에요", { exact: true }).waitFor();
     assert.equal(await page.getByRole("button").count(), 2);
+    assert.equal(await page.getByText(/AI 추천|이전 시작 화면 추천/).count(), 0);
     await page.getByText("#7 기존 작업 작업이 이 폴더의 파일을 고치고 있어요. 두 작업이 같은 파일을 동시에 고치면 서로의 변경이 섞일 수 있어서, 어떻게 진행할지 골라 주세요.", { exact: true }).waitFor();
     await page.getByText("이 폴더의 복사본(Git worktree)을 따로 만들어 지금 바로 구현을 시작해요. 서로 섞이지 않지만, 사이드바에 줄이 하나 더 생기고, 끝나면 원래 폴더로 합치는 단계가 있어요. 그사이 앞 작업이 먼저 끝났다면 구현 담당이 그 변경까지 합쳐 겹친 곳을 정리하고, 다시 검증한 뒤 푸시해요. 어느 쪽 의도를 살릴지 판단이 필요할 때만 물어봐요.", { exact: true }).waitFor();
     await page.getByText("지금 화면(같은 작업 공간)에서 그대로 진행해요. #7 작업이 끝나면 자동으로 시작해요. 섞일 걱정은 없지만 그동안 기다려야 해요.", { exact: true }).waitFor();

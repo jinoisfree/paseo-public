@@ -8,6 +8,7 @@ import { BUILD_NAMES, METHOD_NAMES, startChoiceLabel, type StartChoice } from ".
 import { generalAgentLabel } from "../shared/general-agent";
 import { HALT_TEXT, reviewProgress } from "../shared/plan-review";
 import { pickerThinking } from "../shared/executor-picker";
+import type { AdviceList } from "../shared/recommendation";
 import { startFocus12, startMissing12, type StartFocus12Input, type StartPick } from "../shared/development-start-focus";
 import { PlanReviewPicker, usePickerOptions, type ReviewChoice } from "./executor-picker";
 
@@ -123,7 +124,31 @@ function Started12({ choice, workflow, theme, onChanged }: { choice: SavedChoice
   </View>;
 }
 
-type Props = { workflow: Workflow; theme: Theme; onChanged: () => void };
+type Props = { workflow: Workflow; theme: Theme; onChanged: () => void; advice?: AdviceList };
+
+/** Resolve implementation recommendations against this form's current branch and live catalog only. */
+export function startAdvice(advice: AdviceList | undefined, parents: Record<string, string | null | undefined>,
+  models: ExecutorModel[] | undefined, picks: Record<string, string | undefined>) {
+  if (!advice?.length) return;
+  const result: AdviceList[number][] = [];
+  for (const [group, selected] of Object.entries(parents)) {
+    const rows = advice.filter(a => a.group === group);
+    if (rows.length !== 1) return result;
+    result.push(rows[0]!);
+    if (rows[0]!.optionId !== selected) return result;
+  }
+  for (const [prefix, selected] of Object.entries(picks)) {
+    const rows = advice.filter(a => a.group === `${prefix}-model`);
+    if (rows.length !== 1) continue;
+    const row = rows[0]!;
+    const matches = models?.filter(m => row.optionId === "@only" || m.id === row.optionId);
+    if (matches?.length !== 1) continue;
+    const optionId = matches[0]!.id;
+    result.push({ ...row, optionId });
+    if (selected === optionId) result.push(...advice.filter(a => a.group === `${prefix}-thinking`));
+  }
+  return result.concat(advice.filter(a => a.group.startsWith("review-") || a.group === "placement"));
+}
 
 /** Contract 12 start screen: numbered boxes for 단독개발·병렬개발·교차개발, submitted once to `workflow.begin-development`. */
 export function DevelopmentStart12(props: Props) {
@@ -133,7 +158,7 @@ export function DevelopmentStart12(props: Props) {
   return <StartForm12 key={workflow.id} {...props} />;
 }
 
-function StartForm12({ workflow, theme, onChanged }: Props) {
+function StartForm12({ workflow, theme, onChanged, advice }: Props) {
   const begin = useRpc(beginDevelopment), brainstorm = useRpc(selectMode), readModels = useRpc(models);
   const [method, setMethod] = useState<Method | null>(null);
   const [draftScope, setDraftScope] = useState<string | null>(null);
@@ -195,7 +220,14 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
     placement,
   };
   const missing = startMissing12(focusInput);
-  const { styles, line, option, zone, action, emphasize } = usePickerOptions(theme, busy, startFocus12(focusInput));
+  const discussion = workflow.brainstorm || discussing;
+  const activeAdvice = discussion && !transition
+    ? advice?.filter(a => a.group === "start-transition").map(a => ({ ...a, group: "start-method" }))
+    : startAdvice(advice, {
+      "start-method": method,
+      ...(method === "cross" ? { "start-build": build, "model-provider": provider } : {}),
+    }, currentCatalog?.error ? undefined : currentCatalog?.models, { model: model?.model });
+  const { styles, line, option, zone, action, emphasize } = usePickerOptions(theme, busy, startFocus12(focusInput), activeAdvice);
   const scopeEmphasis = emphasize("start-scope", false, busy);
   const onReviewModel = useCallback((complete: boolean) => setReviewModelReady(complete), []);
 
@@ -235,10 +267,9 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
   };
 
   if (saved) return <Started12 choice={saved} workflow={workflow} theme={theme} onChanged={onChanged} />;
-  const discussion = workflow.brainstorm || discussing;
   if (discussion && !transition) return <View style={styles.box}>
     <Text style={styles.text}>브레인스토밍 중</Text>
-    {option("개발로 전환", false, () => setTransition(true))}
+    {option("개발로 전환", false, () => setTransition(true), "develop", false, "start-method")}
   </View>;
 
   // Boxes that are not shown take no number: the visible ones are numbered in screen order.
@@ -264,7 +295,7 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
   return <View style={styles.box} testID="development-start">
     {zone("start12-box-method", <Heading n={num.method} title="진행 방식" />, done.method, <>
       <View style={styles.row}>
-        {!discussion && option("브레인스토밍", false, () => void submit(null), "브레인스토밍", false, "start-method")}
+        {!discussion && option("브레인스토밍", false, () => void submit(null), "brainstorm", false, "start-method")}
         {(["solo", "parallel", "cross"] as const).map(m => noted(m,
           option(METHOD_NAMES[m], method === m, () => { if (method !== m) choose(m); }, m, false, "start-method"), methodNotes[m]))}
       </View>
@@ -306,10 +337,10 @@ function StartForm12({ workflow, theme, onChanged }: Props) {
     </>, status(done.model))}
     {shown.review && <PlanReviewPicker workflow={workflow} theme={theme} approval={null} choice={review} onChoice={setReview}
       onComplete={ignore} locked={false} disabled={busy} title={<Heading n={num.review} title="검증" />} emphasize={emphasize}
-      part="toggle" zoneTestID="start12-box-review" />}
+      part="toggle" zoneTestID="start12-box-review" advice={activeAdvice} />}
     {shown.reviewModel && <PlanReviewPicker workflow={workflow} theme={theme} approval={null} choice={review} onChoice={setReview}
       onComplete={onReviewModel} locked={false} disabled={busy} title={<Heading n={num.reviewModel} title="검증 모델" />} emphasize={emphasize}
-      part="model" zoneTestID="start12-box-review-model" />}
+      part="model" zoneTestID="start12-box-review-model" advice={activeAdvice} />}
     {zone("start12-box-start", <Heading n={num.start} title="시작" />, startDone, <>
       {method === "cross"
         ? line("다른 작업과 겹칠 때", (["worktree", "wait"] as const).map(p => option(placementNames[p], p === placement, () => setPlacement(p), p, false, "placement")))

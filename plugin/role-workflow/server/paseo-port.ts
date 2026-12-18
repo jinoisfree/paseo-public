@@ -954,8 +954,8 @@ export function createPort(
     async placementPicker(agentId, workflowId, blocker, generation) {
       await appendTimelineCard(getApi(), agentId, `role-workflow-placement-picker:${workflowId}${generation === undefined ? "" : `:${generation}`}`, "placement-picker", { workflowId, ...blocker });
     },
-    async modePicker(agentId, workflowId) {
-      await appendTimelineCard(getApi(), agentId, `role-workflow-mode-picker:${workflowId}`, "mode-picker", { workflowId });
+    async modePicker(agentId, workflowId, advice) {
+      await appendTimelineCard(getApi(), agentId, `role-workflow-mode-picker:${workflowId}`, "mode-picker", { workflowId, ...(advice?.length ? { advice } : {}) });
     },
     async compact(id, messageId) {
       const agent = getApi().agents.ref(id);

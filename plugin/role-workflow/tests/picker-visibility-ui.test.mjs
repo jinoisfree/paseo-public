@@ -20,6 +20,8 @@ test('picker card shows numbered steps, why the start button is off, and filled 
   const bundle = await build({ stdin: { contents: `
 import React,{useState} from 'react';import {createRoot} from 'react-dom/client';import {ExecutorPicker} from './client/executor-picker';
 import {AccessibilityInfo} from 'react-native';
+import {PlanReviewPicker,usePickerOptions} from './client/executor-picker';
+import {pickerFocus} from './shared/executor-picker';
 window.motionReads=0;
 const readMotion=AccessibilityInfo.isReduceMotionEnabled.bind(AccessibilityInfo);
 AccessibilityInfo.isReduceMotionEnabled=()=>readMotion().then(value=>{window.motionReads++;return value;});
@@ -36,7 +38,23 @@ window.review=async input=>{window.calls.push(input);window.w={...window.w,revie
 window.cancel=async()=>({ok:true,detail:'취소'});
 const theme=q.has('plain')?{colors:{foreground:'#ddd',foregroundMuted:'#aaa',border:'#555'}}:{colors:{surface0:'#111',surface1:'#181818',surface2:'#222',border:'#555',foreground:'#eee',foregroundMuted:'#aaa',accent:'#3366ff',accentForeground:'#ffffff',statusSuccess:'#22aa55',statusWarning:'#e0a020',statusDanger:'#d33'}};
 function App(){const[w,setW]=useState(window.w);window.update=()=>setW({...window.w});document.body.style.background=theme.colors.surface0??'#fff';return <ExecutorPicker workflow={w} theme={theme} onChanged={window.update} placementDefault="ask"/>;}
-window.root=createRoot(document.getElementById('root'));window.root.render(<App/>);
+function Review(){
+  const [choice,setChoice]=useState({enabled:null,provider:null,model:'',thinking:null});
+  const focus=pickerFocus({reviewRequired:true,localReview:choice.enabled,reviewProvider:choice.provider,reviewModel:choice.model,reviewThinking:choice.thinking});
+  const {emphasize}=usePickerOptions(theme,false,focus);
+  const advice=[{group:'review-toggle',optionId:'on',reason:'독립 검토 필요'},
+    {group:'review-provider',optionId:'claude',reason:'다른 제품으로 검토'},
+    {group:'review-model',optionId:'@only',reason:'유일한 검증 후보'},
+    {group:'review-thinking',optionId:'high',reason:'변경 범위 확인'}];
+  window.clearThinking=()=>setChoice({...choice,thinking:null});
+  return <PlanReviewPicker workflow={window.w} theme={theme} choice={choice} onChoice={setChoice}
+    onComplete={()=>{}} title="검증" emphasize={emphasize} locked={false} advice={advice}/>;
+}
+if(q.has('advice')){
+  const options=window.options;
+  window.options=async()=>{const result=await options();result.providers[0].models.push({id:'second',label:'Second',reason:q.has('many')?null:'사용 불가'});return result;};
+}
+window.root=createRoot(document.getElementById('root'));window.root.render(q.has('advice')?<Review/>:<App/>);
 `, resolveDir: path.resolve(import.meta.dirname, '..'), loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic', alias: { 'react-native': 'react-native-web' },
     plugins: [{ name: 'sdk', setup(b) { b.onResolve({ filter: /^@getpaseo\/plugin(?:\/client)?$/ }, a => ({ path: a.path, namespace: 'sdk' }));
       b.onLoad({ filter: /.*/, namespace: 'sdk' }, a => ({ contents: a.path.endsWith('/client') ? "export const useRpc=c=>c.name==='workflow.models'?window.models:c.name==='workflow.review-options'?window.options:c.name==='workflow.select-plan-review'?window.review:c.name==='workflow.cancel-implementation-reservation'?window.cancel:c.name==='workflow.control'?window.recheck:window.choose;" : "export const defineRpc=x=>x;" })); } }] });
@@ -185,6 +203,37 @@ window.root=createRoot(document.getElementById('root'));window.root.render(<App/
   };
   const colors = locator => locator.evaluateAll(elements => elements.map(el => getComputedStyle(el).borderColor));
   const names = locator => locator.allTextContents();
+  for (const many of [true, false]) {
+    const page = await browser.newPage({ reducedMotion: 'reduce' });
+    await page.goto(`http://127.0.0.1:${server.address().port}?advice${many ? '&many' : ''}`);
+    const badge = page.getByText('AI 추천', { exact: true });
+    const button = name => page.getByRole('button', { name, exact: true });
+    const check = async (name, reason) => {
+      await page.getByText(reason, { exact: true }).waitFor();
+      assert.equal(await badge.count(), 1);
+      assert.deepEqual(await colors(button(name)), ['rgb(34, 170, 85)']);
+    };
+    await check('검증 받기', '독립 검토 필요');
+    assert.deepEqual(await colors(button('검증 안 함')), [warning]);
+    await button('검증 받기').click();
+    await check('Claude Code', '다른 제품으로 검토');
+    await button('Claude Code').click();
+    if (many) {
+      assert.equal(await badge.count(), 0);
+      assert.deepEqual(await colors(page.getByTestId('picker-focus')), [warning, warning]);
+    } else {
+      await check('Other reviewer', '유일한 검증 후보');
+      assert.equal(await button('Second · 사용 불가').isDisabled(), true);
+      await button('Other reviewer').click();
+      assert.equal(await badge.count(), 0);
+      await page.evaluate(() => window.clearThinking());
+      await check('Review high (기본)', '변경 범위 확인');
+    }
+    await button('검증 안 함').click();
+    assert.equal(await badge.count(), 0);
+    assert.deepEqual(await page.evaluate(() => window.calls), []);
+    await page.close();
+  }
   for (const width of [390, 1280]) for (const reducedMotion of ['no-preference', 'reduce']) {
     const page = await browser.newPage({ viewport: { width, height: 1000 }, reducedMotion });
     const errors = []; page.on('pageerror', e => errors.push(e.message));

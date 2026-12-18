@@ -1,3 +1,4 @@
+import { readAdvice, type Advice } from "../shared/recommendation";
 import { isFullOid } from "../shared/git-oid";
 import type { DelegatedChildQuery, DelegatedChildObservation } from "./delegated-children";
 import { delegatedExecutionSchema, startChoiceSchema, startSelectionSchema, type StartChoice, type StartSelection } from "../shared/development-start";
@@ -777,7 +778,7 @@ export interface WorkflowPort {
    */
   ensureWaitCard?(agentId: string, card: WaitCard): Promise<boolean>;
   /** Posts the work-mode card into an undecided conversation. */
-  modePicker?(agentId: string, workflowId: string): Promise<void>;
+  modePicker?(agentId: string, workflowId: string, advice?: Advice[]): Promise<void>;
   placementPicker?(agentId: string, workflowId: string, blocker: { number: number; title: string }, generation?: number): Promise<void>;
   send(id: string, prompt: string, messageId: string): Promise<void>;
   readDeliveryTurn?: ReadDeliveryTurn;
@@ -3187,7 +3188,8 @@ export class WorkflowEngine {
         (screenStart(w) || !workflowRequestedMode(w, userText(request || goal)))
       ) {
         w.modePickerPosted = true;
-        void this.port.modePicker?.(agentId, w.id).catch(() => {});
+        const advice = screenStart(w) && !failed && !canceled ? readAdvice(text) : [];
+        void this.port.modePicker?.(agentId, w.id, ...(advice.length ? [advice] : [])).catch(() => {});
       }
       if (w.contract >= 6 && !screenStart(w) && w.mode === "undecided") {
         const requested = workflowRequestedMode(w, userText(request || goal));

@@ -217,6 +217,55 @@ createRoot(document.getElementById('root')).render(<App />);
     assert.deepEqual(await chat.evaluate(() => window.calls.map(call => call.value)), [{ optionId: "format-4" }]);
     assert.equal(await buttons.count(), 0);
   });
+  await t.test("AI advice belongs to one open choice and never selects an answer", async t => {
+    const options = [
+      { id: "csv", label: "CSV (추천)", impact: "표로 저장됩니다.\n추천 이유: 스프레드시트에서 바로 열 수 있습니다." },
+      { id: "json", label: "JSON", impact: "계층을 보존합니다." },
+    ];
+    const chat = await browser.newPage({ viewport: { width: 390, height: 800 } });
+    t.after(() => chat.close());
+    await chat.addInitScript(options => {
+      if (location.search === "?duplicate") {
+        options[1] = { id: "json", label: "JSON (추천)", impact: "계층을 보존합니다.\n추천 이유: 유연합니다." };
+      }
+      window.questionOptions = options;
+    }, options);
+    await chat.clock.install({ time: new Date("2026-11-14T00:00:00Z") });
+    await chat.clock.pauseAt(new Date("2026-11-14T00:00:01Z"));
+    await chat.goto(`http://127.0.0.1:${server.address().port}`);
+    const csv = chat.getByRole("button", { name: "CSV (추천)", exact: true });
+    const badge = chat.getByText("AI 추천", { exact: true });
+    const color = () => csv.evaluate(el => getComputedStyle(el).borderColor);
+    await csv.waitFor();
+    assert.equal(await badge.count(), 1);
+    assert.ok(await csv.getByText("표로 저장됩니다.", { exact: true }).isVisible());
+    assert.ok(await csv.getByText("추천 이유: 스프레드시트에서 바로 열 수 있습니다.", { exact: true }).isVisible());
+    assert.equal(await color(), "rgb(0, 119, 0)");
+    await chat.clock.runFor(600);
+    assert.equal(await color(), "rgb(170, 170, 170)");
+    await chat.clock.runFor(600);
+    assert.equal(await color(), "rgb(0, 119, 0)");
+    assert.deepEqual(await chat.evaluate(() => window.calls), []);
+    await chat.getByRole("button", { name: "JSON", exact: true }).click();
+    await chat.getByText("기록된 답변 · JSON").waitFor();
+    assert.equal(await badge.count(), 0);
+    assert.deepEqual(await chat.evaluate(() => window.calls.map(call => call.value)), [{ optionId: "json" }]);
+    await chat.reload();
+    await csv.waitFor();
+    await chat.evaluate(() => window.showOld());
+    await chat.getByText("이전 승인 질문").waitFor();
+    assert.equal(await badge.count(), 0);
+    await chat.evaluate(() => window.showCurrent());
+    await csv.waitFor();
+    await chat.getByRole("textbox").fill("다른 형식");
+    await chat.getByRole("button", { name: "직접 입력 답변 보내기" }).click();
+    await chat.getByText("기록된 답변 · 다른 형식").waitFor();
+    assert.deepEqual(await chat.evaluate(() => window.calls.map(call => call.value)), [{ text: "다른 형식" }]);
+    await chat.goto(`http://127.0.0.1:${server.address().port}/?duplicate`);
+    await csv.waitFor();
+    assert.equal(await badge.count(), 0);
+    assert.equal(await color(), "rgb(187, 85, 0)");
+  });
   const page = await browser.newPage({ viewport: { width: 390, height: 800 } });
   page.setDefaultTimeout(10_000);
   const errors = [];

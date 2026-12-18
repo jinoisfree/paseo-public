@@ -63,7 +63,7 @@ export function ModePickerCard({ item, theme }: PluginTimelineItemProps<z.infer<
   );
   if (!loaded) return <View style={styles.box}><Text style={styles.muted}>진행 방식을 불러오는 중…</Text></View>;
   if (!workflow) return <Text style={styles.muted}>작업을 찾을 수 없습니다.</Text>;
-  if (startScreen) return <DevelopmentStart workflow={workflow} theme={theme}
+  if (startScreen) return <DevelopmentStart workflow={workflow} theme={theme} advice={item.data.advice}
     onChanged={() => { void load().then(setWorkflow).catch(() => {}); }} />;
   return (
     <View style={styles.box}>

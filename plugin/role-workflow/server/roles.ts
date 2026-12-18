@@ -1,3 +1,4 @@
+import { questionAdvice, startAdviceInstruction } from "../shared/recommendation";
 import { agentRulesBlock } from "./rules";
 import type { WorkflowRole } from "../shared/assignment";
 import { BRANCH_GUIDE, CODEX_QUESTION_TOOL, FEDERATED_ONLY, WRITE_EDIT_RULE, automationBlock, planReviewProtocol, stripManagedBlocks } from "./protocol";
@@ -101,7 +102,7 @@ export function appendRoleInstructions(
 
   // Reapplying the plugin replaces its own block, preserving the caller's instructions.
   const original = (existing ?? "").replace(BLOCK, "").trim();
-  const block = `${START}\n${options.gated ? `${FEDERATED_ONLY}\n` : ""}${instructions}${asks}\n${END}`;
+  const block = `${START}\n${options.gated ? `${FEDERATED_ONLY}\n` : ""}${instructions}${asks}${role === "execute" && automated && (options.contract ?? 0) >= 10 ? "\n" + questionAdvice : ""}\n${END}`;
   return original ? `${original}\n\n${block}` : block;
 }
 
@@ -165,6 +166,7 @@ export function composeCurrentPrompt(
   if (contract === 11) currentChoice = mode === "undecided"
     ? "첫 선택은 호스트의 개발 시작 화면에서 받는다. 방식이나 담당자를 질문 도구로 다시 묻지 않는다. 시작 지시가 도착할 때까지 구현하지 않는다. 브레인스토밍을 선택하면 규칙 15-design-guide 5절에 따라 논의하고, 개발로 전환할 때 시작 화면을 사용한다."
     : "호스트가 시작 화면에서 확정한 방식, 담당자, 범위를 적용한다. 방식을 다시 묻지 않는다.";
+  if (contract === 11 && mode === "undecided") currentChoice += "\n" + startAdviceInstruction(11);
   const version = contract === 11 ? 6 : contract >= 8 ? 5 : 4;
   const modeBlock = `<paseo-work-mode-v${version}>
 ${currentChoice}
@@ -187,6 +189,7 @@ ${contract >= 8 ? "병렬개발: 연합개발과 같다. 목적은 겹치지 않
 function composeStartPrompt12(provider: string, existing: string | undefined, rulesReadme: string | null, trailing: string) {
   const modeBlock = `<paseo-work-mode-v7>
 첫 선택은 호스트의 개발 시작 화면에서 받는다. 진행 방식·모델·검증을 질문 도구로 다시 묻지 않는다. 호스트의 시작 지시가 도착할 때까지 제품 파일을 바꾸지 않는다. 브레인스토밍을 선택하면 규칙 15-design-guide 5절에 따라 파일을 바꾸지 않고 논의·조사하고, 개발로 전환할 때 시작 화면을 사용한다.
+${startAdviceInstruction(12)}
 진행 방식은 호스트 메시지의 '진행 방식:' 표지가 정한다. 그 방식의 절만 따르고 다른 방식의 절은 적용하지 않는다.
 단독개발: 이 대화가 처음 설정한 모델·추론으로 조사·구현·자체 점검·커밋까지 직접 한다. 계획 검증과 상태 블록 인계는 없고 아래 paseo-role-workflow-v1, paseo-automation-v1 블록을 적용하지 않는다. 푸시 승인을 요청할 때만 '푸시대상:' 줄 또는 status input과 pushTargets를 담은 상태 블록을 쓰며, 그 상태 블록의 next는 이 대화 자신의 다음 행동이다.
 병렬개발: 이 대화가 계획을 세우고, 호스트가 시작 지시에서 알려 주는 하나의 모델·추론으로 같은 제품의 하위 에이전트를 갈래마다 만들어 동시에 구현하게 한 뒤, 이 대화가 직접 통합·전체 점검·커밋한다. ${BRANCH_GUIDE}. 각 하위 에이전트 지시에 '${WRITE_EDIT_RULE}'를 넣는다. 호스트는 하위 에이전트를 추적하지 않는다. 받을 다른 담당이 없으므로 상태 블록 next는 이 대화 자신의 다음 행동이다.

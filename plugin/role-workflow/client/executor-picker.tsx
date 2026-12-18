@@ -11,6 +11,7 @@ import { type executorPickerCardSchema, REVIEW_LOCKED, firstPlanGated, picksExec
 import type { SubagentChoice, subagentPlanSchema } from "../shared/subagent-plan";
 import type { WorkflowProvider } from "../shared/assignment";
 import { screenStart } from "../shared/capabilities";
+import type { AdviceList } from "../shared/recommendation";
 
 export type ReviewChoice = { enabled: boolean | null; provider: WorkflowProvider | null; model: string; thinking: string | null };
 
@@ -34,10 +35,15 @@ type Workflow = Parameters<typeof picksExecutor>[0] & {
 };
 const PROVIDERS: [WorkflowProvider, string][] = [["codex", "Codex"], ["claude", "Claude Code"]];
 
-type Emphasis = (target: FocusTarget | undefined, selected: boolean, disabled: boolean) => { testID?: string; style?: ViewStyle };
+type Emphasis = (target: FocusTarget | undefined, selected: boolean, disabled: boolean, recommended?: boolean) => { testID?: string; style?: ViewStyle };
+
+function uniqueAdvice(advice: AdviceList | undefined, group: FocusTarget) {
+  const matches = advice?.filter(entry => entry.group === group);
+  return matches?.length === 1 ? matches[0] : undefined;
+}
 
 /** Shared rows, selection emphasis, labels, step boxes and action buttons for both pickers. */
-export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus: FocusTarget | null = null, inheritedEmphasis?: Emphasis) {
+export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean, focus: FocusTarget | null = null, advice?: AdviceList, inheritedEmphasis?: Emphasis) {
   const highlight = useActionEmphasis(theme, busy || inheritedEmphasis ? null : focus);
   const c = theme.colors;
   const colors = useMemo(
@@ -60,17 +66,25 @@ export function usePickerOptions(theme: PluginHostProps["theme"], busy: boolean,
     }),
     [c, colors],
   );
-  const emphasize: Emphasis = inheritedEmphasis ?? ((target, selected, disabled) =>
+  const emphasize: Emphasis = inheritedEmphasis ?? ((target, selected, disabled, recommended) =>
     target && focus === target && !selected && !disabled && !busy
-      ? { testID: "picker-focus", style: highlight() }
+      ? { testID: "picker-focus", style: highlight(recommended) }
       : {});
-  const option = (label: string, on: boolean, press: () => void, key = label, disabled = false, target?: FocusTarget) => (
-    <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: on }} disabled={busy || disabled}
-      testID={emphasize(target, on, busy || disabled).testID}
-      onPress={press} style={[on ? styles.chosen : styles.choice, emphasize(target, on, busy || disabled).style]}>
+  const option = (label: string, on: boolean, press: () => void, key = label, disabled = false, target?: FocusTarget) => {
+    const entry = target && uniqueAdvice(advice, target);
+    const recommended = entry?.optionId === key;
+    const emphasis = emphasize(target, on, busy || disabled, recommended);
+    const button = <Pressable key={key} accessibilityRole="button" accessibilityState={{ selected: on }} disabled={busy || disabled}
+      testID={emphasis.testID} onPress={press} style={[on ? styles.chosen : styles.choice, emphasis.style]}>
       <Text style={on ? styles.chosenText : disabled ? styles.muted : styles.text}>{on ? "✓ " : ""}{label}</Text>
-    </Pressable>
-  );
+    </Pressable>;
+    if (!recommended || !emphasis.style) return button;
+    return <View key={key} style={{ gap: 3, maxWidth: "100%", alignItems: "flex-start" }}>
+      {button}
+      <Text style={{ color: colors.success, fontWeight: "bold" }}>AI 추천</Text>
+      <Text style={styles.text}>{entry.reason}</Text>
+    </View>;
+  };
   /** A selection row with its muted lead label. */
   const line = (label: string, children: ReactNode) => (
     <View style={styles.line}><Text style={styles.label}>{label}</Text><View style={[styles.row, { flex: 1 }]}>{children}</View></View>
@@ -257,10 +271,10 @@ function SinglePicker({ workflow, theme, onChanged, placementDefault = "ask" }: 
  * `part` splits the box in two that share `choice`: "toggle" asks whether to review and completes once that is answered,
  * "model" picks the reviewer's product, model and thinking and is shown only while the review is on. "all" is both in one box.
  */
-export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, locked, disabled = false, part = "all", zoneTestID = "plan-review-picker" }: {
+export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice, onChoice, onComplete, title, emphasize, advice, locked, disabled = false, part = "all", zoneTestID = "plan-review-picker" }: {
   workflow: Workflow; approval: Workflow["heldApproval"]; theme: PluginHostProps["theme"]; onChanged?: () => void;
   choice: ReviewChoice; onChoice: (choice: ReviewChoice) => void; onComplete: (complete: boolean) => void; title: ReactNode; emphasize?: Emphasis; disabled?: boolean;
-  locked: boolean; part?: "all" | "toggle" | "model"; zoneTestID?: string;
+  locked: boolean; part?: "all" | "toggle" | "model"; zoneTestID?: string; advice?: AdviceList;
 }) {
   const read = useRpc(reviewOptions), choose = useRpc(selectPlanReview);
   const [catalog, setCatalog] = useState<Awaited<ReturnType<typeof read>> | null>(null);
@@ -291,7 +305,23 @@ export function PlanReviewPicker({ workflow, approval, theme, onChanged, choice,
   const complete = locked || enabled === false || savedMatch || !!(enabled && provider && selected && !selected.reason && thinking !== null);
   const done = part === "toggle" ? locked || enabled !== null : complete;
   useEffect(() => onComplete(done), [done, onComplete]);
-  const { styles, option, line, zone } = usePickerOptions(theme, busy || disabled, null, emphasize);
+  const reviewAdvice = [];
+  const toggleAdvice = uniqueAdvice(advice, "review-toggle");
+  if (toggleAdvice) reviewAdvice.push(toggleAdvice);
+  if (enabled && toggleAdvice?.optionId === "on") {
+    const product = uniqueAdvice(advice, "review-provider");
+    if (product) reviewAdvice.push(product);
+    if (product?.optionId === provider && catalog?.providers.some(p => p.provider === provider && !p.reason)) {
+      const candidate = uniqueAdvice(advice, "review-model");
+      const eligible = models.filter(m => !m.reason && (candidate?.optionId === "@only" || candidate?.optionId === m.id));
+      if (candidate && eligible.length === 1) {
+        reviewAdvice.push({ ...candidate, optionId: eligible[0].id });
+        const effort = uniqueAdvice(advice, "review-thinking");
+        if (effort && model === eligible[0].id) reviewAdvice.push(effort);
+      }
+    }
+  }
+  const { styles, option, line, zone } = usePickerOptions(theme, busy || disabled, null, reviewAdvice, emphasize);
   const extra = async () => {
     if (!approval) return;
     setBusy(true);

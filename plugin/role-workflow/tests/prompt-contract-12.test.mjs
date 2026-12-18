@@ -1,3 +1,4 @@
+import { questionAdvice, startAdviceInstruction } from "../shared/recommendation.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -60,7 +61,12 @@ test("REQ-DS2-D1-T1 contract 12 system prompts and the undecided header equal th
   const actual = [...await systemPrompts12(t), ...Object.entries(await undecidedContext12(t))];
   for (const [key, text] of actual) {
     assert.equal(typeof BASE[key], "string", key);
-    assert.equal(text, BASE[key], key);
+    let expected = BASE[key];
+    if (key.startsWith("system/12/planner/"))
+      expected = expected.replace(/첫 선택은 호스트의 개발 시작 화면[^\n]*/u, line => line + "\n" + startAdviceInstruction(12));
+    if (key === "system/12/managed/execute")
+      expected = expected.replace("</paseo-role-workflow-v1>", questionAdvice + "\n</paseo-role-workflow-v1>");
+    assert.equal(text, expected, key);
   }
   assert.equal(actual.length, 9);
   // The host messages (message/12/...) are compared by tests/prompt-contract-12-messages.test.mjs.

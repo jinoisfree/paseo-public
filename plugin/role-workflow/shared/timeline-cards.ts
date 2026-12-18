@@ -1,8 +1,9 @@
+import { adviceSchema } from "./recommendation";
 import { z } from "zod";
 import { generalCardSchema } from "./general-agent";
 import { executorPickerCardSchema } from "./executor-picker";
 import { coordinationKeySchema } from "./executor-coordination";
-export const modePickerCardSchema = z.object({ workflowId: z.string() }).strict();
+export const modePickerCardSchema = z.object({ workflowId: z.string(), advice: z.array(adviceSchema).max(20).optional() }).strict();
 export const placementPickerCardSchema = z.object({ workflowId: z.string(), number: z.number(), title: z.string() }).strict();
 export const coordinationCardSchema = coordinationKeySchema;
 /** A follow-up review waiting for the user. The card reads the current state; these values pin the wait it was posted for. */

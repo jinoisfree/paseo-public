@@ -5,11 +5,12 @@ import { useRpc, type PluginHostProps } from "@getpaseo/plugin/client";
 import type { z } from "zod";
 import { currentDelegationSupport, models, selectMode, selectPlanReview, startDevelopment, type ExecutorModel, type workflowViewSchema } from "../shared/contracts";
 import type { StartSelection } from "../shared/development-start";
+import type { AdviceList } from "../shared/recommendation";
 import { generalAgentLabel } from "../shared/general-agent";
 import { pickerThinking } from "../shared/executor-picker";
 import { startFocus, startMissing, type StartFocusInput, type StartPick } from "../shared/development-start-focus";
 import { PlanReviewPicker, usePickerOptions, type ReviewChoice } from "./executor-picker";
-import { DevelopmentStart12 } from "./development-start-12";
+import { DevelopmentStart12, startAdvice } from "./development-start-12";
 
 type Workflow = z.input<typeof workflowViewSchema>;
 type Theme = PluginHostProps["theme"];
@@ -72,7 +73,7 @@ function Started({ selection, workflow, theme, onChanged }: { selection: StartSe
   </View>;
 }
 
-type Props = { workflow: Workflow; theme: Theme; onChanged: () => void };
+type Props = { workflow: Workflow; theme: Theme; onChanged: () => void; advice?: AdviceList };
 
 export function DevelopmentStart(props: Props) {
   const { workflow } = props;
@@ -82,7 +83,7 @@ export function DevelopmentStart(props: Props) {
   return <StartForm key={workflow.id} {...props} />;
 }
 
-function StartForm({ workflow, theme, onChanged }: Props) {
+function StartForm({ workflow, theme, onChanged, advice }: Props) {
   const start = useRpc(startDevelopment), brainstorm = useRpc(selectMode), readModels = useRpc(models);
   const [mode, setMode] = useState<Mode | null>(null);
   const [location, setLocation] = useState<Location | null>(null);
@@ -153,7 +154,14 @@ function StartForm({ workflow, theme, onChanged }: Props) {
     placement,
   };
   const missing = startMissing(focusInput);
-  const { styles, line, option, zone, action, emphasize } = usePickerOptions(theme, busy, startFocus(focusInput));
+  const discussion = workflow.brainstorm || discussing;
+  const activeAdvice = discussion && !transition
+    ? advice?.filter(a => a.group === "start-transition").map(a => ({ ...a, group: "start-mode" }))
+    : startAdvice(advice, {
+      "start-mode": mode, "start-location": location,
+      ...(location === "separate" ? { "start-provider": provider } : {}),
+    }, currentCatalog?.error ? undefined : currentCatalog?.models, { worker: worker?.model, branch: branch?.model });
+  const { styles, line, option, zone, action, emphasize } = usePickerOptions(theme, busy, startFocus(focusInput), activeAdvice);
   const scopeEmphasis = emphasize("start-scope", false, busy);
 
   const select = (value: Mode | null) => {
@@ -204,17 +212,16 @@ function StartForm({ workflow, theme, onChanged }: Props) {
   };
 
   if (saved) return <Started selection={saved} workflow={workflow} theme={theme} onChanged={onChanged} />;
-  const discussion = workflow.brainstorm || discussing;
   if (discussion && !transition) return <View style={styles.box}>
     <Text style={styles.text}>브레인스토밍 중</Text>
-    {option("개발로 전환", false, () => setTransition(true))}
+    {option("개발로 전환", false, () => setTransition(true), "develop", false, "start-mode")}
   </View>;
   return <View style={styles.box} testID="development-start">
     {!mode && <>
       <Text style={styles.text}>진행 방식을 선택하세요</Text>
       <View style={styles.row}>
-        {!discussion && option("브레인스토밍", false, () => void submit(null), "브레인스토밍", false, "start-mode")}
-        {(["simple", "single", "parallel"] as const).map(m => option(modeNames[m], false, () => select(m), modeNames[m], false, "start-mode"))}
+        {!discussion && option("브레인스토밍", false, () => void submit(null), "brainstorm", false, "start-mode")}
+        {(["simple", "single", "parallel"] as const).map(m => option(modeNames[m], false, () => select(m), m, false, "start-mode"))}
       </View>
     </>}
     {mode && <>
@@ -242,7 +249,7 @@ function StartForm({ workflow, theme, onChanged }: Props) {
           {mode === "parallel" && modelFields("모든 갈래의 하위 에이전트", branch, setBranch)}
         </>}
         <PlanReviewPicker workflow={workflow} theme={theme} approval={null} choice={review} onChoice={setReview}
-          onComplete={setReviewReady} locked={false} disabled={busy} title="구현 전 계획 검증" emphasize={emphasize} />
+          onComplete={setReviewReady} locked={false} disabled={busy} title="구현 전 계획 검증" emphasize={emphasize} advice={activeAdvice} />
         {line("다른 작업과 겹칠 때", (["worktree", "wait"] as const).map(p => option(placementNames[p], p === placement, () => setPlacement(p), p, false, "placement")))}
       </>}
       {!busy && !ready && missing.length > 0 && <Text style={styles.todo} testID="start-missing">{`먼저 고를 것: ${missing.join(", ")}`}</Text>}

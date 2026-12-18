@@ -1,3 +1,4 @@
+import { questionAdvice, startAdviceInstruction } from "../shared/recommendation.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
@@ -183,7 +184,12 @@ test("REQ-DS0-01.AC-01-T1 contract 11 system prompts equal the ed6d0d4 capture",
   const actual = await systemPrompts(t);
   for (const [key, text] of actual) {
     assert.equal(typeof BASE[key], "string", key);
-    assert.equal(text, BASE[key], key);
+    let expected = BASE[key];
+    if (key.startsWith("system/11/planner/"))
+      expected = expected.replace(/첫 선택은 호스트의 개발 시작 화면[^\n]*/u, line => line + "\n" + startAdviceInstruction(11));
+    if (key === "system/11/managed/execute")
+      expected = expected.replace("</paseo-role-workflow-v1>", questionAdvice + "\n</paseo-role-workflow-v1>");
+    assert.equal(text, expected, key);
   }
   assert.equal(actual.length, 8);
   const expected = Object.keys(BASE).filter((key) => key.startsWith("system/"));

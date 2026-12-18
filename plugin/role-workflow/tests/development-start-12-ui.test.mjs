@@ -16,6 +16,7 @@ let server, browser, url;
 before(async () => {
   const bundle = await build({ stdin: { contents: `
 import React,{useState} from 'react';import {createRoot} from 'react-dom/client';import {DevelopmentStart} from './client/development-start';
+import {ModePickerCard,modePickerCardSchema} from './client/mode-picker';
 import {AccessibilityInfo} from 'react-native';
 window.motionReads=0;
 const readMotion=AccessibilityInfo.isReduceMotionEnabled.bind(AccessibilityInfo);
@@ -33,6 +34,7 @@ window.reviewHold=q.has('reviewHold');
 window.reviewResult={ok:q.get('review')!=='fail',detail:q.get('review')==='fail'?'준비 중':'요청함'};
 let catalogFailures=Number(q.get('catalogFail')??0);
 const handlers={
+  'workflow.status':async()=>({workflows:[window.w]}),
   'workflow.models':async({provider})=>{window.calls.push({rpc:'workflow.models',input:{provider}});
     if(catalogFailures>0){catalogFailures--;throw new Error('목록 읽기 실패');}return {models:catalogs[provider],error:null};},
   // The review model has a catalog default thinking, so picking it fills the thinking too.
@@ -75,7 +77,14 @@ if(q.get('scenario')==='passed')Object.assign(window.w,{mode:'federated',status:
 if(q.get('scenario')==='solo')Object.assign(window.w,{mode:'federated',status:'active',startChoice:{...started,method:'solo',model:null,review:null},
   planReview:{stage:'off',round:0,maxRounds:20,error:''}});
 const theme={colors:{surface0:'#111',surface1:'#181818',surface2:'#222',border:'#555',foreground:'#eee',foregroundMuted:'#aaa',accent:'#3366ff',accentForeground:'#ffffff',statusSuccess:'#22aa55',statusWarning:'#e0a020',statusDanger:'#d33'}};
-function App(){const[w]=useState(window.w);return <DevelopmentStart workflow={w} theme={theme} onChanged={()=>{}}/>;}
+function App(){
+  const[w]=useState(window.w);
+  if(q.has('advice')){
+    const data=modePickerCardSchema.parse({workflowId:w.id,advice:JSON.parse(q.get('advice'))});
+    return <ModePickerCard item={{data}} theme={theme}/>;
+  }
+  return <DevelopmentStart workflow={w} theme={theme} onChanged={()=>{}}/>;
+}
 window.root=createRoot(document.getElementById('root'));window.root.render(<App/>);
 `, resolveDir: path.resolve(import.meta.dirname, '..'), loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic', alias: { 'react-native': 'react-native-web' },
     plugins: [{ name: 'sdk', setup(b) { b.onResolve({ filter: /^@getpaseo\/plugin(?:\/client(?:\/react-native)?)?$/ }, a => ({ path: a.path, namespace: 'sdk' }));
@@ -124,6 +133,77 @@ const open = async query => {
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const calls = page => page.evaluate(() => window.calls.filter(call => call.rpc !== 'workflow.models'));
 const fillScope = (page, text = '  시험 범위  ') => page.getByTestId('start12-box-method').getByRole('textbox', { name: '요청 범위' }).fill(text);
+
+test('T2 contract 12 shows a single active recommendation, resolves unique models and respects alternate picks', async () => {
+  const advice = [
+    ['start-method', 'cross'], ['start-build', 'single'], ['model-provider', 'claude'],
+    ['model-model', '@only'], ['model-thinking', 'max'], ['review-toggle', 'on'],
+    ['review-provider', 'claude'], ['review-model', '@only'], ['placement', 'wait'],
+  ].map(([group, optionId]) => ({ group, optionId, reason: group + ' 이유' }));
+  const { page, box, errors } = await open(new URLSearchParams({ advice: JSON.stringify(advice) }));
+  const badge = page.getByText('AI 추천', { exact: true });
+  const pick = async (section, label, group) => {
+    await box(section).getByText(group + ' 이유', { exact: true }).waitFor();
+    assert.equal(await badge.count(), 1);
+    const choice = button(box(section), label);
+    assert.equal(await choice.evaluate(el => getComputedStyle(el).borderTopColor), SUCCESS);
+    await choice.click();
+  };
+  await pick('method', '교차개발', 'start-method');
+  assert.equal(await badge.count(), 0);
+  await fillScope(page);
+  await pick('build', '단일모델구현', 'start-build');
+  await pick('model', 'Claude Code', 'model-provider');
+  await pick('model', 'Writer', 'model-model');
+  await pick('model', 'Max', 'model-thinking');
+  await pick('review', '검증 받기', 'review-toggle');
+  await pick('review-model', 'Claude Code', 'review-provider');
+  await pick('review-model', 'Reviewer', 'review-model');
+  await pick('start', '앞 작업이 끝나면 시작', 'placement');
+  assert.equal(await badge.count(), 0);
+  await button(box('method'), '병렬개발').click();
+  await expectFocus(page, ['model/Writer'], 'same model on another method');
+  assert.equal(await badge.count(), 0);
+  assert.deepEqual(await calls(page), []);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('T2 contract 12 transition recommendation is confined to the brainstorming screen', async () => {
+  const advice = [{ group: 'start-transition', optionId: 'develop', reason: '논의를 마쳤습니다.' }];
+  const { page, box, errors } = await open(new URLSearchParams({ advice: JSON.stringify(advice) }));
+  await button(box('method'), '브레인스토밍').click();
+  await page.getByText('논의를 마쳤습니다.', { exact: true }).waitFor();
+  const develop = button(page, '개발로 전환');
+  assert.equal(await develop.evaluate(el => getComputedStyle(el).borderTopColor), SUCCESS);
+  await develop.click();
+  await button(box('method'), '단독개발').waitFor();
+  assert.equal(await page.getByText('AI 추천').count(), 0);
+  assert.deepEqual(await calls(page), [{ rpc: 'workflow.select-mode', input: { id: 'fresh', mode: 'brainstorm' } }]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test('T2 contract 12 ignores ambiguous and unknown models and their dependent thinking', async () => {
+  for (const optionId of ['@only', 'missing']) {
+    const advice = [
+      { group: 'start-method', optionId: 'parallel', reason: '병렬 구현' },
+      { group: 'model-model', optionId, reason: '모델 추천' },
+      { group: 'model-thinking', optionId: 'high', reason: '추론 추천' },
+    ];
+    const { page, box, errors } = await open(new URLSearchParams({ planner: 'codex', advice: JSON.stringify(advice) }));
+    await button(box('method'), '병렬개발').click();
+    await fillScope(page);
+    await expectFocus(page, ['model/Builder', 'model/Other'], 'ambiguous or absent');
+    assert.equal(await page.getByText('AI 추천').count(), 0);
+    await button(box('model'), 'Builder').click();
+    await expectFocus(page, ['model/Low', 'model/High'], 'unresolved parent');
+    assert.equal(await page.getByText('AI 추천').count(), 0);
+    assert.deepEqual(await calls(page), []);
+    assert.deepEqual(errors, []);
+    await page.close();
+  }
+});
 
 test('U1-a the visible boxes and their numbers follow the method, hidden boxes take no number', { timeout: 120000 }, async () => {
   const { page, errors, box } = await open('planner=claude');

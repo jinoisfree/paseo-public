@@ -40,7 +40,7 @@ window.rpc=new Proxy(handlers,{get:(target,name)=>target[name]??(async input=>{w
 window.w={id:'fresh',contract:11,mode:'undecided',status:'active',startScope:'',turns:0,heldApproval:null,
   plannerAgent:{provider:q.get('planner')??'claude',model:'planner',thinking:'high'}};
 const theme={colors:{surface0:'#111',surface1:'#181818',surface2:'#222',border:'#555',foreground:'#eee',foregroundMuted:'#aaa',accent:'#3366ff',accentForeground:'#ffffff',statusSuccess:'#22aa55',statusWarning:'#e0a020',statusDanger:'#d33'}};
-function App(){const[w]=useState(window.w);return <DevelopmentStart workflow={w} theme={theme} onChanged={()=>{}}/>;}
+function App(){const[w]=useState(window.w);return <DevelopmentStart workflow={w} theme={theme} advice={window.advice} onChanged={()=>{}}/>;}
 window.root=createRoot(document.getElementById('root'));window.root.render(<App/>);
 `, resolveDir: path.resolve(import.meta.dirname, '..'), loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic', alias: { 'react-native': 'react-native-web' },
     plugins: [{ name: 'sdk', setup(b) { b.onResolve({ filter: /^@getpaseo\/plugin(?:\/client(?:\/react-native)?)?$/ }, a => ({ path: a.path, namespace: 'sdk' }));
@@ -92,6 +92,54 @@ const open = async (query, options = {}) => {
 };
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const enabled = (page, name) => waitUntil(page, name => [...document.querySelectorAll('[role="button"]')].some(el => el.innerText === name && el.getAttribute('aria-disabled') !== 'true'), name, `${name} enabled`);
+
+test('T2 contract 11 recommendations follow delegated choices and disappear on a simple start', async () => {
+  const { page, errors, form, go } = await open('support=yes', { reducedMotion: 'reduce' });
+  await page.addInitScript(() => {
+    window.advice = [
+      { group: 'start-mode', optionId: 'single', reason: '구현을 한 담당자에게 맡깁니다.' },
+      { group: 'start-location', optionId: 'separate', reason: '구현 기록을 분리합니다.' },
+      { group: 'start-provider', optionId: 'claude', reason: '해당 제품에서 구현합니다.' },
+      { group: 'worker-model', optionId: '@only', reason: '사용할 수 있는 모델이 하나입니다.' },
+    ];
+  });
+  await go();
+  const badge = form.getByText('AI 추천', { exact: true });
+  const check = async (label, reason) => {
+    await form.getByText(reason, { exact: true }).waitFor();
+    assert.equal(await badge.count(), 1);
+    assert.equal(await button(form, label).evaluate(el => getComputedStyle(el).borderTopColor), SUCCESS);
+  };
+  await expectFocus(page, ['브레인스토밍', '단순 개발', '위임 개발(단일)', '위임 개발(병렬)'], 'original labels');
+  await check('위임 개발(단일)', '구현을 한 담당자에게 맡깁니다.');
+  await button(form, '위임 개발(단일)').click();
+  const scope = form.getByRole('textbox', { name: '요청 범위' });
+  assert.equal(await badge.count(), 0);
+  await scope.fill('시험 범위');
+  await check('별도 구현 대화', '구현 기록을 분리합니다.');
+  await button(form, '별도 구현 대화').click();
+  await check('Claude Code', '해당 제품에서 구현합니다.');
+  await button(form, 'Claude Code').click();
+  await check('Writer', '사용할 수 있는 모델이 하나입니다.');
+  await button(form, '취소').click();
+  await button(form, '위임 개발(병렬)').click();
+  await scope.fill('시험 범위');
+  await expectFocus(page, ['현재 대화', '별도 구현 대화'], 'alternate branch');
+  assert.equal(await badge.count(), 0);
+  await button(form, '취소').click();
+  await button(form, '단순 개발').click();
+  await scope.fill('시험 범위');
+  assert.equal(await badge.count(), 0);
+  assert.deepEqual(await page.evaluate(() => window.calls), []);
+  await button(form, '개발 시작').click();
+  await page.getByTestId('development-start-saved').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.calls), [{ rpc: 'workflow.start-development', input: { id: 'fresh', selection: {
+    scope: '시험 범위', mode: 'simple', requestId: 'fresh', location: 'current', workerChoice: null,
+    branchDefault: null, reviewChoice: null, placement: 'wait',
+  } } }]);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
 
 test('SFB-01.AC-03-T1 the blinking row follows the screen order, moves on each pick and comes back when a row is reset', { timeout: 120000 }, async () => {
   const { page, errors, form, go } = await open('support=yes&planner=claude');

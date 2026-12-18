@@ -4,6 +4,7 @@ import { useRpc, type PluginHostProps, type PluginTimelineItemProps } from "@get
 import { TextInput } from "@getpaseo/plugin/client/react-native";
 import { answerCoordination, status, type CoordinationClick } from "../shared/contracts";
 import { coordinationAnswerValueSchema, type Item, type Key } from "../shared/executor-coordination";
+import { adviceSchema } from "../shared/recommendation";
 import { useActionEmphasis } from "./action-emphasis";
 
 export function coordinationIdentity({ workflowId, approvalId, instructionId, itemId }: Key) {
@@ -51,6 +52,20 @@ function hasRecommendation(label: string) {
   return /(?:^|\s)추천$|^추천\s/.test(label);
 }
 
+// Undefined keeps the original label-only card behavior. Null means ambiguous or invalid advice.
+function readQuestionAdvice(options: Extract<Item["payload"], { kind: "question" }>["options"]) {
+  const withReason = options.filter(option => /^\s*추천 이유:/m.test(option.impact));
+  if (!withReason.length) return undefined;
+  const marked = options.filter(option => hasRecommendation(option.label));
+  if (withReason.length !== 1 || marked.length !== 1 || marked[0] !== withReason[0]) return null;
+  const option = withReason[0];
+  const parts = option.impact.split(/^\s*추천 이유:/m);
+  if (parts.length !== 2) return null;
+  const impact = parts[0].trim();
+  const reason = adviceSchema.shape.reason.safeParse(parts[1]);
+  return impact && reason.success ? { option, impact, reason: reason.data } : null;
+}
+
 function errorMessage(error: unknown) {
   return error instanceof Error && error.message ? error.message : String(error);
 }
@@ -69,6 +84,7 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
   const clickSupported = coordinationClick?.supported === true;
   const actionable = awaitingAnswer && clickSupported && canAnswer;
   const choiceDisabled = !actionable || busy || retry !== null;
+  const advice = payload.kind === "question" && !choiceDisabled ? readQuestionAdvice(payload.options) : null;
   const validDraft = inTimeline && !choiceDisabled && coordinationAnswerValueSchema.safeParse({ text: draft }).success;
   const emphasize = useActionEmphasis(theme, inTimeline && actionable && !busy ? (retry ? "retry" : "answer") : null);
   const unsupported = awaitingAnswer && !clickSupported;
@@ -159,9 +175,20 @@ export function ExecutorCoordinationCard({ item, theme, refresh, publication, co
             <Pressable key={option.id} accessibilityRole="button" accessibilityLabel={option.label}
               accessibilityHint={option.impact} disabled={choiceDisabled}
               onPress={() => choose({ optionId: option.id })}
-              style={[button, choiceDisabled ? disabledStyle : emphasize(hasRecommendation(option.label))]}>
+              style={[button, choiceDisabled ? disabledStyle : emphasize(
+                advice === undefined ? hasRecommendation(option.label) : advice?.option === option
+              )]}>
               <Text style={[text, { fontWeight: "600" }]}>{option.label}</Text>
-              <Text style={muted}>{option.impact}</Text>
+              <Text style={muted}>{advice?.option === option ? advice.impact : option.impact}</Text>
+              {advice?.option === option && (
+                <>
+                  <Text style={[text, { alignSelf: "flex-start", borderWidth: 1, borderRadius: 5,
+                    borderColor: theme.colors.statusSuccess ?? "#16a34a", paddingHorizontal: 5, marginVertical: 4, fontWeight: "600" }]}>
+                    AI 추천
+                  </Text>
+                  <Text style={text}>{`추천 이유: ${advice.reason}`}</Text>
+                </>
+              )}
             </Pressable>
           ))}
           <TextInput accessibilityLabel="직접 입력 답변" placeholder="직접 입력 답변" placeholderTextColor={foregroundMuted}

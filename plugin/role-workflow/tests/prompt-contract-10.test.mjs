@@ -1,3 +1,4 @@
+import { questionAdvice } from "../shared/recommendation.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
@@ -58,7 +59,9 @@ test("REQ-25.AC-01-T1 contract 10 managed and current prompts equal the 8b9be06 
         provider,
         env: { ...MANAGED, PASEO_ROLE_WORKFLOW_ROLE: role, PASEO_ROLE_WORKFLOW_CONTRACT: "10" },
       });
-      assert.equal(text, PROMPT_BASE_10[key], key);
+      const base = PROMPT_BASE_10[key];
+      const expected = role === "execute" ? base.replace("</paseo-role-workflow-v1>", questionAdvice + "\n</paseo-role-workflow-v1>") : base;
+      assert.equal(text, expected, key);
       compared++;
     }
   for (const mode of ["undecided", "general", "federated"])
