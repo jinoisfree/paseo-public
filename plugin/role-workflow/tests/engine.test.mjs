@@ -740,10 +740,16 @@ test("thinking choice overrides settings only for a new executor", async (t) => 
   await g.engine.configure({ ...(await g.engine.settings()), executorThinking: "medium" });
   await g.finish("planner", "p", "plan");
   assert.equal(g.created[0].member.config.thinkingOptionId, "medium");
+  // A saved empty thinking still means the model default.
   const h = await fixture(t);
+  await h.engine.configure({ ...(await h.engine.settings()), executorThinking: "" });
   await h.finish("planner", "p", "plan");
   assert.equal(Object.hasOwn(h.created[0].member.config, "thinkingOptionId"), false);
   assert.match(h.sent[0].prompt, /모델 기본값/);
+  // Untouched settings use the recommended medium.
+  const i = await fixture(t);
+  await i.finish("planner", "p", "plan");
+  assert.equal(i.created[0].member.config.thinkingOptionId, "medium");
 });
 test("thinking creation errors persist and resume restores model and thinking settings", async (t) => {
   const f = await fixture(t);

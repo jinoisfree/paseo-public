@@ -29,8 +29,8 @@ test('U2 public recommendations supply missing settings and null assignment from
   for (const provider of ['claude', 'codex']) {
     assert.deepEqual(executorDefaults(null, provider), executorDefaults(settings, provider));
   }
-  assert.deepEqual(executorDefaults(null, 'claude'), {model:'claude', thinking:'', mode:'bypassPermissions'});
-  assert.deepEqual(executorDefaults(null, 'codex'), {model:'codex', thinking:'', mode:'full-access'});
+  assert.deepEqual(executorDefaults(null, 'claude'), {model:'claude', thinking:'medium', mode:'bypassPermissions'});
+  assert.deepEqual(executorDefaults(null, 'codex'), {model:'codex', thinking:'medium', mode:'full-access'});
 });
 
 test('explicit saved settings survive the recommendation change', () => {
@@ -40,6 +40,9 @@ test('explicit saved settings survive the recommendation change', () => {
   assert.equal(settings.claudeCompression,null);assert.equal(settings.codexCompression,'threshold');
   assert.equal(settings.maxCycles,5);assert.equal(settings.maxTurns,30);
   assert.equal(settings.executorMode,'auto');assert.equal(settings.claudeExecutorMode,'acceptEdits');
+  // A saved empty thinking keeps meaning 'model default' after the medium recommendation.
+  const kept = settingsSchema.parse({executorThinking:'', claudeExecutorThinking:''});
+  assert.equal(kept.executorThinking,'');assert.equal(kept.claudeExecutorThinking,'');
 });
 
 test('invalid recommended JSON fails schema validation and operating profiles preserve owner choices', async () => {
