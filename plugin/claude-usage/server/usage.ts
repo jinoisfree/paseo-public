@@ -138,7 +138,7 @@ export function createClaudeUsage({
       const canonicalHome = await realpath(home);
       if (await realpath(script) !== join(canonicalHome, "airport/modules/claude-launcher/launcher.py") ||
           await realpath(helper) !== join(canonicalHome, "airport/modules/claude_usage_runtime.py")) return;
-      return { command, stamp: digest("configuration", configured) };
+      return { command, env: configured.env ?? {}, stamp: digest("configuration", configured) };
     } catch {
       return;
     }
@@ -216,10 +216,19 @@ export function createClaudeUsage({
     input: inputSchema,
     async discover(scope: UsageScope): Promise<UsageAccount[]> {
       if (scope.kind === "session" && scope.provider !== "claude") return [];
-      const launch = launchSchema.safeParse((scope as { launch?: unknown }).launch);
+      const given = (scope as { launch?: unknown }).launch;
       const config = await configuredLaunch();
-      if (!config || !launch.success || !await matches(launch.data, config.command)) return [];
-      const env = scope.kind === "session" ? scope.env : launch.data.env;
+      if (!config) return [];
+      let launchEnv: Env;
+      if (given === undefined && scope.kind === "global") {
+        // Paseo 0.21+ sends the host scope without the provider launch; the verified config is the same source.
+        launchEnv = config.env;
+      } else {
+        const launch = launchSchema.safeParse(given);
+        if (!launch.success || !await matches(launch.data, config.command)) return [];
+        launchEnv = launch.data.env;
+      }
+      const env = scope.kind === "session" ? scope.env : launchEnv;
       if (!directAnthropic(env) || !await sameHome(env)) return [];
       const parsedId = runIdSchema.safeParse(env[runVariable]);
       const runId = scope.kind === "session" && parsedId.success ? parsedId.data : null;

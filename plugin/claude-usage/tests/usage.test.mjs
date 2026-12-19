@@ -82,6 +82,41 @@ test("T2 forwards the effective launch's home spelling and distinguishes omissio
   assert.equal(seen[1].env.CLAUDE_SECURESTORAGE_CONFIG_DIR, "");
 });
 
+test("T7 a host scope without a launch (Paseo 0.21+) uses the verified configured launcher", async (t) => {
+  const seen = [];
+  const f = await fixture(t, { read: async (python, _helper, env, runId) => {
+    seen.push({ python, env, runId });
+    return { status: "ready", accountKey, token, expires: null };
+  } });
+  await writeFile(join(f.home, "config.json"), JSON.stringify({
+    agents: { providers: { claude: {
+      command: [f.launch.command, f.launch.args[0]], env: { CLAUDE_CONFIG_DIR: join(f.home, "claude-home") },
+    } } },
+  }));
+  const [account] = await f.source.discover({ kind: "global" });
+  assert.equal(account.key, accountKey);
+  assert.equal(seen[0].python, f.launch.command);
+  assert.equal(seen[0].runId, null);
+  assert.equal(seen[0].env.CLAUDE_CONFIG_DIR, join(f.home, "claude-home"));
+  assert.equal((await f.source.fetch(account.input)).status, "available");
+  assert.deepEqual(await f.source.discover({ kind: "session", provider: "claude", env: {} }), []);
+});
+
+test("T7 a host scope without a launch stays empty for foreign endpoints, other homes, or other launchers", async (t) => {
+  const f = await fixture(t, { read: async () => assert.fail("unsupported configuration never selects credentials") });
+  const write = (claude) => writeFile(join(f.home, "config.json"), JSON.stringify({ agents: { providers: { claude } } }));
+  const command = [f.launch.command, f.launch.args[0]];
+  for (const claude of [
+    { command, env: { ANTHROPIC_BASE_URL: "https://example.invalid" } },
+    { command, env: { PASEO_HOME: "/different-home" } },
+    { command, enabled: false },
+    { command: [f.launch.command, join(f.home, "other.py")] },
+  ]) {
+    await write(claude);
+    assert.deepEqual(await f.source.discover({ kind: "global" }), []);
+  }
+});
+
 test("T1/T4 changed selection between discovery and fetch and older sessions send zero requests", async (t) => {
   let selectedToken = token;
   let readCount = 0;

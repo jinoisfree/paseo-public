@@ -26,6 +26,11 @@ class ClaudeUsageStateTests(unittest.TestCase):
         self.vault.parent.mkdir()
         self.run = str(uuid.uuid4())
         self.token = 'fixture-oauth-token-A'
+        # Never read this machine's real CLI login from tests.
+        self.real_default_login = usage.default_cli_login
+        default_login = patch.object(usage, 'default_cli_login', return_value=None)
+        self.default_login = default_login.start()
+        self.addCleanup(default_login.stop)
 
     def lookup(self, env=None, run_id=None, **kwargs):
         return usage.lookup({'PASEO_HOME': str(self.home), **(env or {})}, run_id, self.home, **kwargs)
@@ -86,6 +91,38 @@ class ClaudeUsageStateTests(unittest.TestCase):
                 reads = security.call_count
                 self.assertEqual(self.lookup(run_id=self.run), {'status': 'unverified'})
                 self.assertEqual(security.call_count, reads)
+
+    def test_T8_vault_setup_token_reads_usage_through_the_default_cli_login(self):
+        self.set_vault(service='fixture-service', account='fixture-account')
+        cli = {'status': 'ready', 'token': 'fixture-cli-token', 'expires': 9, 'accountKey': 'c' * 64}
+        self.default_login.return_value = cli
+        usage.record_launch(self.run, self.token, home=self.home)
+        with patch.object(launcher, 'claude_keychain_password', return_value=self.token):
+            self.assertEqual(self.lookup(), cli)
+            # The session is still proven by the vault token it launched with.
+            self.assertEqual(self.lookup(run_id=self.run), cli)
+        with patch.object(launcher, 'claude_keychain_password', return_value='fixture-oauth-token-B'):
+            self.assertEqual(self.lookup(run_id=self.run), {'status': 'unverified'})
+        for missing in [None, ValueError('bad login')]:
+            with self.subTest(missing=missing):
+                self.default_login.return_value, self.default_login.side_effect = (
+                    (None, missing) if isinstance(missing, Exception) else (missing, None))
+                with patch.object(launcher, 'claude_keychain_password', return_value=self.token):
+                    self.assertEqual(self.lookup()['token'], self.token)
+
+    def test_T8_default_cli_login_uses_the_unsuffixed_stock_service(self):
+        seen = []
+        def read(service, account, **_):
+            seen.append(service)
+            return json.dumps({'claudeAiOauth': {'accessToken': self.token, 'expiresAt': 5}})
+        with patch.object(usage.sys, 'platform', 'darwin'):
+            self.assertEqual(self.real_default_login(keychain=read, home=self.home)['token'], self.token)
+        self.assertEqual(seen, ['Claude Code-credentials'])
+        with patch.object(usage.sys, 'platform', 'linux'):
+            (self.home/'.claude').mkdir()
+            (self.home/'.claude/.credentials.json').write_text(
+                json.dumps({'claudeAiOauth': {'accessToken': 'fixture-file-token', 'expiresAt': 5}}))
+            self.assertEqual(self.real_default_login(keychain=read, home=self.home)['token'], 'fixture-file-token')
 
     def test_T2_denied_selected_keychain_does_not_fall_back(self):
         self.set_vault(service='fixture-service', account='fixture-account')

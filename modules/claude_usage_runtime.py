@@ -192,6 +192,25 @@ def oauth_record(raw, account_key):
     return {'status': 'ready', 'token': oauth['accessToken'], 'expires': expires, 'accountKey': account_key}
 
 
+def default_cli_login(*, keychain=None, home=None):
+    # The stock CLI login (no CLAUDE_CONFIG_DIR) keeps its Keychain service unsuffixed.
+    user = os.environ.get('USER') or pwd.getpwuid(os.getuid()).pw_name
+    env = {'CLAUDE_CONFIG_DIR': str(Path(home or Path.home())/'.claude'), 'CLAUDE_SECURESTORAGE_CONFIG_DIR': '',
+           'USER': user}
+    return cli_login(env, keychain=keychain or launcher_runtime.claude_keychain_password)
+
+
+def usage_credential(result):
+    # A vault setup-token never expires and carries only user:inference; the usage API needs
+    # user:profile. The owner chose (2026-12-19) to read usage from the stock CLI login instead.
+    if result.get('expires') is not None:
+        return result
+    try:
+        return default_cli_login() or result
+    except (OSError, ValueError, AttributeError, TypeError, KeyError):
+        return result
+
+
 def lookup(env, run_id, home, *, now=None):
     # The launcher spelling determines the CLI service only after it is bound to this install.
     # Vault and receipt access below stays anchored to the helper's canonical installation home.
@@ -227,11 +246,14 @@ def lookup(env, run_id, home, *, now=None):
                 if (not result or not hmac.compare_digest(expected, proof(key, run_id, result['token']))
                         or current_proof() != expected or state_key(directory) != key):
                     return {'status': 'unverified'}
-                return result
+                return usage_credential(result)
         except (OSError, ValueError):
             return {'status': 'unverified'}
     try:
-        return selected() or cli_login(env) or {'status': 'missing'}
+        vault = selected()
+        if vault:
+            return usage_credential(vault)
+        return cli_login(env) or {'status': 'missing'}
     except (OSError, ValueError, AttributeError, TypeError):
         return {'status': 'denied'}
 
