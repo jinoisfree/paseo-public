@@ -201,7 +201,7 @@ export class FollowUpReview {
     return contents;
   }
 
-  private async reviewPrompt(w: Workflow, f: FollowUp, version: FollowUpVersion, round: number): Promise<string> {
+  private async reviewPrompt(f: FollowUp, version: FollowUpVersion, round: number): Promise<string> {
     const folder = path.join(this.host.vault(), version.folder);
     return `후속 계획을 읽기 전용으로 검증하세요. 파일·커밋·푸시 금지.\n검토 세대: ${f.generation}\n회차: ${round}/${f.maxRounds}\nplanHash: ${version.hash}\n작업 문서: ${path.dirname(f.path)}\n기록 파일: ${f.path}\n` +
       `계획 고정 사본: ${path.join(folder, "plan.md")}\n계획 본문(summary·handoff·next 포함):\n${version.text}\n` +
@@ -282,7 +282,7 @@ export class FollowUpReview {
       return;
     }
     f.stage = "saved";
-    f.pending = this.reviewPending(w, version, await this.reviewPrompt(w, f, version, f.round + 1));
+    f.pending = this.reviewPending(w, version, await this.reviewPrompt(f, version, f.round + 1));
     this.proceed(w, `후속 계획 재검토 요청을 저장했습니다 (${f.round}/${f.maxRounds})`);
   }
 

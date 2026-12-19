@@ -17,6 +17,16 @@ test("standalone advice only, malformed or ambiguous suggestions do not block th
   assert.match(questionAdvice, /label.*추천.*impact.*추천 이유/);
 });
 
+test("advice ignores indented examples and respects fence lengths across CRLF lines", () => {
+  for (const marker of ["~~~~", "````"]) {
+    const example = ["\t" + marker + "json", marker.slice(1), tag(row)].join("\r\n");
+    assert.deepEqual(readAdvice(example), []);
+    const actual = { ...row, optionId: "worktree" };
+    assert.deepEqual(readAdvice([example, marker + marker[0], tag(actual), ""].join("\r\n")), [actual]);
+  }
+  assert.deepEqual(readAdvice("```inline```\n" + tag(row)), [row]);
+});
+
 for (const contract of [11, 12]) {
   test(`contract ${contract} planner advice reaches the start card once without selecting anything`, async t => {
     const f = await fixture(t, { contract, mode: "undecided" });

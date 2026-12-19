@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { proseLines } from "./fences";
 
 export const adviceSchema = z.object({
   group: z.string().trim().min(1).max(80),
@@ -19,16 +20,9 @@ export function startAdviceInstruction(contract: number) {
 
 /** Only a standalone line from the planner, never quoted examples or fenced code. */
 export function readAdvice(text: string): Advice[] {
-  let fence = "";
   let body: string | undefined;
-  for (const line of text.split(/\r?\n/)) {
-    const marker = /^ {0,3}(`{3,}|~{3,})/.exec(line)?.[1];
-    if (marker) {
-      if (!fence) fence = marker;
-      else if (marker.startsWith(fence) && line.trim() === marker) fence = "";
-      continue;
-    }
-    if (fence || !line.startsWith("<paseo-advice>")) continue;
+  for (const { line } of proseLines(text, "display")) {
+    if (!line.startsWith("<paseo-advice>")) continue;
     if (body !== undefined || line.length > 8192 || !line.endsWith("</paseo-advice>")) return [];
     body = line.slice("<paseo-advice>".length, -"</paseo-advice>".length);
   }

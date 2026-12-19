@@ -50,6 +50,34 @@ class OwnerSchemaTests(unittest.TestCase):
         value = copy.deepcopy(policy); value['roleWorkflow'] = {'claudeCompression': None}
         validate_owner('policy', value)
 
+    def test_policy_threshold_bounds_and_private_errors(self):
+        policy = json.loads((PRESETS / 'examples/policy.example.json').read_text())
+        valid = (0.05, 0.9)
+        invalid = (10**400, -(10**400), True, False, float('inf'), float('-inf'),
+                   float('nan'), 0.049, 0.901)
+        for threshold in valid + invalid:
+            for field, settings in (
+                ('threshold', {'threshold': threshold}),
+                ('claudeCompression', {'claudeCompression': {
+                    'threshold': threshold, 'oneMillionTokenLimit': 1000000}}),
+            ):
+                with self.subTest(field=field, threshold=threshold):
+                    policy['roleWorkflow'] = settings
+                    if threshold in valid:
+                        validate_owner('policy', policy)
+                    else:
+                        with self.assertRaises(ValueError) as error:
+                            validate_owner('policy', policy)
+                        self.assertTrue(str(error.exception).startswith(f'$.roleWorkflow.{field}:'))
+                        self.assertNotIn(str(threshold), str(error.exception))
+
+    def test_number_preserves_integer_precision_for_range_checks(self):
+        limit = 10**400
+        schema = {'type': 'number', 'maximum': limit}
+        validate_schema(limit, schema)
+        with self.assertRaisesRegex(ValueError, '최댓값'):
+            validate_schema(limit + 1, schema)
+
     def test_schema_dialect_does_not_silently_ignore_constraints(self):
         with self.assertRaisesRegex(ValueError, '지원하지 않는'):
             validate_schema('x', {'unsupported': True})

@@ -1,5 +1,4 @@
 """Paseo 전용 설비 실행. 다른 도구의 프로세스·인증·기록에는 손대지 않는다."""
-import datetime
 import fcntl
 import json
 import os
@@ -171,8 +170,9 @@ class Service:
             if remaining <= 0:
                 return False
             try:
-                data = json.loads(self.command('daemon', 'status', '--json', check=False, timeout=min(STATUS_TIMEOUT, remaining)).stdout)
-            except (OSError, ValueError, subprocess.SubprocessError, TypeError):
+                status = self.command('daemon', 'status', '--json', check=False, timeout=min(STATUS_TIMEOUT, remaining))
+                data = json.loads(status.stdout) if status.returncode == 0 else None
+            except (OSError, ValueError, subprocess.SubprocessError, TypeError, RecursionError):
                 data = None
             if isinstance(data, dict) and data.get('daemonVersion') == version:
                 return True
@@ -187,7 +187,10 @@ class Service:
         path = entry.get('path') if isinstance(entry, dict) else None
         if not isinstance(path, str) or not path:
             return None
-        script = Path(path).parents[1]/'scripts/setup.py'
+        parents = Path(path).parents
+        if len(parents) < 2:
+            return None
+        script = parents[1]/'scripts/setup.py'
         return script if script.is_file() else None
 
     def setup_failures(self, script, name):
@@ -197,13 +200,31 @@ class Service:
         try:
             result = self.runner([sys.executable, str(script), name, '--json'], capture_output=True, text=True, timeout=VERIFY_TIMEOUT, env=env)
             data = json.loads(result.stdout)
-            if not isinstance(data, dict):
-                raise ValueError('shape')
-            if name == 'check':
-                return [str(row['key']) for row in data['differences']]
-            return [str(row['key']) for row in data['checks'] if row.get('ok') is False and row.get('blocking')]
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        except (OSError, ValueError, TypeError, RecursionError, subprocess.SubprocessError):
             return [name+':error']
+        field = 'differences' if name == 'check' else 'checks'
+        rows = data.get(field) if isinstance(data, dict) else None
+        if not isinstance(rows, list):
+            return [name+':error']
+        failures = []
+        invalid = False
+        for row in rows:
+            key = row.get('key') if isinstance(row, dict) else None
+            if not isinstance(key, str) or not key.strip():
+                invalid = True
+                continue
+            if name == 'doctor':
+                ok, blocking = row.get('ok'), row.get('blocking', True)
+                if not isinstance(ok, bool) or not isinstance(blocking, bool):
+                    invalid = True
+                    continue
+                if ok or not blocking:
+                    continue
+            failures.append(key)
+        # setup.py exits 1 for reported differences or blocking failures.
+        if invalid or result.returncode not in (0, 1) or (result.returncode == 1 and not failures):
+            failures.append(name+':error')
+        return failures
 
     def verify(self, version, commit, previous):
         script = self.clone_setup()

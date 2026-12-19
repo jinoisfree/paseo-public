@@ -1,5 +1,6 @@
 import type { PluginTimelineTransformerContribution } from "@getpaseo/plugin/client";
 import { parseDecision } from "../shared/decision";
+import { proseLines } from "../shared/fences";
 import { marked } from "marked";
 
 /** Presentation only: the server continues to receive the unchanged original message. */
@@ -19,9 +20,17 @@ export const transformWorkflowReport: PluginTimelineTransformerContribution<"ass
         }
       }
       if (start < 0) return;
-      const prose = item.text.slice(0, start).trimEnd();
       // An example inside a fenced block must keep its original presentation.
-      if ((prose.match(/^\s*```/gm)?.length ?? 0) % 2) return;
+      let inProse = false;
+      for (const { line, start: offset } of proseLines(item.text, "display")) {
+        if (offset > start) break;
+        if (start < offset + line.length) {
+          inProse = true;
+          break;
+        }
+      }
+      if (!inProse) return;
+      const prose = item.text.slice(0, start).trimEnd();
       // These features need Paseo's native file navigation or interactive fence renderer.
       if (/!\[|```\s*mermaid|\]\(<?(?:\/|\.\.?\/|file:|sandbox:)/i.test(prose)) return;
       let specialized = false;

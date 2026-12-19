@@ -61,6 +61,18 @@ test("workflow cards preserve prose and exact raw output while keeping execution
   const withTag = block({ ...decision, handoff: "literal <paseo-workflow> in a string" });
   assert.equal(transform(withTag).items[0].data.raw, withTag);
 });
+test("workflow reports respect fence lengths and retain original CRLF offsets", () => {
+  for (const marker of ["~~~~", "````"]) {
+    const open = ["  " + marker + "json", marker.slice(1), "예시"].join("\r\n");
+    assert.equal(transform(open + "\r\n" + block()), undefined);
+    const prose = [open, block(), marker + marker[0], "설명"].join("\r\n");
+    const raw = block({ ...decision, summary: "문자열 <paseo-workflow>" }) + "\r\n";
+    const data = transform(prose + "\r\n" + raw).items[0].data;
+    assert.equal(data.prose, prose);
+    assert.equal(data.raw, raw);
+  }
+  assert.equal(transform("```inline```\n" + block()).items[0].data.raw, block());
+});
 test("streaming, malformed, quoted, local file and interactive messages keep native rendering", () => {
   assert.equal(transform(block(), "streaming"), undefined);
   for (const text of [
@@ -68,6 +80,8 @@ test("streaming, malformed, quoted, local file and interactive messages keep nat
     "<paseo-workflow>{broken}</paseo-workflow>",
     `${block()} trailing prose`,
     "```json\n" + block(),
+    "\t~~~json\n" + block(),
+    "~~~diff\n+abc\n~~~\n" + block(),
     `[a.ts](/tmp/a.ts)\n${block()}`,
     `\`\`\`mermaid\ngraph TD\n\`\`\`\n${block()}`,
     `![picture](https://example.com/a.png)\n${block()}`,

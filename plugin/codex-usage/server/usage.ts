@@ -1,4 +1,4 @@
-import { discoverOmp, piAuthPath, readHarness, readJson, type StoreLookup } from "./stores.js";
+import { readHarness, readJson, type StoreLookup } from "./stores.js";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
@@ -24,11 +24,15 @@ const authSchema = z.object({
     })
     .optional(),
 });
-const number = z.coerce.number().finite();
+// Missing or malformed metrics must not become zero or invalidate the other limits.
+const optionalNumber = z.union([z.number(), z.string().trim().min(1).transform(Number)])
+  .pipe(z.number().finite())
+  .optional()
+  .catch(undefined);
 const windowSchema = z.object({
-  used_percent: number.optional(),
-  reset_at: number.optional(),
-  limit_window_seconds: number.nullish(),
+  used_percent: optionalNumber,
+  reset_at: optionalNumber,
+  limit_window_seconds: optionalNumber,
 });
 const rateLimitSchema = z.object({
   primary_window: windowSchema.nullish(),
@@ -48,7 +52,7 @@ const responseSchema = z.object({
     )
     .nullish(),
   code_review_rate_limit: rateLimitSchema.nullish(),
-  credits: z.object({ balance: number.optional() }).nullish(),
+  credits: z.object({ balance: optionalNumber }).nullish(),
 });
 
 interface Auth {
@@ -135,7 +139,8 @@ function usageWindows({
         scope,
         summary,
         utilizationPct: value.used_percent,
-        resetsAt: value.reset_at != null ? new Date(value.reset_at * 1000).toISOString() : null,
+        // Date.toJSON returns null for timestamps outside the representable range.
+        resetsAt: value.reset_at != null ? new Date(value.reset_at * 1000).toJSON() : null,
         tone: toneFromUsedPct(value.used_percent),
       }),
     ];

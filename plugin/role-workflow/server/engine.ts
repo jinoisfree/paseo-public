@@ -24,7 +24,7 @@ import { startWait } from "../shared/executor-picker";
 import { planConflictSchema } from "../shared/plan-disposition";
 import { generalStateSchema, type GeneralAgent } from "../shared/general-agent";
 import { verdictProblem, verdictView, VERDICT_REPAIR } from "./verdict";
-import { generalAnswers, configChoice, type GeneralQuestion } from "./general-agent";
+import { configChoice, type GeneralQuestion } from "./general-agent";
 import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { rm, stat } from "node:fs/promises";

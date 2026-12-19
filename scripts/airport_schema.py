@@ -35,7 +35,7 @@ def validate_schema(value, schema, path='$'):
     types = {'object': lambda x: isinstance(x, dict), 'array': lambda x: isinstance(x, list),
              'string': lambda x: isinstance(x, str), 'integer': lambda x: type(x) is int,
              'boolean': lambda x: type(x) is bool, 'null': lambda x: x is None,
-             'number': lambda x: type(x) in (int, float) and math.isfinite(x)}
+             'number': lambda x: type(x) is int or (type(x) is float and math.isfinite(x))}
     if kind and (kind not in types or not types[kind](value)):
         fail(f'{kind} 형식이어야 합니다')
     if 'const' in schema and (type(value) is not type(schema['const']) or value != schema['const']):

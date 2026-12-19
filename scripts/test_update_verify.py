@@ -1,6 +1,5 @@
 """update-watch verifies the setup after an app version change; doctor reports plugin load state."""
 import json
-from pathlib import Path
 import plistlib
 import subprocess
 import sys
@@ -47,7 +46,8 @@ class UpdateVerifyTests(unittest.TestCase):
                 self.assertEqual(kwargs['env']['PYTHONDONTWRITEBYTECODE'], '1'); self.assertEqual(kwargs['timeout'], 120)
                 value = self.check if args[2] == 'check' else self.doctor
                 if isinstance(value, BaseException): raise value
-                return subprocess.CompletedProcess(args, 1 if value == 'one' else 0, stdout=value if isinstance(value, str) else json.dumps(value), stderr='')
+                if isinstance(value, subprocess.CompletedProcess): return value
+                return subprocess.CompletedProcess(args, 0, stdout=value if isinstance(value, str) else json.dumps(value), stderr='')
             if args[0] == str(self.cli) and args[1:3] == ['daemon', 'status']:
                 self.statuses.append(kwargs['timeout']); self.status_calls.append((self.clock[0], kwargs['timeout']))
                 reply = self.status(self) if self.status else None
@@ -121,12 +121,50 @@ class UpdateVerifyTests(unittest.TestCase):
         service.update_watch()
         self.assertEqual(self.record()['failing'], ['z.block'])
 
+    def test_setup_exit_status_and_default_blocking_allow_recovery(self):
+        warning = {'key': 'warn', 'ok': False, 'blocking': False}
+        service = self.build(
+            check=subprocess.CompletedProcess([], 1, stdout='{"differences": []}'),
+            doctor=subprocess.CompletedProcess([], 1, stdout=json.dumps({'checks': [warning]})))
+        service.update_watch()
+        self.assertEqual(self.record()['failing'], ['check:error', 'doctor:error'])
+        self.assertFalse(self.record()['ok'])
+        self.check = subprocess.CompletedProcess([], 1, stdout='{"differences": [{"key": "config.x"}]}')
+        self.doctor = subprocess.CompletedProcess([], 1, stdout='{"checks": [{"key": "plugins.loaded", "ok": false}]}')
+        service.update_watch()
+        self.assertEqual(self.record()['failing'], ['config.x', 'plugins.loaded'])
+        self.check = {'differences': []}
+        self.doctor = {'checks': [warning]}
+        service.update_watch()
+        self.assertTrue(self.record()['ok'])
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_invalid_setup_rows_record_only_error_and_valid_failure_keys(self):
+        service = self.build()
+        for differences, checks in [
+            ({}, ''), ([None], [None]), ([{}], [{'key': 'missing.ok'}]),
+            ([{'key': ' '}], [{'ok': True}]),
+            ([{'key': {'body': SECRET}}], [{'key': 'bad.ok', 'ok': 0}]),
+            ([{'key': 123}], [{'key': 'bad.blocking', 'ok': False, 'blocking': 'false'}]),
+        ]:
+            with self.subTest(differences=differences, checks=checks):
+                self.check = {'differences': differences}
+                self.doctor = {'checks': checks}
+                service.update_watch()
+                self.assertEqual(self.record()['failing'], ['check:error', 'doctor:error'])
+        self.check = {'differences': [{'key': 'config.x'}, None]}
+        self.doctor = {'checks': [{'key': 'plugins.loaded', 'ok': False}, {'ok': False, 'key': [SECRET]}]}
+        service.update_watch()
+        self.assertEqual(self.record()['failing'], ['check:error', 'config.x', 'doctor:error', 'plugins.loaded'])
+        self.assertNotIn(SECRET, json.dumps([self.record(), self.events_of('update-watch'), self.notices()]))
+
     def test_AC07_not_ready_variants_defer_without_record_or_notice(self):
         def timeout(test): return subprocess.TimeoutExpired('paseo', 10)
         def bad_json(test): return subprocess.CompletedProcess([], 0, stdout='not json', stderr='')
         def code1(test): return subprocess.CompletedProcess([], 1, stdout='', stderr='')
         def missing(test): return subprocess.CompletedProcess([], 0, stdout='{}', stderr='')
-        for reply in (None, timeout, bad_json, code1, missing):
+        def failed_version(test): return subprocess.CompletedProcess([], 1, stdout=json.dumps({'daemonVersion': test.version()}))
+        for reply in (None, timeout, bad_json, code1, missing, failed_version):
             first = [True]
             def status(test, reply=reply, first=first):
                 # The initial status call sees the old version; only the wait afterwards misbehaves.
@@ -183,11 +221,11 @@ class UpdateVerifyTests(unittest.TestCase):
         self.assertEqual(self.results(), ['restarted', 'verify-deferred'])
 
     def test_AC08_clone_unavailable_notifies_once_across_hours(self):
-        for path in (None, 'nowhere/plugin/role-workflow'):
+        for path in (None, str(self.base/'nowhere/plugin/role-workflow'), 'foo'):
             service = self.build(clone=False)
             if path:
                 config = json.loads(self.config.read_text())
-                config.setdefault('plugins', {})['role-workflow'] = {'source': 'directory', 'enabled': True, 'path': str(self.base/path)}; setup.atomic_json(self.config, config)
+                config.setdefault('plugins', {})['role-workflow'] = {'source': 'directory', 'enabled': True, 'path': path}; setup.atomic_json(self.config, config)
             self.commands.clear()
             service.update_watch()
             self.assertEqual((self.record()['ok'], self.record()['failing']), (False, ['clone:unavailable'])); self.assertEqual(len(self.notices()), 1)
