@@ -34,7 +34,10 @@ function recordingOps(dir, failAt) {
       return {
         writeFile: (data, options) => step(label("write", file), () => handle.writeFile(data, options)),
         sync: () => step(label("sync", file), () => handle.sync()),
-        close: () => file === dir ? handle.close() : step("close", () => handle.close()),
+        async close() {
+          await handle.close();
+          if (file !== dir) await step("close", () => undefined);
+        },
       };
     },
     rename: (from, to) => step("rename", () => nodeStoreFileOps.rename(from, to)),
@@ -63,15 +66,17 @@ test("REQ-06.AC-01-T2 default file operations write the same content, mode 0600 
   assert.deepEqual(await temps(dir), []);
 });
 
-test("REQ-06.AC-02-T1 temp fsync failure rethrows, never renames, removes its temp file and keeps the target", async t => {
-  const { dir, file } = await fixture(t);
-  await writeFile(file, "{\"old\":true}");
-  const { ops, steps } = recordingOps(dir, "fsync-temp");
-  await assert.rejects(new JsonStore(file, () => ({}), identity, ops).write({ old: false }), /injected fsync-temp/);
-  assert.equal(steps.includes("rename"), false);
-  assert.deepEqual(await temps(dir), []);
-  assert.equal(await readFile(file, "utf8"), "{\"old\":true}");
-});
+for (const failure of ["write", "fsync-temp", "close"]) {
+  test(`REQ-06.AC-02-T1 ${failure} failure rethrows, never renames, removes its temp file and keeps the target`, async t => {
+    const { dir, file } = await fixture(t);
+    await writeFile(file, "{\"old\":true}");
+    const { ops, steps } = recordingOps(dir, failure);
+    await assert.rejects(new JsonStore(file, () => ({}), identity, ops).write({ old: false }), { message: `injected ${failure} failure` });
+    assert.equal(steps.includes("rename"), false);
+    assert.deepEqual(await temps(dir), []);
+    assert.equal(await readFile(file, "utf8"), "{\"old\":true}");
+  });
+}
 
 test("REQ-06.AC-02-T2 rename failure rethrows, removes its temp file and keeps the target", async t => {
   const { dir, file } = await fixture(t);
@@ -101,3 +106,36 @@ test("REQ-06.AC-03-T1 a temp file left by another call stays untouched", async t
   assert.deepEqual(await temps(dir), [path.basename(foreign)]);
   assert.equal(await readFile(foreign, "utf8"), "{\"trunc");
 });
+
+for (const code of ["EEXIST", "EACCES"]) {
+  test(`REQ-06.AC-03 failed exclusive open (${code}) preserves the conflicting file without attempting removal`, async t => {
+    const { file } = await fixture(t);
+    await writeFile(file, '{"old":true}');
+    const removals = [];
+    let foreign, openError;
+    const ops = {
+      ...nodeStoreFileOps,
+      async open(candidate, flags, mode) {
+        assert.equal(flags, "wx");
+        foreign = candidate;
+        await writeFile(foreign, "other writer", { flag: "wx" });
+        try {
+          if (code === "EACCES") throw Object.assign(new Error("access denied"), { code });
+          return await nodeStoreFileOps.open(candidate, flags, mode);
+        } catch (error) {
+          openError = error;
+          throw error;
+        }
+      },
+      async rm(candidate, options) {
+        removals.push(candidate);
+        await nodeStoreFileOps.rm(candidate, options);
+      },
+    };
+    await assert.rejects(new JsonStore(file, () => ({}), identity, ops).write({ old: false }),
+      error => error === openError && error.code === code);
+    assert.deepEqual(removals, []);
+    assert.equal(await readFile(foreign, "utf8"), "other writer");
+    assert.equal(await readFile(file, "utf8"), '{"old":true}');
+  });
+}

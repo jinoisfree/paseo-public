@@ -51,8 +51,8 @@ export class JsonStore<T> {
     const directory = path.dirname(this.file);
     await this.ops.mkdir(directory, { recursive: true, mode: 0o700 });
     const temporary = `${this.file}.${randomUUID()}.tmp`;
+    const handle = await this.ops.open(temporary, "wx", 0o600);
     try {
-      const handle = await this.ops.open(temporary, "wx", 0o600);
       try {
         await handle.writeFile(JSON.stringify(value, null, 2), { encoding: "utf8" });
         await handle.sync();
