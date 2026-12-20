@@ -86,12 +86,13 @@ Claude와 Codex 모두 **현재 대화에서 위임**은 비활성입니다. 실
 
 ## Paseo 호환 범위
 
-`paseo-plugin.json`은 `>=0.15.0 <0.16.0`을 요구합니다. 개발용 `@getpaseo/*`는 지원 범위의 최저 버전인 0.15.0에 고정해 그보다 새 API를 쓰지 않게 합니다.
+[플러그인 명세](paseo-plugin.json)는 Paseo `>=0.15.0`을 요구하며 상한을 두지 않습니다. [개발 의존성](package.json)의 `@getpaseo/*`는 최소 버전의 API를 기준으로 타입을 검사하도록 0.15.0에 고정합니다.
+
+[설치기](../../scripts/setup.py)의 호환성 검사는 [실행기의 버전 기준](../../modules/launcher_runtime.py)에 따라 0.15.x 범위를 벗어나면 경고하고 실행을 계속합니다. Paseo 0.21.5에서는 가짜 모델을 사용한 [격리 데몬 시험](../../e2e/run.mjs) 39건이 모두 통과했습니다. 이 결과는 해당 버전에서 시험한 시나리오에 한정됩니다.
 
 - 서버 이벤트는 0.15의 `addHook`으로 등록합니다(`agent.create.before`, `agent.open.before`, `agent.create.after`, `agent.turn.before`, `agent.turn.after`, `agent.permission.before`, `agent.permission.after`, `agent.archive.after`). 옛 `on`/`before` 등록은 Paseo에서 2027-04-30 이후 제거됩니다.
 - 0.15의 `agent.turn.after`는 timeline을 비워 보냅니다. 끝난 턴은 대화 기록에서 다시 읽습니다.
 - 화면은 `addScreen`·`addSidebarHeaderItem`(호스트의 `SidebarRow`)·`openScreen`으로 등록합니다. 폐기 예정인 `addSurface`/`addSidebarItem`/`openSurface`는 쓰지 않습니다. Paseo는 옛 사이드바 항목과 같은 id의 설정 키와 `/sidebar/<id>` 링크를 새 화면으로 이어 줍니다.
-- 0.16이 나오면 변경점을 확인하고 테스트한 뒤 상한을 올립니다.
 
 ## 사장 지시서와 롤백
 
