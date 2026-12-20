@@ -998,7 +998,7 @@ export function Dashboard({ theme, navigation, params }: PluginScreenProps) {
         return (
         <View key={w.id} testID={`workflow-${w.id}`} style={s.card}>
           <Text style={s.title}>
-            {w.cwd.split("/").findLast(Boolean)} #{String(w.number).padStart(2, "0")} {w.title} ·
+            {w.cwd.split("/").filter(Boolean).pop()} #{String(w.number).padStart(2, "0")} {w.title} ·
             {w.contract === 12 && w.startChoice ? startChoiceLabel(w.startChoice) : modeNames[w.mode]} · {workflowLabel(w)}
           </Text>
           <Text style={s.muted}>{w.cwd}</Text>

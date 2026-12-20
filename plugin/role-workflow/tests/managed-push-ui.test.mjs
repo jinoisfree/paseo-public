@@ -90,9 +90,16 @@ createRoot(document.getElementById('root')).render(<Dashboard theme={{colors}} h
     const browser = await chromium.launch({ headless: true });
     t.after(() => browser.close());
     const page = await browser.newPage();
+    // Exercise the approval flow with the array methods missing on older mobile engines.
+    await page.addInitScript(() => {
+      delete Array.prototype.toSorted;
+      delete Array.prototype.findLast;
+    });
     const errors = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`http://127.0.0.1:${server.address().port}`);
+    await page.getByTestId("workflow-task").getByText(/repo #01 승인 대기 작업/).waitFor();
+    assert.deepEqual(await page.evaluate(() => window.__calls), []);
     await t.test("AT-RG-05: only drift displays the runtime path, causes and recovery", async () => {
       const warning = page.getByTestId("runtime-copy-warning");
       await warning.waitFor();

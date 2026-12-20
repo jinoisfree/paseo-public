@@ -29,7 +29,7 @@ export function visibleWorkflows(workflows: readonly WorkflowView[], filter: Wor
   };
   return workflows
     .filter((w) => filter === "all" || w.mode === filter)
-    .toSorted((a, b) => rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt));
+    .sort((a, b) => rank(a) - rank(b) || b.updatedAt.localeCompare(a.updatedAt));
 }
 /**
  * '작업 그만두기' is the way out of every unfinished task, and of a finished one that still waits for its push approval
