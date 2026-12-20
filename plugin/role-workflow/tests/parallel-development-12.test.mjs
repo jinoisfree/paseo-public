@@ -603,7 +603,9 @@ test("fix 5: thirteen and sixty branches start; sixty-one is a plan error the pl
   assert.equal(parseDecision(block("plan", { branches: branches(61) })).branches.length, 61, "the parser never refuses a count");
   for (const count of [13, 60]) {
     const { f } = await started(t, { count });
-    assert.equal((await f.live()).subagents.plan.branches.length, count);
+    const { plan, choices } = (await f.live()).subagents;
+    assert.equal(plan.branches.length, count);
+    for (const { id } of plan.branches) assert.deepEqual(choices[id], { model: "builder", thinking: "high" }, id);
   }
   const { f } = await prepared(t);
   await begin(f);

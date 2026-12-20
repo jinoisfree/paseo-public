@@ -3,7 +3,8 @@ import { isFullOid } from "../shared/git-oid";
 import type { DelegatedChildQuery, DelegatedChildObservation } from "./delegated-children";
 import { delegatedExecutionSchema, startChoiceSchema, startSelectionSchema, type StartChoice, type StartSelection } from "../shared/development-start";
 import { PLAN_HASH_REPAIR, planReviewSchema, reviewSelectionSchema } from "../shared/plan-review";
-import { MAX_BRANCHES, MAX_RUN_REPAIRS, crossReviewWarning, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, within, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
+import { MAX_RUN_REPAIRS, crossReviewWarning, defaultChoices, legacySubagentRunReportSchema, replaceSubagentRuns, subagentAssignment, subagentReturn, subagentPlanProblem, subagentRunProblems, subagentRunReportSchema, subagentStateSchema, within, type SubagentChoice, type SubagentPlan, type SubagentState } from "../shared/subagent-plan";
+import { branchLimit, fixedBranchChoice, selfBuilds, soloStart, startMethod, started } from "./workflow-start";
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { ReviewerUnavailable } from "./reviewer-unavailable";
@@ -675,18 +676,7 @@ export type WaitCard =
 function directsChildren(w: Workflow) {
   return contract11(w) && w.startSelection?.location === "current" && w.startSelection.mode !== "simple";
 }
-/** The start screen's submission was stored (contracts 11 and 12). */
-export function started(w: Workflow): StartSelection | StartChoice | null {
-  return w.startSelection ?? w.startChoice ?? null;
-}
-/** Contract 12's chosen method, or null before the start (and on every other contract). */
-export function startMethod(w: Workflow): "solo" | "parallel" | "cross" | null {
-  return w.contract === 12 ? w.startChoice?.method ?? null : null;
-}
-/** 병렬개발: the same conversation plans, runs sub-agents, integrates and checks. */
-export function selfBuilds(w: Workflow) {
-  return startMethod(w) === "parallel";
-}
+export { branchLimit, fixedBranchChoice, selfBuilds, soloStart, startMethod, started };
 /** 병렬개발's start instruction not yet out: queued (behind another flow in the folder) or held for the user's answer. */
 function unsentSelfStart(w: Workflow) {
   return !!w.held?.instruction || w.pending?.stage === "queued" && w.pending.role === "plan" && w.pending.instruction;
@@ -708,19 +698,6 @@ function selfStarted(w: Workflow) {
 function branchPlanError(w: Workflow, problem: string) {
   if (startMethod(w) !== "cross") return `병렬개발 갈래 계획 오류: ${problem}`;
   return `병렬모델구현 갈래 계획 오류: ${problem.replace(/^병렬개발 계획/, "병렬모델구현 계획")}`;
-}
-/** A single-conversation start: contract 11 simple development or contract 12 단독개발. */
-export function soloStart(w: Workflow) {
-  return w.startSelection?.mode === "simple" || startMethod(w) === "solo";
-}
-/** The one model every branch uses when the user does not pick per branch. */
-export function fixedBranchChoice(w: Workflow): SubagentChoice | null {
-  const fixed = contract11(w) ? w.startSelection?.branchDefault : w.contract === 12 ? w.startChoice?.model : null;
-  return fixed ? { model: fixed.model, thinking: fixed.thinking } : null;
-}
-/** The branch count a new plan is checked against; null checks only the stored bound (contract 12). */
-export function branchLimit(w: Workflow): number | null {
-  return w.contract === 12 ? null : MAX_BRANCHES;
 }
 function directing(w: Workflow) {
   return directsChildren(w) && w.phase === "execute" && w.delegatedExecution?.phase === "executing";
