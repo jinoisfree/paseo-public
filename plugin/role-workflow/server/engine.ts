@@ -8,7 +8,7 @@ import { branchLimit, fixedBranchChoice, selfBuilds, soloStart, startMethod, sta
 import { followUpSchema, followUpView, FOLLOW_UP_ACTIVE, FOLLOW_UP_FORMAT, type FollowUp } from "../shared/follow-up";
 import { PlanReviewGate, planDocumentFolder } from "./plan-review";
 import { ReviewerUnavailable } from "./reviewer-unavailable";
-import { DELIVERY_UNCONFIRMED_REFUSAL, STOPPED_MEMBER_RECHECK_MS } from "./delivery-exits";
+import { DELIVERY_UNCONFIRMED_REFUSAL, FAILURE_LINK_DEFERRALS, RESEND_PREFIX, RESULT_WAIT, STOPPED_MEMBER_RECHECK_MS, UNLINKED_FAILURE, stage3View } from "./delivery-exits";
 import { observeSubagentTiming } from "./subagent-timing";
 import { canonicalDecision, decisionHash } from "../shared/plan-approval";
 import { OwnerPolicyStore } from "./owner-policy";
@@ -88,7 +88,6 @@ import { WorktreeCleanup } from "./worktree-cleanup";
 import { placeExecutor, workFolder, worktreeContext } from "./worktree";
 import { quotaPauseSchema } from "./quota";
 import { transientPauseSchema, transientDelay } from "./transient";
-import { FAILURE_LINK_DEFERRALS, RESEND_PREFIX, UNLINKED_FAILURE } from "./delivery-exits";
 import { Recovery, duplicateNotice, pendingCharged, recoveryCharged, verifiedDuplicateTurns, type RecoveryDecision, type RecoveryTrigger } from "./recovery";
 import { type ScopeProblem, reviewCanAccept, reviewCanProceed, reviewerQuotaBlocked, reviewerRecovery, stagedReviewRetry, storedFollowUpSchema } from "./follow-up";
 import { Compaction } from "./compaction";
@@ -790,8 +789,6 @@ const REVIEW =
   "구현 결과를 검토하세요. 규칙 30-verification 3.2–7절에 따라 handoff·impl-report와 실제 변경 파일·시험을 직접 확인하고, 설계 적합성(4.2)을 따로 판정한 뒤 작업 문서 폴더에 verdict.md를 쓰세요. 완료 조건 충족 시 complete, 부분 완료·미완료면 원인을 분류해 구체적 수정 계획과 함께 plan을 반환하세요.";
 const REPAIR = "작업을 다시 하지 말고, 직전 응답의 결과를 그대로 반영한 상태 블록만 출력하세요.";
 const REVIEW_RECEIPT_WAIT = "계획 담당에게 보낸 결과의 전달 확인 대기";
-/** The executor's result has not been read yet; `deferResultWait` counts and limits these checks. */
-const RESULT_WAIT = "구현 결과 확인 대기";
 /**
  * Deferrals of the executor's unread result: the whole interval ladder (1, 3, 10, 30 and 60 minutes). The check after
  * the last one stops the flow and stores one more than this count.
@@ -2811,7 +2808,9 @@ export class WorkflowEngine {
         deliveryUnconfirmed: w.pending?.stage === "sending" && w.status !== "active" && !this.resultDeliveries.has(w.id) && !this.pendingResultDelivery(w),
         quotaWaiting: !!w.quotaPause && (w.status === "paused" || w.status === "error"),
         ...(refusals.get(w.id) ? { resumeRefusal: refusals.get(w.id) } : {}),
-        ...this.stage3View(w),
+        ...stage3View(w, resultWaitStopped(w.recoveryCheck)
+          ? { reason: w.recoveryCheck!.reason, duplicate: this.recovery.pendingDuplicate(w) }
+          : null, this.resultDeliveries.get(w.id)?.coordinationRepairRequested),
         updatedAt: w.updatedAt,
         progress: w.progress,
         ...(w.pushApprovalPending ? { pushApprovalPending: true } : {}),
@@ -2827,19 +2826,6 @@ export class WorkflowEngine {
         planUsage: w.plan?.usage ?? null,
         executeUsage: w.execute?.usage ?? null,
       })),
-    };
-  }
-  /** design-stage3 E-6: the stopped flows' exits, from the stored state and this process's records only (no conversation is read). */
-  private stage3View(w: Workflow) {
-    const gaps = w.reviewGaps?.map(g => g.text) ?? [];
-    const resultWait = resultWaitStopped(w.recoveryCheck)
-      ? { reason: new RegExp(`^${RESULT_WAIT} \\((.*)\\)$`, "s").exec(w.recoveryCheck!.reason)?.[1] ?? "", duplicate: this.recovery.pendingDuplicate(w) }
-      : null;
-    return {
-      ...(gaps.length ? { reviewGaps: gaps } : {}),
-      ...(resultWait ? { resultWait } : {}),
-      ...(this.resultDeliveries.get(w.id)?.coordinationRepairRequested ? { executorQuestion: true } : {}),
-      ...(contract11(w) && w.delegatedExecution?.phase === "blocked" ? { delegatedBlocked: true } : {}),
     };
   }
   enroll(

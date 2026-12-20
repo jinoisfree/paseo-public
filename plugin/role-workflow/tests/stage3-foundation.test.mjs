@@ -164,13 +164,20 @@ test("S3-03 the view fields follow the stored state", async t => {
   assert.deepEqual((await view()).reviewGaps, stage3Fields().reviewGaps.map(g => g.text));
 
   // The result wait: shown only once deferResultWait stopped it (attempts above five), with the reason in its parentheses.
+  const duplicate = t.mock.method(f.engine.recovery, "pendingDuplicate");
   w.status = "needs_input";
   w.recoveryCheck = { attempts: 3, lastCheckedAt: 0, nextCheckAt: 0, reason: "구현 결과 확인 대기 (receipt-missing)" };
   assert.equal(Object.hasOwn(await view(), "resultWait"), false);
+  w.recoveryCheck.attempts = 5;
+  assert.equal(Object.hasOwn(await view(), "resultWait"), false);
+  assert.equal(duplicate.mock.callCount(), 0);
   w.recoveryCheck.attempts = 6;
   assert.deepEqual((await view()).resultWait, { reason: "receipt-missing", duplicate: false });
+  assert.equal(duplicate.mock.callCount(), 1);
   w.recoveryCheck.reason = "다른 확인 대기";
   assert.equal(Object.hasOwn(await view(), "resultWait"), false);
+  assert.equal(duplicate.mock.callCount(), 1);
+  duplicate.mock.restore();
   w.recoveryCheck = null;
 
   // The executor's question: the protected delivery record in this process asks for the user's answer.

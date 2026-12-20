@@ -2,6 +2,11 @@
 
 `server/engine.ts`의 상태 머신을 메서드 기준으로 정리한 문서입니다. `engine.ts`를 나눌 때 기준으로 씁니다. 줄 번호는 바뀌므로 메서드 이름으로 찾으세요. 코드와 다르면 코드가 원본이며, 이 문서를 고칩니다.
 
+시작 선택과 상태 표시 계산은 다음 두 모듈이 맡습니다.
+
+- [workflow-start.ts](../server/workflow-start.ts)는 작업에 저장된 선택으로 시작 여부(`started`), 진행 방식, 갈래 모델과 개수 제한을 판단합니다. 이 함수들은 `engine.ts`에서도 계속 내보냅니다. `WorkflowEngine.started`는 턴 시작을 처리하는 별도 메서드입니다.
+- [delivery-exits.ts](../server/delivery-exits.ts)의 `stage3View`는 검토 누락, 결과 대기, 구현 담당의 질문, 위임 중단에 해당하는 필드만 목록에 표시합니다. `WorkflowEngine.list`는 `resultWaitStopped`로 결과 대기 중단을 확인한 경우에만 이 표시를 위해 중복 여부를 확인합니다. 질문 여부는 메모리의 전달 기록에서 읽습니다. 표시 계산은 대화를 조회하거나 상태를 저장하지 않습니다.
+
 ## 1. `Workflow.status`: active · paused · needs_input · completed · error
 
 | 전이 | 메서드 | 조건 |

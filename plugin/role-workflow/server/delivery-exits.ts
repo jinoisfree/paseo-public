@@ -1,4 +1,6 @@
 /** design-stage3 D: the user's exits from a stopped cross delivery, and the bounds of its quiet waits. */
+import { contract11 } from "../shared/capabilities";
+import type { Workflow } from "./engine";
 
 /** Leads an instruction the user sends again under a new delivery ID (D-1 3): a hint against running it twice. */
 export const RESEND_PREFIX = (oldId: string) =>
@@ -15,3 +17,24 @@ export const UNLINKED_FAILURE = {
   cause: "실패 원인을 확인하지 못해 자동 실행하지 않습니다. 대화의 오류·전달 내역을 확인하고 원인 해결 후 재개하세요. 이력 확인은 계속합니다.",
   event: "실패 이벤트와 전달된 턴의 연결을 확인하지 못했습니다. 대화의 오류·전달 내역을 확인하세요.",
 } as const;
+
+/** The executor's result has not been read yet; `deferResultWait` counts and limits these checks. */
+export const RESULT_WAIT = "구현 결과 확인 대기";
+
+/** design-stage3 E-6: only include exits available from this task and the engine's current observations. */
+export function stage3View(
+  w: Workflow,
+  stopped: { reason: string; duplicate: boolean } | null,
+  coordinationRepairRequested: boolean | undefined,
+) {
+  const gaps = w.reviewGaps?.map(g => g.text) ?? [];
+  const resultWait = stopped
+    ? { reason: new RegExp(`^${RESULT_WAIT} \\((.*)\\)$`, "s").exec(stopped.reason)?.[1] ?? "", duplicate: stopped.duplicate }
+    : null;
+  return {
+    ...(gaps.length ? { reviewGaps: gaps } : {}),
+    ...(resultWait ? { resultWait } : {}),
+    ...(coordinationRepairRequested ? { executorQuestion: true } : {}),
+    ...(contract11(w) && w.delegatedExecution?.phase === "blocked" ? { delegatedBlocked: true } : {}),
+  };
+}

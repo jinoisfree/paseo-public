@@ -110,7 +110,15 @@ test("D2 a stopped result wait shows its exits; resend_anyway sends once under a
   const x = await start(t);
   const { f, deliveryId: old } = x;
   await stopResultWait(x);
+  const inspect = t.mock.method(f.port, "inspect");
+  const history = t.mock.method(f.port, "history");
+  const beforeView = [x.reads.length, f.writes.length, f.sent.length];
   let view = await x.view();
+  assert.deepEqual([x.reads.length, f.writes.length, f.sent.length], beforeView);
+  assert.equal(inspect.mock.callCount(), 0);
+  assert.equal(history.mock.callCount(), 0);
+  inspect.mock.restore();
+  history.mock.restore();
   assert.deepEqual(view.resultWait, { reason: "history-incomplete", duplicate: false });
   assert.equal(view.deliveryUnconfirmed, false, "the protected delivery has no '전달 확인 후 다시 보내기'");
   assert.equal(x.toExecutor().length, 1);
