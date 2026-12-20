@@ -22,11 +22,24 @@ def blank(kind):
 
 def read_owner(file, kind):
     try:
-        value = json.loads(Path(file).read_text())
-        return validate_owner(kind, value)
+        content = Path(file).read_text()
     except FileNotFoundError:
         return blank(kind)
     except (ValueError, OSError) as error:
+        raise RuntimeError(f'사장 칸 오류: {file}. 파일을 읽을 수 없습니다.') from error
+    try:
+        value = json.loads(content)
+    except ValueError as error:
+        raise RuntimeError(f'사장 칸 오류: {file}. JSON 형식을 확인하세요.') from error
+    try:
+        return validate_owner(kind, value)
+    except OSError as error:
+        raise RuntimeError(
+            f'사장 칸 오류: {file}. 스키마를 읽을 수 없습니다: {error.filename} ({error.strerror})'
+        ) from error
+    except json.JSONDecodeError as error:
+        raise RuntimeError(f'사장 칸 오류: {file}. 스키마 JSON 형식을 확인하세요.') from error
+    except ValueError as error:
         raise RuntimeError(f'사장 칸 오류: {file}. 형식을 복구한 뒤 다시 실행하세요.') from error
 
 

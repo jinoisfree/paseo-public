@@ -218,6 +218,51 @@ class SetupTests(unittest.TestCase):
         self.assertFalse(generated.exists());self.assertFalse(any('restart' in c or 'set' in c for c in self.calls()))
         self.assertTrue((self.paseo_home/'owner/vault.json').exists())
 
+    def test_owner_defaults_only_for_missing_files(self):
+        owner = self.paseo_home/'owner'
+        owner.mkdir()
+        for kind in ('policy', 'vault'):
+            with self.subTest(kind=kind):
+                file = owner/f'{kind}.json'
+                self.assertEqual(read_owner(file, kind)['revision'], 0)
+                self.assertFalse(file.exists())
+                for content in ('{"secret":"private-fixture"', '{"revision":"private-fixture"}'):
+                    file.write_text(content)
+                    with self.assertRaises(RuntimeError) as caught:
+                        read_owner(file, kind)
+                    self.assertIn(str(file), str(caught.exception))
+                    self.assertNotIn('private-fixture', str(caught.exception))
+                    self.assertEqual(file.read_text(), content)
+
+    def test_missing_owner_schema_stops_install_before_changes(self):
+        self.execute('install')
+        before, calls = self.snapshot(), self.calls()
+        schemas = self.root/'plugin/role-workflow/shared/presets/schemas'
+        with mock.patch('airport_schema.SCHEMAS', schemas):
+            for kind in ('policy', 'vault'):
+                with self.subTest(kind=kind):
+                    file = self.paseo_home/f'owner/{kind}.json'
+                    expected = json.loads(file.read_text())
+                    self.assertGreater(expected['revision'], 0)
+                    schema = schemas/f'{kind}.schema.json'
+                    original = schema.read_bytes()
+                    schema.unlink()
+                    try:
+                        with self.assertRaises(RuntimeError) as caught:
+                            self.execute('install')
+                        self.assertIn(str(file), str(caught.exception))
+                        self.assertIn(str(schema), str(caught.exception))
+                        self.assertIsInstance(caught.exception.__cause__, FileNotFoundError)
+                        self.assertEqual(self.snapshot(), before)
+                        self.assertEqual(self.calls(), calls)
+                        schema.write_text('{"secret":"private-fixture"')
+                        with self.assertRaisesRegex(RuntimeError, '스키마 JSON') as malformed:
+                            read_owner(file, kind)
+                        self.assertNotIn('private-fixture', str(malformed.exception))
+                    finally:
+                        schema.write_bytes(original)
+                    self.assertEqual(read_owner(file, kind), expected)
+
     def test_revision_conflict_preserves_newer_policy(self):
         self.execute('install');a=setup.Airport();old=copy.deepcopy(a.policy)
         newer=copy.deepcopy(old);newer['notifications']['phoneNotifications']=True
