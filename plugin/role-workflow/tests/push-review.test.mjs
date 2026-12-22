@@ -5,7 +5,7 @@ import path from "node:path";
 import { TestWorkflowEngine as WorkflowEngine } from "./lifecycle-fixture.mjs";
 import assert from "node:assert/strict";
 import { pushReviewKey, syncPushReview } from "../server/push-review.ts";
-import { pinDaemonUrl } from "../server/workspace-lifecycle.ts";
+import { bindWorkspaceLifecycle, createWorkspaceAccess, pinDaemonUrl } from "../server/workspace-lifecycle.ts";
 import { stripTitleDecor } from "../server/protocol.ts";
 
 const review = () => ({
@@ -173,6 +173,43 @@ test("pin connection stays on loopback, including a wildcard daemon binding", ()
     assert.equal(pinDaemonUrl(`${host}:6767`), "ws://127.0.0.1:6767/ws");
   for (const listen of ["remote.example:6767", "127.0.0.1:0", "127.0.0.1:65536", "bad"])
     assert.throws(() => pinDaemonUrl(listen));
+});
+
+/** A host whose workspace handle may or may not offer setPinned(); its home has no daemon files. */
+async function pinHost(t, setPinned) {
+  const home = await mkdtemp(path.join(tmpdir(), "role-pin-host-"));
+  let pinnedAt = null;
+  const calls = [];
+  const access = createWorkspaceAccess(home);
+  const handle = {
+    refresh: async () => ({ id: "w", pinnedAt }),
+    ...(setPinned ? { setPinned: async value => { calls.push(value); pinnedAt = setPinned(value); return { pinnedAt }; } } : {}),
+  };
+  access.attach({ workspaces: { ref: () => handle }, agents: {} });
+  const lifecycle = access.createLifecycle();
+  bindWorkspaceLifecycle(lifecycle, { db: async () => ({ workflows: [
+    { startPin: { key: "start", workspaces: [{ id: "w", phase: "pinned", ownedPinAt: "automatic" }] } },
+  ] }) });
+  t.after(async () => { await access.closeLifecycle(); await rm(home, { recursive: true, force: true }); });
+  return { lifecycle, calls };
+}
+
+test("Paseo 0.22: pins go through the host's workspace handle, without the removed credential file", async t => {
+  const { lifecycle, calls } = await pinHost(t, value => value ? "automatic" : null);
+  assert.equal(await lifecycle.pinWorkspace("w"), "automatic");
+  assert.equal(await lifecycle.unpinOwned("w", "manual"), false);
+  assert.equal(await lifecycle.unpinOwned("w", "automatic"), true);
+  assert.deepEqual(calls, [true, false]);
+});
+
+test("a host pin that is not confirmed is reported instead of recorded", async t => {
+  const { lifecycle } = await pinHost(t, () => null);
+  await assert.rejects(lifecycle.pinWorkspace("w"), /상단 고정을 확인하지 못했습니다/);
+});
+
+test("Paseo 0.15: a handle without setPinned still uses the local daemon connection", async t => {
+  const { lifecycle } = await pinHost(t, null);
+  await assert.rejects(lifecycle.pinWorkspace("w"), error => error.code === "ENOENT" && /paseo\.pid/.test(error.message));
 });
 
 async function fixture(t, options = {}) {

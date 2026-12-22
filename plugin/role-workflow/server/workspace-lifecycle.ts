@@ -126,7 +126,7 @@ interface LifecycleTransport {
 
 /** Raw capabilities stay in this closure; only policy-checked operations leave it. */
 function createLifecycleAccess(getApi: () => PaseoApi, home: string) {
-  const pins = createWorkspacePins(home);
+  const pins = createWorkspacePins(getApi, home);
   const transport: LifecycleTransport = {
     async archiveWorkspace(id) {
       // Preserve the former port budget at the capability boundary, including lost replies.
@@ -162,7 +162,10 @@ function createLifecycleAccess(getApi: () => PaseoApi, home: string) {
     closeLifecycle: () => pins.close(),
   };
 }
-/** The public workspace handle lacks pin(), so use the daemon's existing local pin RPC. */
+/** Paseo's own pin call on the workspace handle. The 0.15 SDK the types come from does not have it yet. */
+type PinnableHandle = { setPinned?(pinned: boolean): Promise<{ pinnedAt: string | null }> };
+
+/** Address for hosts without setPinned(); Paseo 0.22 removed the credential file this connection needs. */
 export function pinDaemonUrl(listen: string) {
   const port = /^(?:127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\]|\[::\]):(\d+)$/.exec(listen)?.[1];
   if (!port || Number(port) < 1 || Number(port) > 65535)
@@ -170,8 +173,13 @@ export function pinDaemonUrl(listen: string) {
   return `ws://127.0.0.1:${port}/ws`;
 }
 
-function createWorkspacePins(home: string) {
+function createWorkspacePins(getApi: () => PaseoApi, home: string) {
   let client: DaemonClient | null = null;
+  async function setPinned(workspaceId: string, pinned: boolean) {
+    const handle = getApi().workspaces.ref(workspaceId) as PinnableHandle;
+    if (typeof handle.setPinned === "function") return handle.setPinned(pinned);
+    return (await connected()).setWorkspacePinned(workspaceId, pinned);
+  }
   async function connected() {
     if (!client) {
       const pid = JSON.parse(await readFile(path.join(home, "paseo.pid"), "utf8"));
@@ -188,12 +196,12 @@ function createWorkspacePins(home: string) {
   }
   return {
     async pin(workspaceId: string) {
-      const result = await (await connected()).setWorkspacePinned(workspaceId, true);
+      const result = await setPinned(workspaceId, true);
       if (!result.pinnedAt) throw new Error("상단 고정을 확인하지 못했습니다.");
       return result.pinnedAt;
     },
     async unpin(workspaceId: string) {
-      const result = await (await connected()).setWorkspacePinned(workspaceId, false);
+      const result = await setPinned(workspaceId, false);
       if (result.pinnedAt) throw new Error("상단 고정 해제를 확인하지 못했습니다.");
     },
     async close() {

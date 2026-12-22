@@ -371,7 +371,7 @@ test("AC-201 R8-1: string-literal Reflect.get shares member rules and their file
   const rules = {
     timeline: /raw timeline handle/, archive: /raw archive handle/,
     archiveWorkspace: /raw workspace handle/, pin: /raw workspace handle/,
-    unpin: /raw workspace handle/, setWorkspacePinned: /raw workspace handle/,
+    unpin: /raw workspace handle/, setPinned: /raw workspace handle/, setWorkspacePinned: /raw workspace handle/,
     archiveCleaned: /cleanup proof/, paseo: /raw context API/,
   };
   for (const file of ["server/bypass.ts", "index.server.ts"]) {
@@ -381,7 +381,7 @@ test("AC-201 R8-1: string-literal Reflect.get shares member rules and their file
     }
     assert.deepEqual(capabilityViolations('Reflect.get(port, name); Reflect.get(labels, "title");', file), []);
   }
-  for (const name of ["archive", "archiveWorkspace", "pin", "unpin", "setWorkspacePinned"])
+  for (const name of ["archive", "archiveWorkspace", "pin", "unpin", "setPinned", "setWorkspacePinned"])
     assert.deepEqual(capabilityViolations(`Reflect.get(transport, "${name}");`, "server/workspace-lifecycle.ts"), []);
   assert.deepEqual(capabilityViolations('Reflect.get(agent, "timeline");', "server/timeline-cards.ts"), []);
   assert.deepEqual(capabilityViolations('Reflect.get(this.host.lifecycle(), "archive")("x");', "server/archives.ts"), []);

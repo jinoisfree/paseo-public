@@ -74,14 +74,14 @@ export function capabilityViolations(source, file) {
       if (name === "bind" && parent?.type === "CallExpression" && parent.arguments.some(a => a.type === "ObjectExpression" && a.properties.some(p => ["db", "cleanupReadiness"].includes(key(p.key)))) && file !== "server/engine.ts" && !lifecycle)
         report(node, "lifecycle policy registration outside engine constructor");
       if (!cards && name === "timeline") report(node, "raw timeline handle");
-      if (!lifecycle && ["archiveWorkspace", "pin", "unpin", "setWorkspacePinned"].includes(name)) report(node, "raw workspace handle");
+      if (!lifecycle && ["archiveWorkspace", "pin", "unpin", "setPinned", "setWorkspacePinned"].includes(name)) report(node, "raw workspace handle");
       if (!lifecycle && name === "archive" && !(file === "server/archives.ts" && source.slice(object.start, object.end) === "this.host.lifecycle()"))
         report(node, "raw archive handle");
       if (name === "archiveCleaned" && file !== "server/worktree-cleanup.ts") report(node, "cleanup proof outside cleanup");
     }
     if (node.type === "ObjectPattern") for (const p of node.properties ?? []) {
       const name = key(p.key);
-      if ((!cards && name === "timeline") || (!lifecycle && ["archiveWorkspace", "pin", "unpin", "setWorkspacePinned", ...policyMethods].includes(name))) report(p, "destructured capability");
+      if ((!cards && name === "timeline") || (!lifecycle && ["archiveWorkspace", "pin", "unpin", "setPinned", "setWorkspacePinned", ...policyMethods].includes(name))) report(p, "destructured capability");
       if (name === "paseo" && !lifecycle && !cards) report(p, "destructured raw context API");
     }
     if (node.type === "Identifier" && node.name === "timeline" && !cards) report(node, "timeline identifier");
