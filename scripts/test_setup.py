@@ -521,5 +521,190 @@ class SetupTests(unittest.TestCase):
             a.adopt_daemon(['daemon-service'])
         command.assert_not_called()
 
+    ADDRESS='user@example.com'
+
+    def owner_files(self):
+        return {kind:(self.paseo_home/f'owner/{kind}.json').read_bytes() if (self.paseo_home/f'owner/{kind}.json').exists() else None for kind in ('vault','policy')}
+
+    def host_values(self):
+        policy=read_owner(self.paseo_home/'owner/policy.json','policy')['decisions']
+        return (read_owner(self.paseo_home/'owner/vault.json','vault').get('testHost'),policy.get('testHost'),policy.get('modules',{}).get('test-host'))
+
+    def host_command(self,*args):
+        """Everything a user could see: usage errors, refusals and results. None of it may hold the address."""
+        with contextlib.redirect_stdout(io.StringIO()) as out,contextlib.redirect_stderr(io.StringIO()) as err:
+            try: code=setup.main(('test-host',*args))
+            except SystemExit as error: code=error.code
+            except RuntimeError as error: code=1;print(error)
+        text=out.getvalue()+err.getvalue()
+        for private in ('user@','example.com'): self.assertNotIn(private,text)
+        return code,text
+
+    def assert_refused(self,args,code,message):
+        before=self.owner_files()
+        actual,text=self.host_command(*args)
+        self.assertEqual(actual,code,text);self.assertIn(message,text)
+        self.assertEqual(self.owner_files(),before,args)
+
+    def test_test_host_first_address_turns_it_on_and_later_calls_change_only_given_items(self):
+        today=setup.today()
+        code,text=self.host_command('--address',self.ADDRESS)
+        self.assertEqual((code,json.loads(text)),(0,{'testHost':{'enabled':True,'date':today},'addressSaved':True,'dryRun':False}))
+        self.assertEqual(self.host_values(),({'address':self.ADDRESS},{'enabled':True,'date':today},None))
+        vault=self.owner_files()['vault']
+        self.assertEqual(self.host_command('--screen-hours','23:00-05:00')[0],0)
+        self.assertEqual(self.host_command('--off')[0],0)
+        self.assertEqual(self.host_values()[1],{'enabled':False,'screenHours':'23:00-05:00','date':today})
+        self.assertEqual(self.owner_files()['vault'],vault)
+        policy=self.owner_files()['policy']
+        self.assertEqual(self.host_command('--address','other.'+self.ADDRESS)[0],0)
+        self.assertEqual(self.host_values()[0],{'address':'other.'+self.ADDRESS})
+        self.assertEqual(self.owner_files()['policy'],policy)  # A replaced address does not turn it back on.
+        self.assertEqual(self.host_command('--on')[0],0)
+        self.assertEqual(self.host_values()[1],{'enabled':True,'screenHours':'23:00-05:00','date':today})
+
+    def test_test_host_first_address_with_off_and_an_unfinished_first_setup(self):
+        self.assertEqual(self.host_command('--address',self.ADDRESS,'--screen-hours','01:00-05:00','--off')[0],0)
+        self.assertEqual(self.host_values()[1],{'enabled':False,'screenHours':'01:00-05:00','date':setup.today()})
+        a=setup.Airport();policy=copy.deepcopy(a.policy);del policy['decisions']['testHost']
+        save_owner(a.policy_file,'policy',policy,policy['revision'])
+        self.assertEqual(self.host_command('--address',self.ADDRESS)[0],0)
+        self.assertEqual(self.host_values()[1],{'enabled':True,'date':setup.today()})
+
+    def test_test_host_first_setup_that_stops_between_the_writes_is_finished_by_repeating_it(self):
+        self.host_command('--screen-hours','01:00-05:00')
+        actual=setup.save_owner
+        def stop_second(*args):
+            if len(done)==1: raise RuntimeError('stopped')
+            done.append(args[1]);return actual(*args)
+        done=[]
+        with mock.patch.object(setup,'save_owner',side_effect=stop_second):
+            self.assertEqual(self.host_command('--address',self.ADDRESS)[0],1)
+        self.assertEqual((done,self.host_values()[0]),(['policy'],None))
+        self.assertEqual(self.host_command('--address',self.ADDRESS)[0],0)
+        self.assertEqual(self.host_values()[:2],({'address':self.ADDRESS},{'enabled':True,'screenHours':'01:00-05:00','date':setup.today()}))
+
+    def test_test_host_refusals_leave_both_owner_files_unchanged(self):
+        self.assert_refused(('--on',),1,'주소가 없습니다')
+        self.assertEqual(self.owner_files(),{'vault':None,'policy':None})
+        self.host_command('--address',self.ADDRESS)
+        for address in ('-oProxyCommand=user@example.com','user@example.com ls','user@example.com\n','user@example.com\t',''):
+            self.assert_refused(('--address='+address,'--screen-hours','01:00-05:00'),1,'$.testHost.address')
+        # A good address beside a refused time must not reach the vault either.
+        for hours in ('24:00-05:00','01:60-05:00','1:00-5:00','01:00','01:00-05:00\n','٠1:00-05:00',''):
+            self.assert_refused(('--address','new.'+self.ADDRESS,'--screen-hours='+hours),1,'$.decisions.testHost.screenHours')
+        self.assert_refused(('--address','new.'+self.ADDRESS,'--screen-hours','05:00-05:00'),1,'시작과 끝이 같습니다')
+
+    def test_test_host_usage_errors_and_options_of_other_actions(self):
+        self.host_command('--address',self.ADDRESS)
+        for args in ((),('--dry-run',),('--on','--off'),('--remove','--on'),('--remove','--address',self.ADDRESS),
+                     ('--remove','--screen-hours','01:00-05:00'),('--on','--root','/fixture'),('--on','--variant','A'),
+                     ('--on','--profile','server'),('--on','--with-auto-update'),('--on','--purge-owner'),('module','--on')):
+            self.assert_refused(args,2,'usage:')
+        for option in (('--address',self.ADDRESS),('--screen-hours','01:00-05:00'),('--on',),('--off',),('--remove',)):
+            for action in (('archive',),('install',),('enable','test-host')):
+                with contextlib.redirect_stderr(io.StringIO()) as err,self.assertRaises(SystemExit) as caught:
+                    setup.main((*action,*option))
+                self.assertEqual(caught.exception.code,2);self.assertIn('test-host 전용',err.getvalue())
+
+    def test_test_host_dry_run_and_stale_revision_write_nothing(self):
+        before=self.snapshot()
+        code,text=self.host_command('--address',self.ADDRESS,'--dry-run')
+        self.assertEqual(code,0);self.assertTrue(json.loads(text)['dryRun']);self.assertEqual(self.snapshot(),before)
+        self.host_command('--address',self.ADDRESS);before=self.snapshot()
+        self.assertEqual(self.host_command('--remove','--dry-run')[0],0);self.assertEqual(self.snapshot(),before)
+        stale=setup.Airport()
+        policy=copy.deepcopy(stale.policy);policy['notifications']['phoneNotifications']=True
+        save_owner(stale.policy_file,'policy',policy,policy['revision']);before=self.snapshot()
+        with self.assertRaisesRegex(RuntimeError,'revision 충돌'):
+            stale.set_test_host('new.'+self.ADDRESS,'01:00-05:00')
+        self.assertEqual(self.snapshot(),before)
+
+    def test_test_host_writes_the_first_address_last_and_removes_it_first(self):
+        actual,kinds=setup.save_owner,[]
+        def record(file,kind,*args): kinds.append(kind);return actual(file,kind,*args)
+        with mock.patch.object(setup,'save_owner',side_effect=record):
+            self.host_command('--address',self.ADDRESS);self.host_command('--remove')
+        self.assertEqual(kinds,['policy','vault','vault','policy'])
+
+    def test_test_host_remove_refuses_enabled_module_and_finishes_a_partial_removal(self):
+        self.host_command('--address',self.ADDRESS);self.execute('enable','test-host')
+        self.assert_refused(('--remove',),1,'disable test-host')
+        self.execute('disable','test-host')
+        full=self.owner_files()
+        everything=['vault.testHost','decisions.testHost','decisions.modules.test-host']
+        code,text=self.host_command('--remove')
+        self.assertEqual((code,json.loads(text)['removed']),(0,everything))
+        self.assertEqual(self.host_values(),(None,None,None))
+        after=self.owner_files()
+        self.assertEqual(json.loads(self.host_command('--remove')[1])['removed'],[]);self.assertEqual(self.owner_files(),after)
+        for left in everything:
+            with self.subTest(left=left):
+                for kind,content in full.items():
+                    value=json.loads(content)
+                    if left!='vault.testHost': value.pop('testHost',None)
+                    if kind=='policy':
+                        if left!='decisions.testHost': del value['decisions']['testHost']
+                        if left!='decisions.modules.test-host': del value['decisions']['modules']
+                    setup.atomic_json(self.paseo_home/f'owner/{kind}.json',value)
+                self.assertEqual(json.loads(self.host_command('--remove')[1])['removed'],[left])
+                self.assertEqual(self.host_values(),(None,None,None))
+
+    def test_test_host_equipment_installs_checks_clean_and_disable_removes_every_file(self):
+        self.host_command('--address',self.ADDRESS,'--screen-hours','01:00-05:00')
+        self.execute('enable','test-host')
+        code,result=self.execute('install');self.assertEqual(code,0,result)
+        folder=self.paseo_home/'airport/modules/test-host';source=self.root/'modules/test-host'
+        self.assertEqual({f.name:f.stat().st_mode&0o777 for f in folder.iterdir()},
+                         {'test-host.py':0o700,'agent.py':0o700,'screen-block.sb':0o600,'screen-allow.sb':0o600})
+        for file in folder.iterdir(): self.assertEqual(file.read_bytes(),(source/file.name).read_bytes())
+        code,result=self.execute('check');self.assertEqual((code,result['differences']),(0,[]))
+        address,decision,_=self.host_values()
+        self.execute('disable','test-host')
+        # Dropping the grant now would leave the files behind with nothing that deletes them.
+        self.assert_refused(('--remove',),1,'install을 먼저')
+        self.assertEqual(self.execute('install')[0],0)
+        self.assertEqual([f for f in folder.rglob('*') if f.is_file()],[])
+        self.assertFalse(any('test-host' in name for name in setup.Airport().record['generatedFiles']))
+        self.assertEqual(self.host_values(),(address,decision,{'enabled':False,'date':setup.today()}))
+        self.assertEqual(self.execute('check')[1]['differences'],[])
+        self.assertEqual(self.host_command('--remove')[0],0)
+        self.assertEqual(self.execute('install')[0],0);self.assertEqual(self.execute('check')[1]['differences'],[])
+
+    def test_ungranted_test_host_changes_no_plan_check_or_doctor_result(self):
+        def results(): return [self.execute(*args) for args in (('install','--dry-run'),('check',),('doctor',))]
+        for installed in (False,True):
+            with self.subTest(installed=installed):
+                if installed: self.execute('install')
+                present=results();self.assertNotIn('test-host',json.dumps(present))
+                (self.root/'modules/test-host').rename(self.base/'without')
+                try: self.assertEqual(results(),present)
+                finally: (self.base/'without').rename(self.root/'modules/test-host')
+        self.assertFalse((self.paseo_home/'airport/modules/test-host').exists())
+
+
+class NoBrowserScriptTests(unittest.TestCase):
+    """The npm script picks files by content; a stub node records what it would run."""
+    def select(self,files):
+        package=json.loads((Path(__file__).resolve().parents[1]/'plugin/role-workflow/package.json').read_text())['scripts']
+        with tempfile.TemporaryDirectory() as directory:
+            base=Path(directory);(base/'tests').mkdir();(base/'bin').mkdir()
+            for name,content in files.items(): (base/'tests'/name).write_text(content)
+            node=base/'bin/node';node.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > ran\nexit 7\n');node.chmod(0o755)
+            env={**os.environ,'PATH':str(base/'bin')+':/usr/bin:/bin'}
+            result=subprocess.run(['/bin/sh','-c',package['test:no-browser']],cwd=base,env=env,capture_output=True,text=True)
+            ran=(base/'ran').read_text().splitlines() if (base/'ran').exists() else None
+        return result.returncode,ran,package['test']
+
+    def test_only_browser_files_are_left_out_and_the_result_is_kept(self):
+        code,ran,full=self.select({'a.test.mjs':'one','b.test.mjs':"import 'playwright'",'c.test.mjs':'two','helper.mjs':''})
+        self.assertEqual(code,7)
+        self.assertEqual(ran,full.removeprefix('node ').replace('tests/*.test.mjs','tests/a.test.mjs tests/c.test.mjs').split())
+
+    def test_an_empty_selection_fails_without_running(self):
+        for files in ({},{'b.test.mjs':"import 'playwright'"}):
+            code,ran,_=self.select(files)
+            self.assertNotEqual(code,0);self.assertIsNone(ran)
+
 if __name__=='__main__':
     unittest.main()

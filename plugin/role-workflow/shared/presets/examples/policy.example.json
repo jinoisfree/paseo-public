@@ -26,6 +26,11 @@
         "date": "2026-01-01",
         "variant": "B"
       }
+    },
+    "testHost": {
+      "enabled": true,
+      "screenHours": "01:00-05:00",
+      "date": "2026-01-01"
     }
   }
 }

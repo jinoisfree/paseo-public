@@ -114,6 +114,24 @@ Claude 설정은 명세서 `presets/claude-home/settings.json`에 날짜 있는 
 있으면 1입니다. 비밀 값은 가립니다. `doctor`는 읽기 전용으로 CLI·로그인·키체인 항목 존재·모델·스킬·포트·cask 기록·업데이트를
 점검하고, 사람이 할 일을 안내합니다. 막는 문제가 있으면 종료 1입니다. 버전 호환성 경고만으로는 종료 1이 되지 않습니다. 모든 동작은 `--dry-run`을 지원합니다.
 
+### 시험용 컴퓨터(선택 설비)
+
+프로젝트의 시험을 다른 Mac에서 돌리는 test-host 설비입니다. 권장 설비가 아니므로 직접 고른 경우에만 설치됩니다.
+시험용 컴퓨터에는 비밀번호 없는 SSH 접속, Apple 개발 도구(`xcode-select --install`), 프로젝트가 쓰는 도구(Node.js 등)가 필요합니다.
+주소와 시간은 이 설비가 들어 있는 버전을 설치한 뒤에 넣습니다.
+
+```sh
+python3 scripts/setup.py enable test-host
+python3 scripts/setup.py test-host --address user@example.com --screen-hours 01:00-05:00
+./install.sh
+# 잠시 끄고 켤 때
+python3 scripts/setup.py test-host --off
+python3 scripts/setup.py test-host --on
+```
+
+준 항목만 바뀌며, 주소를 처음 넣으면 사용이 켜집니다. `--screen-hours`는 화면이 필요한 시험을 허용할 시간으로, 시험용 컴퓨터의 현지 시각입니다.
+넣지 않으면 화면 시험은 늘 이 컴퓨터에서 돕니다. 프로젝트에서 부르는 방법은 [설비 안내](modules/README.md#시험용-컴퓨터-test-host)에 있습니다.
+
 ### 사장 칸과 데이터
 
 - 금고: `$PASEO_HOME/owner/vault.json`의 도구 경로·키체인 참조. 토큰 값은 넣지 않습니다.
@@ -160,6 +178,14 @@ launchd PATH에는 node·python 디렉터리와 안정된 시스템 경로만 �
 데몬이 꺼져 있으면 config 파일을 원자적으로 고칩니다. 사장 칸·사물함·작업·로그·백업은 보존합니다.
 설치 실패 시 출력된 백업의 본체 설정을 복원하고 이전 운영 clone으로 다시 등록하세요. 자동으로 plugin remove를 실행하지 않습니다.
 이관 이전 버전으로 롤백하면 이관 후 policy에서 바꾼 설정은 이전 버전에 반영되지 않습니다.
+test-host가 없는 이전 버전은 그 설정을 모르는 값으로 보고 거절합니다. 롤백하기 전에 설비를 끄고 설정을 지우세요. 설비가 켜져 있거나 설비 파일이 남아 있으면 `--remove`는 거절됩니다.
+
+```sh
+python3 scripts/setup.py disable test-host
+./install.sh
+python3 scripts/setup.py test-host --remove
+```
+
 자동 업데이트가 후보 검증에 실패하면 업데이터가 직전 배포판으로 되돌립니다.
 계약 8·9의 예전 병렬개발 작업(갈래별 worktree·대화)은 지원을 끝냈습니다. 그 기록과 사물함 파일(`parallel`·`parallel-v2`·`parallel-v3`)·worktree·브랜치는 지우지 않고 읽기 전용으로 두며, 업데이트 점검을 막지도 않습니다.
 옛 접기 감시는 제거 시 공항 라벨 범위에서 정리합니다. 앱을 과거에 재서명했다면 공식 앱을 다시 설치하세요.

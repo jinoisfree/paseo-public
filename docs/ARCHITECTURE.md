@@ -32,12 +32,12 @@ Paseo 본체 칸과 함께 대응시킨다. 기계용 원본은 [소유표](../p
 | 본체 설치 기록 | 패키지 관리자의 앱 기록 | Homebrew |
 | 공항 시설 | 엔진·대시보드·설치기·refresh | plugin/role-workflow、scripts |
 | 시설 런타임 생성물 | rules 해시별 사본·guides·push guard | 사장 홈의 role-workflow |
-| 시설 설비 | 실행기·계정 전환·사용량·데몬·감시·인증 유지·보관 | modules |
+| 시설 설비 | 실행기·계정 전환·사용량·데몬·감시·인증 유지·보관·시험용 컴퓨터 실행 | modules |
 | 직원 도구 집행 | 위험 행동 확인·통제 | 시설 |
 | 매뉴얼 서가 | 역할 규칙 | plugin/role-workflow/rules |
 | 공용 명세서 | 권장 설정·본체 키·프로필 틀·운영 프로필 | plugin/role-workflow/shared/presets |
-| 사장 금고 | 키체인 참조·계정 이름·도구 경로·백업 위치 | `$PASEO_HOME/owner/vault.json` |
-| 사장 지시서 | 설비 허가·시각·알림·프로필·권장값 차이·folderRoots | `$PASEO_HOME/owner/policy.json` |
+| 사장 금고 | 키체인 참조·계정 이름·도구 경로·백업 위치·시험용 컴퓨터 주소 | `$PASEO_HOME/owner/vault.json` |
+| 사장 지시서 | 설비 허가·시각·알림·프로필·권장값 차이·folderRoots·시험용 컴퓨터 사용 여부와 화면 허용 시간 | `$PASEO_HOME/owner/policy.json` |
 | 직원 명부 | 실제 에이전트 프로필 | 본체 daemon.agentProfiles |
 | 사장 매뉴얼 | 개인 스킬 | 제품 스킬 폴더의 사장 항목 |
 | 사장 셸 | PATH·함수 | 사장 홈의 셸 설정 |
@@ -56,6 +56,10 @@ Claude 직원은 `$PASEO_HOME/claude-home`, Codex는 `$PASEO_HOME/codex-home`에
 server 데몬 설비는 기본 B(foreground + launchd KeepAlive)다. 기본값의 원본은
 `modules/daemon-service/module.json`의 defaultVariant이며 사장 지시서에 명시한 A/B가 우선한다.
 앱 버전 전환은 B에서 kickstart -k 하나로, A에서 stop → kickstart로 supervisor를 한 번 교체한다.
+
+시험용 컴퓨터 설비(`modules/test-host`)의 주소는 금고의 `testHost`, 사용 여부·화면 허용 시간은 지시서의 `decisions.testHost`가 원본이다.
+두 값은 `scripts/setup.py test-host`만 쓰고, `--remove`로 지울 때까지 남는다. 권장값은 없다.
+시험용 컴퓨터에는 아무것도 설치하지 않는다. 실행마다 임시 폴더를 만들고 끝나면 지우며, 끊겨 남은 폴더는 다음 실행이 지운다.
 
 ## 원칙
 

@@ -1,0 +1,15 @@
+; 화면 시험(--screen)의 규칙. 화면은 열어 두고, 멈춘 뒤에도 남을 수 있는 앱을 따로 띄우는 길만 막는다.
+; 인자: MARK·SIBLING(실행별 표식과 옆 파일, 심볼릭 링크를 푼 경로)
+(version 1)
+(allow default)
+
+(deny appleevent-send)
+(deny job-creation)
+(deny lsopen)
+
+; 관리자 권한이 붙은 ps는 차단 안에서 실행되지 않는다.
+(allow process-exec (literal "/bin/ps") (with no-sandbox))
+
+; 이 실행의 자손을 알아보는 표식(agent.py의 belongs). 두 파일은 시험이 지우거나 바꾸지 못한다.
+(deny file-read-data (literal (param "MARK")))
+(deny file-write* (literal (param "MARK")) (literal (param "SIBLING")))

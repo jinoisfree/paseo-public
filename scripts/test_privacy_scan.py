@@ -42,4 +42,20 @@ class PrivacyTests(unittest.TestCase):
         issues,_=privacy.scan('io.github.jinoisfree.paseo-public.auto-update',['auto-update'])
         self.assertEqual(issues[0]['kind'],'private-deny-list')
 
+    def test_only_names_starting_with_the_apple_namespace_are_public(self):
+        for line in ['com.apple.windowserver.active','(global-name "com.apple.pasteboard.1")']:
+            issues,allowed=privacy.scan(line)
+            self.assertEqual(issues,[],line)
+            self.assertEqual([entry['kind'] for entry in allowed],['apple-service-label'])
+        for label in ['com.'+'apple-x.y','com.'+'applefoo.bar','com.'+'fixture.apple.daemon',
+                      'fixture.'+'com.'+'apple.daemon','fixture-'+'com.'+'apple.daemon','net.'+'com.'+'apple.daemon']:
+            issues,allowed=privacy.scan(label)
+            self.assertEqual([entry['kind'] for entry in issues],['private-service-label'],label)
+            self.assertEqual(allowed,[])
+        # A public name does not hide a private one on the same line, and the deny entry still wins.
+        issues,_=privacy.scan('com.apple.tccd.system '+'com.'+'fixture.daemon')
+        self.assertEqual([entry['kind'] for entry in issues],['private-service-label'])
+        issues,_=privacy.scan('com.apple.fixture-private',['fixture-private'])
+        self.assertEqual(issues[0]['kind'],'private-deny-list')
+
 if __name__=='__main__':unittest.main()

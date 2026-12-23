@@ -1,0 +1,40 @@
+{
+  "id": "test-host",
+  "description": "전체 시험을 시험용 컴퓨터로 보내는 도구",
+  "requires": [
+    "python3",
+    "git",
+    "ssh",
+    "시험용 Mac의 SSH 접속과 Xcode 명령줄 도구"
+  ],
+  "installationImpact": [
+    "공항 설비 폴더에 실행 도구와 차단 규칙 파일 생성(상주 작업 없음)",
+    "사용을 켠 뒤 시험을 실행할 때마다 시험용 Mac에 SSH로 접속해 임시 폴더를 만들고 지움"
+  ],
+  "installs": [
+    {
+      "source": "modules/test-host/test-host.py",
+      "target": "$INSTALL_ROOT/modules/test-host/test-host.py"
+    },
+    {
+      "source": "modules/test-host/agent.py",
+      "target": "$INSTALL_ROOT/modules/test-host/agent.py"
+    },
+    {
+      "source": "modules/test-host/screen-block.sb",
+      "target": "$INSTALL_ROOT/modules/test-host/screen-block.sb"
+    },
+    {
+      "source": "modules/test-host/screen-allow.sb",
+      "target": "$INSTALL_ROOT/modules/test-host/screen-allow.sb"
+    }
+  ],
+  "vaultKeys": [
+    "testHost.address"
+  ],
+  "policyKeys": [
+    "decisions.modules",
+    "decisions.testHost"
+  ],
+  "conflicts": []
+}

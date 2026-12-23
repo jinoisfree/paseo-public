@@ -13,5 +13,8 @@
   "paths": {
     "app": "<Paseo.app 절대경로>",
     "backupDir": "<백업 폴더>"
+  },
+  "testHost": {
+    "address": "user@example.com"
   }
 }

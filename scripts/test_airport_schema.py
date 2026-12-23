@@ -71,6 +71,31 @@ class OwnerSchemaTests(unittest.TestCase):
                         self.assertTrue(str(error.exception).startswith(f'$.roleWorkflow.{field}:'))
                         self.assertNotIn(str(threshold), str(error.exception))
 
+    def test_test_host_address_and_hours_are_checked_without_leaking_values(self):
+        vault = json.loads((PRESETS / 'examples/vault.example.json').read_text())
+        policy = json.loads((PRESETS / 'examples/policy.example.json').read_text())
+        date = {'date': '2026-01-01'}
+        def check(kind, value):
+            owner = copy.deepcopy(vault if kind == 'vault' else policy)
+            (owner if kind == 'vault' else owner['decisions'])['testHost'] = value
+            validate_owner(kind, owner)
+        for value in ('fixture', 'user@example.com', 'user@test-host', 'a'):
+            check('vault', {'address': value})
+        for hours in ('00:00-23:59', '23:00-05:00', '19:30-20:00'):
+            check('policy', {'enabled': True, 'screenHours': hours, **date})
+        check('policy', {'enabled': False, **date})
+        for value in [{}, {'address': None}, {'address': 'fixture', 'port': 22},
+                      *({'address': text} for text in ('', '-fixture', ' fixture', 'fixture ', 'fixture host', 'fixture\n', '\nfixture', 'fixture\tx', '-'))]:
+            with self.subTest(value=value), self.assertRaises(ValueError) as error:
+                check('vault', value)
+            self.assertNotIn('fixture', str(error.exception))
+        for value in [{'enabled': True}, date, {'enabled': 1, **date}, {'enabled': True, 'date': '2026-02-30'},
+                      {'enabled': True, 'address': 'fixture', **date},
+                      *({'enabled': True, 'screenHours': text, **date} for text in (
+                          '', '24:00-05:00', '01:60-05:00', '1:00-05:00', '01:00-05:00\n', ' 01:00-05:00', '01:00-24:00', '01:00', '٠1:00-05:00', None))]:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                check('policy', value)
+
     def test_number_preserves_integer_precision_for_range_checks(self):
         limit = 10**400
         schema = {'type': 'number', 'maximum': limit}
@@ -85,7 +110,7 @@ class OwnerSchemaTests(unittest.TestCase):
     def test_modules_have_valid_manifests_and_real_template_sources(self):
         schema = json.loads((SCHEMAS / 'module.schema.json').read_text())
         manifests = sorted((ROOT / 'modules').glob('*/module.json'))
-        self.assertEqual(len(manifests), 10)
+        self.assertEqual(len(manifests), 11)
         for file in manifests:
             value = json.loads(file.read_text()); validate_schema(value, schema)
             self.assertEqual(value['id'], file.parent.name)

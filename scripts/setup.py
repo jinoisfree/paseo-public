@@ -20,7 +20,7 @@ from public_runtime import (ROOT, AUTO_UPDATE_LABEL, paseo_home, config_path, au
     load_config, node_executable, app_path, busy_workflows, verify_plugin_entries,
     auto_update_agent_state, auto_update_agent_installed)
 from owner_store import atomic_bytes, atomic_json, read_owner, save_owner, today
-from airport_schema import validate_schema, SCHEMAS
+from airport_schema import validate_owner, validate_schema, SCHEMAS
 from equipment import plan as equipment_plan
 from claude_home import desired as claude_desired
 
@@ -407,6 +407,71 @@ class Airport:
         if not dry_run:
             self.policy = save_owner(self.policy_file, 'policy', policy, self.policy['revision'])
         return {'archiveRotate': decision, 'dryRun': dry_run}
+
+    def set_test_host(self, address=None, screen_hours=None, enabled=None, dry_run=False):
+        """Owner decision for test-host. The address stays in the vault and never enters the result."""
+        vault, policy = copy.deepcopy(self.vault), copy.deepcopy(self.policy)
+        decision = policy['decisions'].get('testHost')
+        # The first address turns it on, and so does repeating a first setup that stopped halfway.
+        if address is not None and enabled is None and ('testHost' not in vault or decision is None):
+            enabled = True
+        if address is not None:
+            vault['testHost'] = {'address': address}
+        if enabled and 'testHost' not in vault:
+            raise RuntimeError('시험용 컴퓨터 주소가 없습니다. --address로 먼저 넣으세요.')
+        if enabled is not None or screen_hours is not None:
+            decision = {'enabled': False, **(decision or {}), 'date': today()}
+            if enabled is not None: decision['enabled'] = enabled
+            if screen_hours is not None: decision['screenHours'] = screen_hours
+            policy['decisions']['testHost'] = decision
+        self.save_test_host(vault, policy, dry_run)
+        return {'testHost': decision, 'addressSaved': 'testHost' in vault, 'dryRun': dry_run}
+
+    def remove_test_host(self, dry_run=False):
+        """Before a rollback: older versions refuse these keys and the unknown module."""
+        vault, policy = copy.deepcopy(self.vault), copy.deepcopy(self.policy)
+        grant = policy['decisions'].get('modules', {}).get('test-host')
+        if grant and grant['enabled']:
+            raise RuntimeError('test-host 설비가 켜져 있습니다. setup.py disable test-host 후 install을 먼저 실행하세요.')
+        # install finds the files to delete through this grant; without it they would stay for good.
+        folder = self.directory/'airport/modules/test-host'
+        if grant and any(Path(name).parent == folder.resolve() for name in self.record.get('generatedFiles', [])):
+            raise RuntimeError('test-host 설비 파일이 남아 있습니다. install을 먼저 실행하세요.')
+        removed = [name for name, values, key in (
+            ('vault.testHost', vault, 'testHost'),
+            ('decisions.testHost', policy['decisions'], 'testHost'),
+            ('decisions.modules.test-host', policy['decisions'].get('modules', {}), 'test-host'),
+        ) if values.pop(key, None) is not None]
+        self.save_test_host(vault, policy, dry_run)
+        return {'removed': removed, 'dryRun': dry_run}
+
+    def save_test_host(self, vault, policy, dry_run):
+        # Two files: refuse a bad value or a stale revision before the first write, not between them.
+        try:
+            validate_owner('vault', vault)
+            validate_owner('policy', policy)
+        except ValueError as error:
+            raise RuntimeError(f'시험용 컴퓨터 설정을 저장하지 않았습니다. {error}') from error
+        hours = policy['decisions'].get('testHost', {}).get('screenHours')
+        if hours and hours[:5] == hours[6:]:
+            raise RuntimeError('화면 시험 시간의 시작과 끝이 같습니다.')
+        if dry_run:
+            return
+        for file, kind, current in ((self.vault_file, 'vault', self.vault), (self.policy_file, 'policy', self.policy)):
+            if read_owner(file, kind)['revision'] != current['revision']:
+                raise RuntimeError(f'사장 칸 revision 충돌: {file}. 다시 읽고 실행하세요.')
+        def save_vault():
+            if vault != self.vault:
+                self.vault = save_owner(self.vault_file, 'vault', vault, self.vault['revision'])
+        # The address goes in last and comes out first, so stopping between the writes leaves nowhere to
+        # connect and repeating the same command finishes the job.
+        first = 'testHost' in vault and 'testHost' not in self.vault
+        if not first:
+            save_vault()
+        if policy != self.policy:
+            self.policy = save_owner(self.policy_file, 'policy', policy, self.policy['revision'])
+        if first:
+            save_vault()
 
     def set_module(self, module_id, enabled, variant=None, dry_run=False):
         if not module_id or not re.fullmatch(r'[a-z][a-z0-9-]*', module_id):
@@ -1056,7 +1121,7 @@ def verify_registration(paseo, home, after='install', plugin_id='role-workflow')
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['install', 'refresh', 'check', 'doctor', 'uninstall', 'enable', 'disable', 'archive'])
+    parser.add_argument('action', choices=['install', 'refresh', 'check', 'doctor', 'uninstall', 'enable', 'disable', 'archive', 'test-host'])
     parser.add_argument('module', nargs='?')
     parser.add_argument('--variant', choices=['A', 'B'])
     parser.add_argument('--dry-run', action='store_true')
@@ -1067,9 +1132,23 @@ def main(argv=None):
     parser.add_argument('--purge-owner', action='store_true')
     parser.add_argument('--root', help='archive 전용: 기록 보관 절대경로(예: 외장 SSD)')
     parser.add_argument('--days', type=int, help='archive 전용: 보관 기준 일수')
+    parser.add_argument('--address', help='test-host 전용: 시험용 컴퓨터의 SSH 주소(금고에 저장)')
+    parser.add_argument('--screen-hours', help='test-host 전용: 화면 시험 허용 시간 HH:MM-HH:MM')
+    switch = parser.add_mutually_exclusive_group()
+    switch.add_argument('--on', dest='enabled', action='store_true', default=None, help='test-host 전용: 사용')
+    switch.add_argument('--off', dest='enabled', action='store_false', default=None, help='test-host 전용: 사용 안 함')
+    parser.add_argument('--remove', action='store_true', help='test-host 전용: 저장한 설정과 설비 허가 기록 삭제')
     args = parser.parse_args(argv)
     if (args.root or args.days) and args.action != 'archive':
         parser.error('--root·--days는 archive 전용입니다.')
+    changes = any(value is not None for value in (args.address, args.screen_hours, args.enabled))
+    if args.action != 'test-host':
+        if changes or args.remove:
+            parser.error('--address·--screen-hours·--on·--off·--remove는 test-host 전용입니다.')
+    elif changes == args.remove:
+        parser.error('test-host에는 --address·--screen-hours·--on·--off 중 하나 이상 또는 --remove만 필요합니다.')
+    elif args.profile or args.with_auto_update:
+        parser.error('--profile·--with-auto-update는 test-host에 쓰지 않습니다.')
     if (args.action in ('enable', 'disable')) != bool(args.module):
         parser.error('enable·disable에는 설비 id가 필요하며 다른 동작에는 쓰지 않습니다.')
     if args.variant and args.action != 'enable':
@@ -1097,6 +1176,13 @@ def main(argv=None):
             return 2
     if args.action == 'archive':
         result = airport.set_archive(args.root, args.days, args.dry_run)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.action == 'test-host':
+        if not args.dry_run and os.geteuid() == 0:
+            raise RuntimeError('sudo 없이 실행하세요.')
+        result = airport.remove_test_host(args.dry_run) if args.remove else airport.set_test_host(
+            args.address, args.screen_hours, args.enabled, args.dry_run)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     if args.action in ('enable', 'disable'):

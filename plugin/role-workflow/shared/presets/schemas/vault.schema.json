@@ -65,6 +65,19 @@
       },
       "required": [],
       "additionalProperties": false
+    },
+    "testHost": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "type": "string",
+          "pattern": "^[^\\s-]\\S*(?![\\s\\S])"
+        }
+      },
+      "required": [
+        "address"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [
