@@ -183,6 +183,11 @@ class Project:
             if spec.startswith(":") and not spec.startswith(":("):
                 raise Usage("--exclude의 줄인 표시는 :(top)처럼 풀어서 적는다.")
             self.exclude.append(f":(exclude,{spec[2:]}" if spec.startswith(":(") else f":(exclude){spec}")
+        if not os.path.isdir(self.cwd):
+            raise Usage("--project나 --cwd의 폴더가 없다.")
+        self.top = None
+        if git(self.folder, "rev-parse", "--is-inside-work-tree").stdout != b"true\n":
+            return  # 보낼 기록이 없다. files()가 이 컴퓨터에서 돌리게 한다.
         self.top, prefix = self.locate(self.folder, "--project가 Git 작업 폴더가 아니다.")
         top, self.prefix = self.locate(self.cwd, "--cwd가 프로젝트 안의 폴더가 아니다.")
         if top != self.top or not self.prefix.startswith(prefix):
@@ -199,6 +204,8 @@ class Project:
 
     def files(self):
         """보낼 파일 이름. 지운 파일은 목록에 남아 있으므로 실제로 있는 것만 고른다."""
+        if not self.top:
+            raise RunHere("Git 저장소가 아님")
         if git(self.top, "rev-parse", "--quiet", "--verify", "HEAD").returncode:
             raise RunHere("커밋이 없는 저장소임")
         index = git(self.top, "ls-files", "-s", "-z").stdout.split(b"\0")

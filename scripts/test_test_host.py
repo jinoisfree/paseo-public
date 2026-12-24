@@ -300,10 +300,8 @@ class LocalTest(Case):
                 self.assertEqual((code, out, self.ssh_calls()), (2, "", []))
 
     def test_wrong_usage(self):
-        outside = self.base / "outside"
-        outside.mkdir()
         for args in ((), ("--",), ("echo",), ("--jobs", "0", "--", "true"), ("--jobs", "x", "--", "true"),
-                     ("--jobs", "--", "true"), ("--unknown", "--", "true"), ("--project", str(outside), "--", "true"),
+                     ("--jobs", "--", "true"), ("--unknown", "--", "true"), ("--project", str(self.base / "none"), "--", "true"),
                      ("--cwd", "..", "--", "true"), ("--cwd", "/", "--", "true"), ("--cwd", "none", "--", "true"),
                      ("--exclude", ":!x", "--", "true")):
             with self.subTest(args=args):
@@ -318,6 +316,9 @@ class LocalTest(Case):
         self.git("update-index", "--add", "--cacheinfo", f"160000,{head},sub")
         self.assertStaysHere("하위 모듈이 있음")
         shutil.rmtree(self.root / ".git")
+        self.assertStaysHere("Git 저장소가 아님")
+        (self.root / "sub").mkdir()
+        self.assertEqual(self.run_tool("--cwd", "sub", "--", "pwd")[:2], (0, str(self.root / "sub")))
         self.git("init", "-q")
         self.assertStaysHere("커밋이 없는 저장소임")
 
