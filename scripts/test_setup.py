@@ -76,7 +76,7 @@ class SetupTests(unittest.TestCase):
         self.config = self.paseo_home/'config.json'
         self.config.write_text(json.dumps({'agents':{'providers':{'codex':{'env':{'PRIVATE_TOKEN':'do-not-print-fixture'}}}},'plugins':{'unrelated':{'enabled':True}}}))
         (self.paseo_home/'paseo.pid').write_text(json.dumps({'pid':os.getpid()}))
-        self.env = mock.patch.dict(os.environ, {'HOME':str(self.home), 'PASEO_HOME':str(self.paseo_home), 'PASEO_PUBLIC_CONFIG':str(self.legacy), 'PASEO_PUBLIC_NODE':str(self.bin/'node'), 'FIXTURE_EVENTS':str(self.events)})
+        self.env = mock.patch.dict(os.environ, {'HOME':str(self.home), 'PASEO_HOME':str(self.paseo_home), 'PASEO_APP':str(self.app), 'PASEO_PUBLIC_CONFIG':str(self.legacy), 'PASEO_PUBLIC_NODE':str(self.bin/'node'), 'FIXTURE_EVENTS':str(self.events)})
         self.env.start(); self.addCleanup(self.env.stop)
         # A Paseo-launched shell exports the real staff homes; fixtures must not inherit them.
         for name in ('CLAUDE_CONFIG_DIR', 'CODEX_HOME'): os.environ.pop(name, None)
