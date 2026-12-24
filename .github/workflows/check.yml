@@ -32,7 +32,10 @@ jobs:
       - run: npm ci
       - run: npx playwright install chromium
       - run: npm run typecheck
+      # Local runs skip disk flushes for speed; this one keeps them.
       - run: npm test
+        env:
+          PASEO_TEST_REAL_SYNC: "1"
       - run: python -W error::SyntaxWarning -m unittest discover -s scripts -p 'test_*.py'
       # The private deny list never leaves the maintainer's machine; CI runs the public patterns.
       - run: python scripts/privacy_scan.py > privacy-scan.json || (cat privacy-scan.json; exit 1)

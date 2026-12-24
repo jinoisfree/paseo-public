@@ -5,8 +5,8 @@
   "type": "module",
   "scripts": {
     "typecheck": "tsgo --noEmit",
-    "test": "node --import ./tests/test-home.mjs --import tsx --test tests/*.test.mjs",
-    "test:no-browser": "files=$(grep -L playwright tests/*.test.mjs); [ -n \"$files\" ] || { echo '브라우저를 쓰지 않는 시험 파일이 없습니다.' >&2; exit 1; }; node --import ./tests/test-home.mjs --import tsx --test $files",
+    "test": "node --import ./tests/test-home.mjs --import tsx scripts/run-tests.mjs",
+    "test:no-browser": "node --import ./tests/test-home.mjs --import tsx scripts/run-tests.mjs --no-browser",
     "rules:sync": "tsx scripts/sync-rules.mts"
   },
   "devDependencies": {

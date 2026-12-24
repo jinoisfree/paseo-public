@@ -683,28 +683,5 @@ class SetupTests(unittest.TestCase):
         self.assertFalse((self.paseo_home/'airport/modules/test-host').exists())
 
 
-class NoBrowserScriptTests(unittest.TestCase):
-    """The npm script picks files by content; a stub node records what it would run."""
-    def select(self,files):
-        package=json.loads((Path(__file__).resolve().parents[1]/'plugin/role-workflow/package.json').read_text())['scripts']
-        with tempfile.TemporaryDirectory() as directory:
-            base=Path(directory);(base/'tests').mkdir();(base/'bin').mkdir()
-            for name,content in files.items(): (base/'tests'/name).write_text(content)
-            node=base/'bin/node';node.write_text('#!/bin/sh\nprintf "%s\\n" "$@" > ran\nexit 7\n');node.chmod(0o755)
-            env={**os.environ,'PATH':str(base/'bin')+':/usr/bin:/bin'}
-            result=subprocess.run(['/bin/sh','-c',package['test:no-browser']],cwd=base,env=env,capture_output=True,text=True)
-            ran=(base/'ran').read_text().splitlines() if (base/'ran').exists() else None
-        return result.returncode,ran,package['test']
-
-    def test_only_browser_files_are_left_out_and_the_result_is_kept(self):
-        code,ran,full=self.select({'a.test.mjs':'one','b.test.mjs':"import 'playwright'",'c.test.mjs':'two','helper.mjs':''})
-        self.assertEqual(code,7)
-        self.assertEqual(ran,full.removeprefix('node ').replace('tests/*.test.mjs','tests/a.test.mjs tests/c.test.mjs').split())
-
-    def test_an_empty_selection_fails_without_running(self):
-        for files in ({},{'b.test.mjs':"import 'playwright'"}):
-            code,ran,_=self.select(files)
-            self.assertNotEqual(code,0);self.assertIsNone(ran)
-
 if __name__=='__main__':
     unittest.main()

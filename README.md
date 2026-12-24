@@ -213,6 +213,8 @@ python3 scripts/privacy_scan.py --staged
 ```
 
 Playwright 브라우저는 개발 테스트에만 필요합니다.
+플러그인 시험은 디스크 저장 완료를 기다리지 않고 오래 걸리는 파일부터 동시에 돌립니다. 실제 저장까지 기다리려면
+`PASEO_TEST_REAL_SYNC=1 npm test`를 실행합니다. CI는 이 방식으로 돌립니다.
 GitHub Actions(`.github/workflows/check.yml`)가 푸시와 PR마다 macOS·Node 22에서 위 검사와
 생성 규칙 동기화 여부를 확인합니다. 개인 차단 목록은 CI에 없으므로 공용 패턴만 검사합니다.
 

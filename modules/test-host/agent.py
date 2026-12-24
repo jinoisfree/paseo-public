@@ -355,7 +355,7 @@ class Run:
         home = os.path.realpath(os.path.expanduser("~"))
         self.sandbox = ["/usr/bin/sandbox-exec", "-D", f"MARK={folder}/mark", "-D", f"SIBLING={folder}/sibling",
                         "-D", f"HOME={home}", "-f", f"{folder}/{profile}"]
-        jobs = self.job["jobs"] or (os.cpu_count() * 4 + 4) // 5
+        jobs = self.job["jobs"] or os.cpu_count()  # nice로 띄우므로 주인이 쓰는 일이 먼저 돈다.
         self.env = {**test_environment(), "TEST_HOST_PLACE": "remote", "TEST_HOST_WORK": f"{folder}/w",
                     "TEST_HOST_JOBS": str(jobs), "TMPDIR": f"{folder}/t/"}
 

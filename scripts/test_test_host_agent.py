@@ -417,7 +417,7 @@ class RunTests(HostCase):
         output, answer = self.finish(process)
         self.assertEqual(answer, {"done": 0}, output)
         self.assertEqual([line.strip() for line in output.splitlines()], [
-            f"remote {(os.cpu_count() * 4 + 4) // 5} {folder}/w {folder}/t/",
+            f"remote {os.cpu_count()} {folder}/w {folder}/t/",
             f"none none /usr/bin:/bin:{self.home}/.local/bin:/opt/homebrew/bin:/usr/local/bin",
             f"{folder}/t/:", "", f"{folder}/w:", f"{folder}/repo", str(min(os.nice(0) + 10, 20)), "y", "141", "error"])
 
