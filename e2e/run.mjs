@@ -221,6 +221,7 @@ async function step(name, fn) {
   if (followUpOnly && !/plugin installs|follow-up review/.test(name)) return;
   if (!followUpOnly && /follow-up review/.test(name)) return;
   if (argv.includes("--autorec-only") && !/plugin installs|airport C26|AUTOREC:|the plugin logged/.test(name)) return;
+  if (argv.includes("--test-host-only") && !/plugin installs|TEST-HOST:|the plugin logged/.test(name)) return;
   if (argv.includes("--parallel-only") && !/plugin installs|C10 parallel development|the plugin logged/.test(name)) return;
   if (argv.includes("--coordination-only") && !/plugin installs|COORDINATION:|the plugin logged/.test(name)) return;
   if (argv.includes("--contract12-only") && !/plugin installs|C12:|the plugin logged/.test(name)) return;
@@ -812,6 +813,37 @@ try {
     } finally { writeFileSync(control, JSON.stringify({ mode: "text", text: "2" })); }
   });
 
+  await step("TEST-HOST: conversations opened before the tool was installed are told about it at their next message", async () => {
+    const tool = join(home, "airport/modules/test-host/test-host.py");
+    const told = (text) => readFileSync(modelLog, "utf8").trim().split("\n").map((line) => JSON.parse(line))
+      .filter((call) => call.last.includes(text)).map((call) => call.testHost);
+    const send = async (tag) => {
+      for (const [provider, agent] of agents) {
+        const text = `${tag}-${provider}`;
+        await createPaseoApi(await connectClient()).agents.ref(agent).send(text);
+        await waitFor(`${text} reaches the model`, async () => told(text).length);
+        await waitFor(`${text} finishes`, async () => (await createPaseoApi(client).agents.ref(agent).refresh()).agent.status === "idle");
+      }
+    };
+    const reload = async () => {
+      const result = await cli("plugin", "reload", "role-workflow");
+      assert(result.code === 0, result.stderr);
+    };
+    writeFileSync(control, JSON.stringify({ mode: "text", text: "2" }));
+    const agents = await Promise.all(["claude", "codex"].map(async (provider) => [provider, await runAgent(`testhost-first-${provider}`, provider)]));
+    try {
+      for (const [provider] of agents) assert(told(`testhost-first-${provider}`).every((value) => !value), "told without the tool");
+      await mkdir(dirname(tool), { recursive: true });
+      writeFileSync(tool, "");
+      await reload();
+      await send("testhost-second");
+      for (const [provider] of agents) assert(told(`testhost-second-${provider}`).some(Boolean), `${provider} was not told after the reload`);
+      for (const [, agent] of agents) assert(!readFileSync(agentFile(agent), "utf8").includes("시험 실행 위치:"), "the line was saved with the conversation");
+    } finally {
+      await rm(tool, { force: true });
+      await reload();
+    }
+  });
   await step("state and plugin survive a daemon restart", async () => {
     const flows = state().workflows.length;
     policyBeforeRestart=readFileSync(policyFile,"utf8");

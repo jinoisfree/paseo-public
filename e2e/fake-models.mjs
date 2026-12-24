@@ -96,6 +96,7 @@ async function responses(parsed, res) {
       role,
       tools,
       system: instructions.length,
+      testHost: instructions.includes("시험 실행 위치:"),
       instructions: instructions.slice(0, 200000),
       last: textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content).slice(-2000),
       ...(settings.followUpLog && tools.length ? { request: textOf(lastUser?.content?.map?.((part) => ({ text: part.text ?? part.input_text })) ?? lastUser?.content).slice(0, 40000) } : {}),
@@ -226,6 +227,7 @@ createServer((req, res) => {
         at: new Date().toISOString(),
         mode,
         system: system.length,
+        testHost: system.includes("시험 실행 위치:"),
         role,
         last: last.slice(-2000),
         // The whole request, for scenarios that must count what a conversation really received.

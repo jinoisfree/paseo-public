@@ -73,15 +73,17 @@ export function materializeRules(dataDir: string): Promise<string | null> {
   return job;
 }
 
-/** Names the installed tool, so every project uses it without its own instructions. Empty without the equipment. */
-function testHostLine(): string {
+/**
+ * Names the installed test tool and today's rule for it. Given each time a conversation opens and never saved with it,
+ * so conversations that were already open follow too. Null without the equipment.
+ */
+export function testHostInstructions(readme?: string | null): string | null {
   const tool = path.join(paseoHome(), "airport/modules/test-host/test-host.py");
-  return existsSync(tool)
-    ? `\n시험 실행 위치: 어느 프로젝트든 전체 시험은 프로젝트 폴더에서 python3 ${JSON.stringify(tool)} run --setup '준비 명령' -- 시험 명령 으로 돌린다. 돌리기 전에 20-implementation.md 5.7절을 읽는다.`
-    : "";
+  if (!readme || !existsSync(tool)) return null;
+  return `시험 실행 위치: 어느 프로젝트든 전체 시험은 프로젝트 폴더에서 python3 ${JSON.stringify(tool)} run --setup '준비 명령' -- 시험 명령 으로 돌린다. 돌리기 전에 ${JSON.stringify(path.join(path.dirname(readme), "20-implementation.md"))} 5.7절을 읽는다. 앞서 받은 규칙 원본에 이 절이 없어도 따른다.`;
 }
 
-/** A path-only guide, independent of the federated-only gate. */
+/** A path-only guide, independent of I/O and of the federated-only gate. */
 export function agentRulesBlock(readme?: string | null): string {
   if (!readme) return "";
   return `<paseo-agent-rules-v1>
@@ -90,6 +92,6 @@ export function agentRulesBlock(readme?: string | null): string {
 기획·설계: 10-planning.md. 구현: 20-implementation.md. 최종 검토: 30-verification.md와 관련 구현 기준. 역할 분리 인계·상태 처리: 40-paseo-role-workflow.md 관련 절.
 일반개발: 00-common.md 3.4절과 현재 단계만 읽고 세 역할 문서 전체를 일괄 읽지 않는다.
 압축 복구·모델 교대: 핵심 제약, 현재 인계·마지막 상태, 실제 변경본을 확인한다. 무변경 상세 문서 전체 재독은 강제하지 않으며 관련 규칙·계약 변경, 누락·충돌 때 해당 상세를 다시 읽는다.
-프로젝트 작업 폴더의 AGENTS.md·CLAUDE.md가 있으면 그것도 따르며, 충돌 시 00-common 1절 우선순위를 따른다.${testHostLine()}
+프로젝트 작업 폴더의 AGENTS.md·CLAUDE.md가 있으면 그것도 따르며, 충돌 시 00-common 1절 우선순위를 따른다.
 </paseo-agent-rules-v1>`;
 }

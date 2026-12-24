@@ -131,9 +131,9 @@ async function hooks(t, settings, installationDirectory) {
     else process.env.PASEO_ROLE_WORKFLOW_STATE_DIR = previous;
   });
   await configureFixture(rpcs, context, settingsSchema.parse({ autoStart: false, ...settings }));
-  const open = (provider, env = { KEEP: "1" }) =>
+  const open = (provider, env = { KEEP: "1" }, extra = {}) =>
     registered.get("agent.open.before")(
-      { request: { agentId: "A", provider, reason: "resume", env } },
+      { request: { agentId: "A", provider, reason: "resume", env, ...extra } },
       context,
     );
   const permission = (input) =>
@@ -305,4 +305,28 @@ test("sessions opening at the same moment all get the guard", async (t) => {
   );
   for (const env of results) assert.equal(env.GIT_CONFIG_GLOBAL, path.join(state, "push-guard.gitconfig"));
   assert.match(await readFile(path.join(state, "push-guard.gitconfig"), "utf8"), new RegExp(PUSH_GUARD_SCHEME));
+});
+
+test("every opened conversation is told about the installed test-host tool, and none without it", async (t) => {
+  const { open } = await hooks(t, {});
+  const can = { capabilities: { appendSystemPrompt: true } };
+  assert.equal((await open("claude", undefined, can)).appendSystemPrompt, undefined);
+  const tool = path.join(process.env.PASEO_HOME, "airport/modules/test-host/test-host.py");
+  await mkdir(path.dirname(tool), { recursive: true });
+  await writeFile(tool, "");
+  const lines = [];
+  for (const provider of ["claude", "codex"]) for (const reason of ["create", "resume", "refresh"]) {
+    const { appendSystemPrompt } = await open(provider, undefined, { ...can, reason, appendSystemPrompt: ["다른 플러그인"] });
+    assert.equal(appendSystemPrompt.length, 2);
+    assert.equal(appendSystemPrompt[0], "다른 플러그인");
+    lines.push(appendSystemPrompt[1]);
+  }
+  assert.equal(new Set(lines).size, 1, "a line that changes between opens would reopen the conversation for nothing");
+  assert.ok(lines[0].includes(`python3 ${JSON.stringify(tool)} run`));
+  const rule = /돌리기 전에 ("[^"]+") 5\.7절/.exec(lines[0])[1];
+  assert.match(await readFile(JSON.parse(rule), "utf8"), /### 5\.7 시험 실행 위치\n\n모든 프로젝트에 적용한다\./);
+  // Not where the host cannot deliver it, in helpers nobody talks to, or for other providers.
+  for (const extra of [{}, { capabilities: { appendSystemPrompt: false } }, { ...can, background: true }])
+    assert.equal((await open("claude", undefined, extra)).appendSystemPrompt, undefined);
+  assert.equal((await open("opencode", undefined, can)).appendSystemPrompt, undefined);
 });

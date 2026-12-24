@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { materializeRules } from "../server/rules.ts";
@@ -115,34 +115,6 @@ test("general prompts receive and replace the same ungated rules block", async (
     prompt,
     /連合|\[연합개발 전용\]|<paseo-role-workflow-v1>|<paseo-automation-v1>/,
   );
-});
-
-test("every new conversation names the installed test-host tool, and none does without it", async (t) => {
-  const dir = await directory(t);
-  const readme = await materializeRules(dir);
-  const { composeCurrentPrompt } = await import("../server/roles.ts");
-  const prompts = async () => [
-    ...["claude", "codex"].flatMap((provider) => [
-      ...["plan", "execute"].map((role) =>
-        composePrompt(provider, "project", { role, automated: true, contract: 12, rulesReadme: readme })),
-      composeCurrentPrompt(provider, "project", "undecided", readme, "", "", 12),
-      composeCurrentPrompt(provider, "project", "general", readme, "", "", 11),
-    ]),
-    await generalPrompt(dir, "project", "guide", "", readme),
-  ];
-  for (const prompt of await prompts()) assert.doesNotMatch(prompt, /test-host/);
-  const tool = path.join(process.env.PASEO_HOME, "airport/modules/test-host/test-host.py");
-  await mkdir(path.dirname(tool), { recursive: true });
-  t.after(() => rm(path.dirname(tool), { recursive: true, force: true }));
-  await writeFile(tool, "");
-  for (const prompt of await prompts()) {
-    const block = /<paseo-agent-rules-v1>([^]*?)<\/paseo-agent-rules-v1>/.exec(prompt)[1];
-    assert.ok(block.includes(`어느 프로젝트든 전체 시험은 프로젝트 폴더에서 python3 ${JSON.stringify(tool)} run`));
-    assert.match(block, /20-implementation\.md 5\.7절/);
-    assert.equal(prompt.split(tool).length, 2);
-    assert.doesNotMatch(stripManagedBlocks(prompt), /test-host/);
-  }
-  assert.match(RULES["20-implementation.md"], /### 5\.7 시험 실행 위치\n\n모든 프로젝트에 적용한다\./);
 });
 
 // AC-4/5: composed instructions use the same stage policy as the materialized rules.

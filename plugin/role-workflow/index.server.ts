@@ -10,7 +10,7 @@ import { OwnerPolicyStore } from "./server/owner-policy";
 import path from "node:path";
 import { creationRole } from "./shared/assignment";
 import { CURRENT_CONTRACT } from "./shared/capabilities";
-import { materializeRules } from "./server/rules";
+import { materializeRules, testHostInstructions } from "./server/rules";
 import { composePrompt, composeCurrentPrompt } from "./server/roles";
 import { generalPrompt } from "./server/start-guide";
 import {
@@ -250,7 +250,16 @@ export default function contribute(server: PluginServerContext) {
           report(error);
           return null;
         });
-      return { ...request, ...(additions.length ? { tools: [...existingTools, ...additions] } : {}), ...(guarded ? { env: guarded } : {}) };
+      // The 0.15 SDK the types come from lacks these fields; a host without them gets no line.
+      const { capabilities, appendSystemPrompt = [], background } = request as typeof request & {
+        capabilities?: { appendSystemPrompt?: boolean }; appendSystemPrompt?: string[]; background?: boolean };
+      const testHost = capabilities?.appendSystemPrompt && !background ? testHostInstructions(await rulesReady) : null;
+      return {
+        ...request,
+        ...(additions.length ? { tools: [...existingTools, ...additions] } : {}),
+        ...(guarded ? { env: guarded } : {}),
+        ...(testHost ? { appendSystemPrompt: [...appendSystemPrompt, testHost] } : {}),
+      };
     }),
     server.addHook("agent.create.after", async ({ agent }, context) => {
       attach(context.paseo);
