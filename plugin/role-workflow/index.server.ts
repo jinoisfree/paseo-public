@@ -24,6 +24,8 @@ import { WorkflowEngine } from "./server/engine";
 import { permissionCommands, PUSH_DENIED_MESSAGE, pushGuardEnv, runsGitPush } from "./server/push-guard";
 import { createRepoProbe } from "./server/git";
 import { installedRuntimeRoot, runtimeCopyStatus } from "./server/runtime-copy";
+import { readTestHostRuns } from "./server/test-host-runs";
+import { testHostRuns } from "./shared/test-host";
 import { createPort, readCompletedTurn, withCallBudgets } from "./server/paseo-port";
 import {
   status,
@@ -350,6 +352,7 @@ export default function contribute(server: PluginServerContext) {
       await engine.started(event.agent.id).catch(report);
     }),
   ];
+  server.handle(testHostRuns, async () => readTestHostRuns());
   server.handle(status, async (_input, context) => {
     attach(context.paseo);
     const runtimeCopy = await runtimeCopyStatus(await readRuntimeRoot());

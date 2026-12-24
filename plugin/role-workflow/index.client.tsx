@@ -4,6 +4,7 @@ import { generalCardSchema } from "./shared/general-agent";
 import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { registerResumeButtons } from "./client/resume-buttons";
+import { registerTestHostMarks } from "./client/test-host-marks";
 import { reportControl } from "./client/control-feedback";
 import { resumeResult } from "./shared/resume";
 import { findWorkflowByAgent } from "./shared/workflow-lookup";
@@ -103,6 +104,7 @@ export default function contribute(client: PluginClientContext) {
       kind: "push-approval", version: 1, schema: pushApprovalCardSchema, Component: createPushApprovalCard(reviewPush),
     }),
     registerResumeButtons(client),
+    registerTestHostMarks(client),
     client.addSlashCommand({
       name: "push",
       description: "푸시 대상 확인 · 승인 전 실행하지 않음",

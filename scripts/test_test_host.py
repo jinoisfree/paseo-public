@@ -148,7 +148,7 @@ class Case(unittest.TestCase):
             self.write(self.fake / name, text).chmod(0o755)
         (self.fake / "far home").mkdir()
         self.env = {key: value for key, value in os.environ.items()
-                    if not key.startswith(("GIT_", "TEST_HOST_")) and key != "VIRTUAL_ENV"}
+                    if not key.startswith(("GIT_", "TEST_HOST_", "PASEO_")) and key != "VIRTUAL_ENV"}
         self.env.update(FAKE=str(self.fake), PASEO_HOME=str(self.home), HOME=str(self.base / "user"),
                         PATH=f"{self.fake}:{os.environ['PATH']}", GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1")
         self.write(self.root / "note.txt", "old\n")
@@ -606,6 +606,28 @@ print(json.dumps({"files": files, "status": git("status", "--short").splitlines(
         self.assertHere(place, "접속하지 못함")
         (self.fake / "down").unlink()
         self.assertEqual(self.run_tool("--", "echo", "there"), (0, "there", THERE))
+
+    def test_the_conversation_is_named_only_while_the_test_runs_there(self):
+        self.env.update(PASEO_WORKSPACE_ID="wks_1", PASEO_AGENT_ID="agent-1")
+        ours = lambda: [file for file in Path("/tmp").glob("paseo-test.*/there.json")
+                        if "wks_1" in file.read_text(errors="ignore")]
+        look = 'touch "$0.$TEST_HOST_PLACE"; until [ -e "$0" ]; do sleep 0.1; done'
+        for place, args, named in (("remote", (), 1), ("local", ("--local",), 0)):
+            with self.subTest(place=place):
+                release = self.fake / f"release {place}"
+                process = self.start("run", *args, "--", "/bin/bash", "-c", look, str(release))
+                try:
+                    self.assertTrue(until(self.fake.joinpath(f"{release.name}.{place}").exists))
+                    files = ours()
+                    self.assertEqual(len(files), named)
+                    for file in files:
+                        value = json.loads(file.read_text())
+                        self.assertLess(abs(time.time() - value.pop("startedAt")), 60)
+                        self.assertEqual(value, {"workspaceId": "wks_1", "agentId": "agent-1"})
+                finally:
+                    release.touch()
+                self.assertEqual(self.finish(process)[0], 0)
+                self.assertEqual(ours(), [])
 
     def test_lost_connection_discards_the_result_and_starts_over_here(self):
         (self.fake / "drop").touch()

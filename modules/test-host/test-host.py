@@ -323,6 +323,7 @@ class Run:
         made = subprocess.run(["/usr/bin/mktemp", "-d", PREFIX + ".XXXXXX"], stdin=QUIET, stdout=subprocess.PIPE,
                               start_new_session=True, check=True)
         self.work = Path(made.stdout.decode().strip())
+        self.shown = self.work / "there.json"
         # 살아 있는 실행은 pid의 명령줄에 폴더 이름이 있는지로 가려낸다(agent.py도 같다). 이 도구의 명령줄에는
         # 폴더 이름이 없으므로, 이 도구가 죽으면 입력이 끊겨 함께 끝나는 자식을 대신 세운다.
         self.sign = subprocess.Popen(["/bin/sh", "-c", "read end", str(self.work)], stdin=subprocess.PIPE,
@@ -400,7 +401,11 @@ class Run:
         self.prepare(hours)
         self.send(files, hours)
         say("시험용 컴퓨터에서 돌린다.")
-        code, length = self.collect()
+        self.show()
+        try:
+            code, length = self.collect()
+        finally:
+            self.shown.unlink(missing_ok=True)
         last = b"\n"
         with open(self.work / "output", "rb") as output:
             while length:
@@ -409,6 +414,15 @@ class Run:
                 emit(last)
         self.close(last, "시험용 컴퓨터에서 돌림")
         return code
+
+    def show(self):
+        """어느 Paseo 대화의 시험이 저쪽에서 도는지 적는다. 플러그인이 읽어 화면에 표시한다. 못 적어도 시험은 돈다."""
+        who = {"workspaceId": os.environ.get("PASEO_WORKSPACE_ID"), "agentId": os.environ.get("PASEO_AGENT_ID")}
+        if all(who.values()):
+            try:
+                self.shown.write_text(json.dumps({**who, "startedAt": time.time()}))
+            except OSError:
+                pass
 
     def prepare(self, hours):
         """시험용 컴퓨터의 조건을 확인하고 임시 폴더를 받는다."""
