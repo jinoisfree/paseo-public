@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,7 @@ needs_sandbox = unittest.skipIf(agent.libc.sandbox_check(os.getpid(), None, 0) !
 AC, BATTERY = "Now drawing from 'AC Power'\n", "Now drawing from 'Battery Power'\n"
 FAKES = {
     "pmset": 'echo >> "$FAKE/checks"\ncat "$FAKE/power"',
+    "caffeinate": 'echo "$*" >> "$FAKE/holds"',
     "ioreg": 'case "$*" in *Root*) cat "$FAKE/root";; *) cat "$FAKE/hid";; esac',
     "python3": 'case "$*" in *CGDisplayIsAsleep*) cat "$FAKE/asleep";; *) exec /usr/bin/python3 "$@";; esac',
 }
@@ -214,6 +216,10 @@ class HostCase(unittest.TestCase):
             self.git("bundle", "create", "-q", str(bundle), "HEAD")
         return bundle
 
+    def holds(self) -> list:
+        file = self.fake / "holds"
+        return file.read_text().splitlines() if file.exists() else []
+
     def spawned(self) -> bool:
         return (self.spot / "all.pid").exists()
 
@@ -282,6 +288,43 @@ class PrepareTests(HostCase):
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         self.assertEqual([path.name for path in folder.iterdir()], ["repo"])
         self.assertEqual(list((folder / "repo").iterdir()), [])
+
+    def test_it_stays_awake_until_the_run_begins_and_tells_its_address(self):
+        answer = self.prepare()
+        near = answer["near"]
+        self.assertTrue(near == "" or socket.inet_aton(near) and near.count(".") == 3, near)
+        self.assertTrue(until(self.holds))
+        self.set(power=f"{BATTERY} -InternalBattery-0 (id=1)\t9%; discharging\n")
+        self.assertIn("no", self.prepare())
+        self.assertEqual(self.holds(), [f"-s /bin/sh -c {agent.RECEIVING} receiving {answer['ok']}"])
+
+    @needs_sandbox
+    def test_the_real_hold_while_receiving_ends_when_the_run_begins_or_the_folder_goes(self):
+        for end in (lambda folder: (folder / "pid").write_text("1"), shutil.rmtree):
+            folder = self.make_folder()
+            held = lambda: subprocess.run(["pgrep", "-f", f"^caffeinate -s /bin/sh .* receiving {folder}$"],
+                                          stdout=subprocess.DEVNULL).returncode == 0
+            agent.stay_awake("/bin/sh", "-c", agent.RECEIVING, "receiving", str(folder))
+            self.assertTrue(until(held))
+            time.sleep(1.5)
+            self.assertTrue(held())
+            end(folder)
+            self.assertTrue(until(lambda: not held(), 5))
+
+    @needs_sandbox
+    def test_the_real_hold_ends_with_the_process_it_waits_for(self):
+        sleeper = subprocess.Popen(["/bin/sleep", "60"])
+        self.addCleanup(sleeper.wait)
+        self.addCleanup(sleeper.kill)
+        held = lambda: subprocess.run(["pgrep", "-f", f"caffeinate -s -w {sleeper.pid}$"],
+                                      stdout=subprocess.DEVNULL).returncode == 0
+        agent.stay_awake("-w", str(sleeper.pid))
+        self.assertTrue(until(held))
+        time.sleep(0.5)
+        self.assertTrue(held())
+        sleeper.kill()
+        sleeper.wait()
+        self.assertTrue(until(lambda: not held(), 10))
 
     def test_low_battery_is_refused(self):
         for source, percent, allowed in ((BATTERY, 51, True), (BATTERY, 50, False), (BATTERY, 9, False), (AC, 9, True)):
@@ -420,6 +463,11 @@ class RunTests(HostCase):
             f"remote {os.cpu_count()} {folder}/w {folder}/t/",
             f"none none /usr/bin:/bin:{self.home}/.local/bin:/opt/homebrew/bin:/usr/local/bin",
             f"{folder}/t/:", "", f"{folder}/w:", f"{folder}/repo", str(min(os.nice(0) + 10, 20)), "y", "141", "error"])
+
+    def test_it_stays_awake_as_long_as_the_run(self):
+        process = self.start("/bin/bash", "-c", "exit 0")
+        self.assertEqual(self.finish(process)[1], {"done": 0})
+        self.assertEqual(self.holds(), [f"-s -w {process.pid}"])
 
     def test_uncommitted_files_and_history_are_restored(self):
         output, answer = self.run_job(

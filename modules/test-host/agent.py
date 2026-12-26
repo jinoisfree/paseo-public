@@ -2,7 +2,7 @@
 """시험용 컴퓨터 쪽 실행기. 보내는 쪽(test-host.py)이 SSH로 부른다. 설치하지 않는다.
 
   python3 - prepare '{"screen": false, "hours": null}'   이 파일을 표준 입력으로 받아 임시 폴더를 만든다.
-                                                         마지막 줄: {"ok": 폴더} 또는 {"no": 이유}
+                                                         마지막 줄: {"ok": 폴더, "near": 주소} 또는 {"no": 이유}
   python3 DIR/agent.py run DIR                           준비와 시험을 차단 안에서 돌리고 DIR을 지운다.
                                                          마지막 줄: @@test-host <폴더 이름> <결과 JSON>
 
@@ -19,6 +19,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -29,6 +30,8 @@ import time
 PREFIX = "/private/tmp/paseo-test."
 MIN_BATTERY = 50
 IDLE_SECONDS = 600
+# 준비가 끝난 뒤 파일을 받는 동안. run이 pid를 쓰거나 보내는 쪽이 폴더를 지우면 끝난다. 둘 다 없으면 2분이다.
+RECEIVING = 'n=0; while [ -d "$1" ] && [ ! -e "$1/pid" ] && [ $n -lt 120 ]; do sleep 1; n=$((n + 1)); done'
 CHECK_EVERY, CHECK_LIMIT, SILENCE_LIMIT, KILL_LIMIT = 5, 3, 30, 5
 
 # 화면 차단 안에서 거부되어야 하는 통로: 화면 서버, 클립보드, 앱 실행, AppleScript, 알림, 소리.
@@ -57,6 +60,30 @@ def test_environment() -> dict:
     path = env.get("PATH") or "/usr/bin:/bin:/usr/sbin:/sbin"
     env["PATH"] = f"{path}:{os.path.expanduser('~')}/.local/bin:/opt/homebrew/bin:/usr/local/bin"
     return env
+
+
+def stay_awake(*until: str) -> None:
+    """caffeinate에 준 명령이나 프로세스가 끝날 때까지 잠들지 않게 한다. 전원이 연결된 동안만 듣고 화면은 켜지 않는다.
+
+    덮개를 닫은 Mac은 연결을 받아 깨어나도 10초쯤 뒤에 다시 잠든다. 차단 안에서는 걸 수 없으므로 여기서 건다."""
+    env = test_environment()
+    env["PATH"] += ":/usr/bin"
+    try:
+        subprocess.Popen(["caffeinate", "-s", *until], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass  # 못 걸어도 시험은 돈다. 도중에 잠들면 보내는 쪽이 끊긴 것으로 보고 처음부터 돌린다.
+
+
+def own_address() -> str:
+    """이 컴퓨터가 지금 망에서 쓰는 주소. 어느 주소로 나갈지만 물어보고 아무것도 보내지 않는다."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as route:
+        route.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            route.connect(("<broadcast>", 9))
+        except OSError:
+            return ""
+        return route.getsockname()[0]
 
 
 # ── 화면 조건 ────────────────────────────────────────────────────────────────
@@ -290,8 +317,9 @@ def prepare(request: dict) -> dict:
     folder = made.stdout.strip()
     if made.returncode or not folder:
         return {"no": "임시 폴더를 만들지 못함"}
+    stay_awake("/bin/sh", "-c", RECEIVING, "receiving", folder)
     os.mkdir(f"{folder}/repo")
-    return {"ok": folder}
+    return {"ok": folder, "near": own_address()}
 
 
 # ── 실행 ─────────────────────────────────────────────────────────────────────
@@ -419,6 +447,7 @@ def run(argument: str) -> None:
     if not own_folder(folder):
         sys.exit("agent.py: 시험용 임시 폴더가 아니다.")
     watch = Watch()
+    stay_awake("-w", str(os.getpid()))
     try:
         with open(f"{folder}/pid", "w") as file:
             file.write(str(os.getpid()))

@@ -10,8 +10,10 @@ from pathlib import Path
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 
@@ -94,7 +96,7 @@ if sys.argv[1] == "prepare":
         file.write(sys.argv[2])
     if text("answer") is None:
         folder = subprocess.check_output(["mktemp", "-d", "/tmp/paseo-test.XXXXXX"], text=True).strip()
-        print("Welcome\n" + json.dumps({"ok": folder}))
+        print("Welcome\n" + json.dumps({"ok": folder, "near": text("near")}))
     else:
         print(text("answer"))
 else:
@@ -144,7 +146,7 @@ class Case(unittest.TestCase):
         self.fake, self.home, self.root = self.base / "fake", self.base / "home", self.base / "저장소 하나"
         self.tool = MODULE / "test-host.py"
         for name, text in (("ssh", FAKE_SSH), ("far/pmset", '#!/bin/sh\ncat "$FAKE/power" 2>/dev/null\n'),
-                           ("far/ioreg", "#!/bin/sh\nexit 1\n")):
+                           ("far/ioreg", "#!/bin/sh\nexit 1\n"), ("far/caffeinate", "#!/bin/sh\n")):
             self.write(self.fake / name, text).chmod(0o755)
         (self.fake / "far home").mkdir()
         self.env = {key: value for key, value in os.environ.items()
@@ -523,6 +525,102 @@ class SendingTest(Case):
         self.assertEqual((code, body), (0, "here"))
         self.assertHere(place, "파일을 보내지 못함")
         self.assertDeletedOnce()
+
+
+class WakeTest(Case):
+    """잠든 시험용 컴퓨터. 같은 망의 주소는 이 컴퓨터의 빈 포트로 대신하고, 그 포트에 연결이 와야 접속이 된다."""
+
+    NEAR = "127.0.0.1"
+    PUBLIC = ".".join("8888")
+
+    def setUp(self):
+        super().setUp()
+        self.stub(result="\n@@test-host NAME {\"done\":0}\n")
+        self.door = socket.create_server((self.NEAR, 0))
+        self.addCleanup(self.door.close)
+        code = self.tool.read_text()
+        self.assertEqual(code.count("\nSSH_PORT = 22\n"), 1)
+        self.write(self.tool, code.replace("\nSSH_PORT = 22\n", f"\nSSH_PORT = {self.door.getsockname()[1]}\n"))
+        self.memory = self.home / "airport/runtime/test-host.json"
+        self.visits, self.wakes = 0, True
+        threading.Thread(target=self.answer_the_door, daemon=True).start()
+
+    def answer_the_door(self):
+        while True:
+            try:
+                self.door.accept()[0].close()
+            except OSError:
+                return
+            self.visits += 1
+            if self.wakes:
+                time.sleep(1)  # 깨어나는 동안의 접속은 실패한다.
+                (self.fake / "down").unlink(missing_ok=True)
+
+    def sleep_there(self, memory=NEAR):
+        (self.fake / "down").touch()
+        self.write(self.memory, json.dumps({"address": memory}))
+        (self.fake / "ssh.log").unlink(missing_ok=True)
+
+    def test_a_sleeping_computer_is_woken_and_used(self):
+        self.sleep_there()
+        code, out, err = self.call("run", "--", "true")
+        self.assertEqual((code, out, self.visits), (0, THERE + "\n", 1), err)
+        self.assertIn("깨어나기를 기다린다", err)
+        self.assertNotIn(self.NEAR, out + err)
+        prepared = [call for call in self.ssh_calls() if "prepare" in call["command"]]
+        self.assertGreater(len(prepared), 1)
+
+    def test_a_computer_that_does_not_wake_is_given_up(self):
+        self.wakes = False
+        self.sleep_there()
+        started = time.monotonic()
+        code, body, place = self.run_tool("--", "echo", "here")
+        self.assertEqual((code, body, self.visits), (0, "here", 1))
+        self.assertHere(place, "접속하지 못함")
+        self.assertTrue(9 < time.monotonic() - started < 20)
+
+    def test_interrupt_while_waiting(self):
+        self.wakes = False
+        self.sleep_there()
+        process = self.start("run", "--", "true")
+        self.assertTrue(until(lambda: self.visits and len(self.ssh_calls()) > 1))
+        process.terminate()
+        self.assertEqual(self.finish(process, 5)[:2], (130, ""))
+
+    def test_nobody_is_woken_without_a_reason(self):
+        self.owner(screenHours="01:00-05:00")
+        for args in ((), ("--screen",)):
+            for memory in ("example.com", self.PUBLIC, "", 5, None) if not args else (self.NEAR,):
+                with self.subTest(args=args, memory=memory):
+                    self.sleep_there(memory)
+                    self.assertHere(self.run_tool(*args, "--", "true")[2], "접속하지 못함")
+                    self.assertEqual((len(self.ssh_calls()), self.visits), (1, 0))
+        for text in ("", "[]", "{"):
+            with self.subTest(text=text):
+                self.sleep_there()
+                self.write(self.memory, text)
+                self.assertHere(self.run_tool("--", "true")[2], "접속하지 못함")
+                self.assertEqual((len(self.ssh_calls()), self.visits), (1, 0))
+        self.sleep_there()
+        self.assertHere(self.run_tool("--local", "--", "true")[2], "--local")
+        self.owner(enabled=False)
+        self.assertHere(self.run_tool("--", "true")[2], "꺼 둠")
+        self.assertEqual((self.ssh_calls(), self.visits), ([], 0))
+
+    def test_only_an_address_that_can_be_reached_from_here_is_remembered(self):
+        def remembered(near):
+            self.write(self.fake / "near", near)
+            code, out, err = self.call("run", "--", "true")
+            self.assertEqual((code, out), (0, THERE + "\n"), err)
+            self.assertNotIn(near or "없음", out + err)
+            return json.loads(self.memory.read_text()) if self.memory.exists() else None
+        for near in ("", self.PUBLIC, "example.com", "127.0.0.2"):  # 마지막은 이 컴퓨터에 없는 주소다.
+            with self.subTest(near=near):
+                self.assertIsNone(remembered(near))
+        self.assertEqual(remembered(self.NEAR), {"address": self.NEAR})
+        self.assertEqual(self.memory.stat().st_mode & 0o777, 0o600)
+        self.assertEqual([file.name for file in self.memory.parent.iterdir()], [self.memory.name])
+        self.assertEqual(remembered("127.0.0.2"), {"address": self.NEAR})
 
 
 @needs_sandbox

@@ -30,6 +30,7 @@ from claude_usage_runtime import DIRECTORY_FLAGS, STATE_PATH as CLAUDE_USAGE_STA
 
 PREFIX = 'io.github.jinoisfree.paseo-public.'
 UPDATE_VERIFY_FILE = 'airport/runtime/update-verify.json'  # written by update-watch; removed with its permit
+TEST_HOST_FILE = 'airport/runtime/test-host.json'  # written by test-host; removed with its permit
 USAGE_PLUGINS = ('codex-usage', 'claude-usage')
 STABLE_PATHS = ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin']
 
@@ -501,6 +502,8 @@ class Airport:
         if not disabled: return
         if 'update-watch' in disabled:
             (self.directory/UPDATE_VERIFY_FILE).unlink(missing_ok=True)
+        if 'test-host' in disabled:
+            (self.directory/TEST_HOST_FILE).unlink(missing_ok=True)
         if files_only:
             if 'claude-usage' in disabled:
                 remove_claude_usage_state(self.directory)
@@ -1088,6 +1091,7 @@ class Airport:
             backup(self.home)
             shutil.rmtree(self.directory/'owner')
         (self.directory/UPDATE_VERIFY_FILE).unlink(missing_ok=True)
+        (self.directory/TEST_HOST_FILE).unlink(missing_ok=True)
         remove_claude_usage_state(self.directory)
         self.record_file.unlink(missing_ok=True)
         return {'uninstalled': True, 'ownerPreserved': not purge}

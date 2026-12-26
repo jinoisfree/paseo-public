@@ -660,16 +660,19 @@ class SetupTests(unittest.TestCase):
         for file in folder.iterdir(): self.assertEqual(file.read_bytes(),(source/file.name).read_bytes())
         code,result=self.execute('check');self.assertEqual((code,result['differences']),(0,[]))
         address,decision,_=self.host_values()
+        nearby=self.paseo_home/'airport/runtime/test-host.json';nearby.parent.mkdir(parents=True,exist_ok=True)
+        nearby.write_text('{}');self.assertEqual(self.execute('install')[0],0);self.assertTrue(nearby.exists())
         self.execute('disable','test-host')
         # Dropping the grant now would leave the files behind with nothing that deletes them.
         self.assert_refused(('--remove',),1,'install을 먼저')
         self.assertEqual(self.execute('install')[0],0)
-        self.assertEqual([f for f in folder.rglob('*') if f.is_file()],[])
+        self.assertEqual([f for f in folder.rglob('*') if f.is_file()],[]);self.assertFalse(nearby.exists())
         self.assertFalse(any('test-host' in name for name in setup.Airport().record['generatedFiles']))
         self.assertEqual(self.host_values(),(address,decision,{'enabled':False,'date':setup.today()}))
         self.assertEqual(self.execute('check')[1]['differences'],[])
         self.assertEqual(self.host_command('--remove')[0],0)
         self.assertEqual(self.execute('install')[0],0);self.assertEqual(self.execute('check')[1]['differences'],[])
+        nearby.write_text('{}');self.assertEqual(self.execute('uninstall')[0],0);self.assertFalse(nearby.exists())
 
     def test_ungranted_test_host_changes_no_plan_check_or_doctor_result(self):
         def results(): return [self.execute(*args) for args in (('install','--dry-run'),('check',),('doctor',))]

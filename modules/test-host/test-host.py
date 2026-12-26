@@ -6,6 +6,7 @@
   test-host.py status | on | off
 
 보내는 것: 커밋하지 않은 변경을 포함한 작업 파일과 현재 커밋까지의 Git 기록. git이 무시하는 파일은 보내지 않는다.
+시험용 컴퓨터가 잠들어 있으면 같은 망에서 깨우고, 시험하는 동안만 잠들지 않게 한다(전원이 연결돼 있을 때).
 이 컴퓨터에서 돌리는 경우: 시험용 컴퓨터를 정하지 않았거나 껐을 때, 접속·조건·준비가 안 될 때,
 도중에 끊기거나 멈췄을 때(받던 결과는 버리고 처음부터).
 표준 출력의 마지막 줄에 돌린 곳과 이유를 적는다. 시험용 컴퓨터의 주소는 어디에도 출력하지 않는다.
@@ -14,7 +15,9 @@
 종료 코드: 시험 명령의 코드 그대로. 2 사용법 오류, 3 이 컴퓨터에서도 준비 실패, 130 사용자 중단.
 """
 import argparse
+import errno
 import glob
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -23,6 +26,7 @@ import select
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -36,6 +40,8 @@ MORE_PATH = ":".join((f"{Path.home()}/.local/bin", "/opt/homebrew/bin", "/usr/lo
 # 5초마다 확인해 세 번 답이 없으면(약 15초) 끊긴 것으로 본다.
 SSH = ("ssh -T -a -x -S none -o BatchMode=yes -o ConnectTimeout=5 -o ServerAliveInterval=5 "
        "-o ServerAliveCountMax=3 -o ClearAllForwardings=yes -o LogLevel=QUIET").split()
+SSH_PORT = 22
+WAKE_SECONDS = 10  # 두드린 뒤 이 시간까지는 접속을 다시 해 본다. 깨어나는 데는 2초쯤 걸린다.
 # 확장 속성·ACL·잠금 표시는 보내지 않는다. macOS tar의 기본 형식은 한글 이름을 자모로 풀어 바꾸므로 쓰지 않는다.
 TAR = "/usr/bin/tar --format=gnutar --no-xattrs --no-mac-metadata --no-acls --no-fflags -cf -".split()
 UNTAR = "/usr/bin/tar --options '!mac-ext'"  # 이름이 ._로 시작하는 파일도 그대로 푼다.
@@ -165,6 +171,53 @@ def switch(action):
         return 1
     return subprocess.run([python, str(setup), "test-host", f"--{action}"], stdin=QUIET,
                           env={**os.environ, "PASEO_HOME": str(home)}).returncode
+
+
+# ---- 깨우기
+
+def nearby_file():
+    return paseo_home() / "airport" / "runtime" / "test-host.json"
+
+
+def nearby():
+    """시험용 컴퓨터가 같은 망에서 쓰던 주소. 접속하는 주소(VPN 등)로는 잠든 Mac이 깨지 않아 따로 기억한다."""
+    try:
+        return private_address(read_section(nearby_file()).get("address"))
+    except ValueError:
+        return None
+
+
+def private_address(value):
+    try:
+        return value if isinstance(value, str) and ipaddress.IPv4Address(value).is_private else None
+    except ValueError:
+        return None
+
+
+def remember(address):
+    """시험용 컴퓨터가 알려 준 주소를 기억한다. 여기서 바로 닿을 때만 적어, 밖에서 쓰는 주소로 덮지 않는다."""
+    if not private_address(address) or address == nearby():
+        return
+    file = nearby_file()
+    fresh = file.with_name(f"{file.name}.{os.getpid()}")
+    try:
+        socket.create_connection((address, SSH_PORT), timeout=1).close()
+        file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with open(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as output:
+            json.dump({"address": address}, output)
+        os.replace(fresh, file)
+    except OSError:
+        pass  # 다음 접속 때 다시 적는다.
+
+
+def knock(address):
+    """SSH 포트에 연결을 걸기만 한다. 잠든 Mac은 이것을 받으면 깬다. 보낼 수 없으면 None."""
+    call = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    call.setblocking(False)
+    if call.connect_ex((address, SSH_PORT)) in (0, errno.EINPROGRESS):
+        return call
+    call.close()
+    return None
 
 
 # ---- 보낼 것
@@ -431,22 +484,39 @@ class Run:
         command = ("/usr/bin/xcode-select -p >/dev/null 2>&1 || "
                    "{ echo '{\"no\": \"개발 도구가 없음\"}'; exit 0; }; "
                    f"exec /usr/bin/python3 - prepare {asked}")
-        answer = self.work / "answer"
-        with open(HERE / "agent.py", "rb") as agent, open(answer, "wb") as output:
-            connected = self.wait(self.ssh(command, stdin=agent, stdout=output, stderr=QUIET))
+        connected, answer = self.connect(command)
         try:
-            value = json.loads(answer.read_bytes().splitlines()[-1])
-            folder, refused = value.get("ok"), value.get("no")
+            value = json.loads(answer.splitlines()[-1])
+            folder, refused, near = value.get("ok"), value.get("no"), value.get("near")
         except (IndexError, ValueError, AttributeError):
-            folder = refused = None
+            folder = refused = near = None
         if isinstance(refused, str):
             raise RunHere("시험용 컴퓨터: " + " ".join(refused.split()))
         if isinstance(folder, str) and FOLDER.fullmatch(folder):
             self.folder = folder
+            remember(near)
         elif connected:
             raise RunHere("시험용 컴퓨터의 답을 알 수 없음")
         else:
             raise RunHere("시험용 컴퓨터에 접속하지 못함")
+
+    def connect(self, command):
+        """준비 명령을 돌려 (성공 여부, 출력)을 준다. 잠들어 있을 수 있으면 두드려 깨우며 잠시 되풀이한다."""
+        address = None if self.options.screen else nearby()  # 잠든 Mac은 화면이 꺼져 있어 화면 시험을 돌릴 수 없다.
+        call = knock(address) if address else None
+        deadline = time.monotonic() + (WAKE_SECONDS if call else 0)
+        answer = self.work / "answer"
+        try:
+            while True:
+                with open(HERE / "agent.py", "rb") as agent, open(answer, "wb") as output:
+                    connected = self.wait(self.ssh(command, stdin=agent, stdout=output, stderr=QUIET))
+                if connected or answer.stat().st_size or time.monotonic() >= deadline:
+                    return connected, answer.read_bytes()
+                say("시험용 컴퓨터가 깨어나기를 기다린다.")
+                time.sleep(0.5)
+        finally:
+            if call:
+                call.close()
 
     def send(self, files, hours):
         """작업 파일과 나머지를 두 접속으로 동시에 보낸다."""
